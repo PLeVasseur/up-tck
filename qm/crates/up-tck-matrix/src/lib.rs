@@ -4,6 +4,7 @@
 //! `up-streamer` local IPC smoke runner, and zero self-deception capability
 //! board renderer for `up-tck`.
 
+pub mod black_channel_iceoryx2_zenoh_probe;
 pub mod catalog;
 pub mod evaluator;
 pub mod iceoryx2_protobuf_probe;

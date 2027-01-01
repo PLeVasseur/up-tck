@@ -19,7 +19,7 @@ fn matrix_bin() -> &'static str {
 }
 
 #[test]
-fn live_matrix_adapter_passes_m03_with_partial_verification_and_leaves_15_not_run() {
+fn live_matrix_adapter_passes_m03_and_m08_with_partial_verification_and_leaves_14_not_run() {
     // Reference `matrix_bin()` so Cargo always builds the `up-tck-matrix` worker executable
     // alongside this integration test before `LiveMatrixAdapter` resolves it.
     assert!(!matrix_bin().is_empty());
@@ -27,53 +27,83 @@ fn live_matrix_adapter_passes_m03_with_partial_verification_and_leaves_15_not_ru
     let board = CapabilityBoard::evaluate(&LiveMatrixAdapter);
 
     for row in &board.rows {
-        if row.spec.id == "M03" {
-            assert!(
-                matches!(
-                    row.status,
-                    RowStatus::Pass {
-                        verified_subcases: 2,
-                        max_declared_hop_copies: 1,
-                        total_observed_deliveries: 2,
-                        verified_fault_hooks: 2,
-                        ..
-                    }
-                ),
-                "M03 expected Compatibility PASS, got {:?}",
-                row.status
-            );
-            assert_eq!(row.verification, VerificationStatus::Partial);
-            assert_eq!(row.status.executed_tools(), &[VerificationTool::TwoProc]);
-            assert_eq!(
-                row.unrun_planned_tools,
-                vec![
-                    VerificationTool::StaticVectors,
-                    VerificationTool::Miri,
-                    VerificationTool::Kani,
-                    VerificationTool::Aeneas,
-                    VerificationTool::ElfQemu,
-                ]
-            );
-        } else {
-            assert!(
-                matches!(row.status, RowStatus::NotRun { .. }),
-                "row {} must stay NOT_RUN, got {:?}",
-                row.spec.id,
-                row.status
-            );
-            assert_eq!(row.verification, VerificationStatus::NotRun);
-            assert!(row.status.executed_tools().is_empty());
+        match row.spec.id {
+            "M03" => {
+                assert!(
+                    matches!(
+                        row.status,
+                        RowStatus::Pass {
+                            verified_subcases: 2,
+                            max_declared_hop_copies: 1,
+                            total_observed_deliveries: 2,
+                            verified_fault_hooks: 2,
+                            ..
+                        }
+                    ),
+                    "M03 expected Compatibility PASS, got {:?}",
+                    row.status
+                );
+                assert_eq!(row.verification, VerificationStatus::Partial);
+                assert_eq!(row.status.executed_tools(), &[VerificationTool::TwoProc]);
+                assert_eq!(
+                    row.unrun_planned_tools,
+                    vec![
+                        VerificationTool::StaticVectors,
+                        VerificationTool::Miri,
+                        VerificationTool::Kani,
+                        VerificationTool::Aeneas,
+                        VerificationTool::ElfQemu,
+                    ]
+                );
+            }
+            "M08" => {
+                assert!(
+                    matches!(
+                        row.status,
+                        RowStatus::Pass {
+                            verified_subcases: 1,
+                            max_declared_hop_copies: 1,
+                            total_observed_deliveries: 1,
+                            verified_fault_hooks: 1,
+                            ..
+                        }
+                    ),
+                    "M08 expected Compatibility PASS, got {:?}",
+                    row.status
+                );
+                assert_eq!(row.verification, VerificationStatus::Partial);
+                assert_eq!(row.status.executed_tools(), &[VerificationTool::TwoProc]);
+                assert_eq!(
+                    row.unrun_planned_tools,
+                    vec![
+                        VerificationTool::StaticVectors,
+                        VerificationTool::Stateright,
+                        VerificationTool::Miri,
+                        VerificationTool::Aeneas,
+                    ]
+                );
+            }
+            _ => {
+                assert!(
+                    matches!(row.status, RowStatus::NotRun { .. }),
+                    "row {} must stay NOT_RUN, got {:?}",
+                    row.spec.id,
+                    row.status
+                );
+                assert_eq!(row.verification, VerificationStatus::NotRun);
+                assert!(row.status.executed_tools().is_empty());
+            }
         }
     }
 
     let summary = board.summary();
     assert_eq!(summary.total, 16);
-    assert_eq!(summary.pass, 1);
+    assert_eq!(summary.pass, 2);
     assert_eq!(summary.fail, 0);
-    assert_eq!(summary.not_run, 15);
+    assert_eq!(summary.not_run, 14);
     assert_eq!(summary.verification_complete, 0);
-    assert_eq!(summary.verification_partial, 1);
-    assert_eq!(summary.verification_not_run, 15);
+    assert_eq!(summary.verification_partial, 2);
+    assert_eq!(summary.verification_not_run, 14);
 }
 
 #[test]
@@ -101,13 +131,13 @@ fn cli_live_board_json_is_byte_identical_across_consecutive_runs() {
     );
 
     let doc: Value = serde_json::from_str(&run1).expect("valid JSON output");
-    assert_eq!(doc["summary"]["pass"], 1);
+    assert_eq!(doc["summary"]["pass"], 2);
     assert_eq!(doc["summary"]["fail"], 0);
-    assert_eq!(doc["summary"]["not_run"], 15);
+    assert_eq!(doc["summary"]["not_run"], 14);
     assert_eq!(doc["summary"]["total"], 16);
     assert_eq!(doc["summary"]["verification_complete"], 0);
-    assert_eq!(doc["summary"]["verification_partial"], 1);
-    assert_eq!(doc["summary"]["verification_not_run"], 15);
+    assert_eq!(doc["summary"]["verification_partial"], 2);
+    assert_eq!(doc["summary"]["verification_not_run"], 14);
 
     let rows = doc["rows"].as_array().expect("rows array");
     assert_eq!(rows.len(), 16);
@@ -125,6 +155,18 @@ fn cli_live_board_json_is_byte_identical_across_consecutive_runs() {
         m03["required_faults"],
         serde_json::json!(["codec_abort_after_reserve", "bit_flip"])
     );
+
+    let m08 = &rows[7];
+    assert_eq!(m08["id"], "M08");
+    assert_eq!(m08["compatibility"], "PASS");
+    assert_eq!(m08["verification"], "PARTIAL");
+    assert_eq!(m08["status"], "PASS");
+    assert_eq!(m08["executed_tools"], serde_json::json!(["2-Proc"]));
+    assert_eq!(
+        m08["unrun_planned_tools"],
+        serde_json::json!(["StaticVectors", "Stateright", "Miri", "Aeneas"])
+    );
+    assert_eq!(m08["required_faults"], serde_json::json!(["bit_flip"]));
 }
 
 fn run_two_proc_worker_pair(

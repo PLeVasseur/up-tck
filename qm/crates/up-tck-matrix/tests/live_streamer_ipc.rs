@@ -114,8 +114,8 @@ fn self_contained_cli_ipc_smoke_and_board_json_parse_cleanly_without_external_bi
     perms.set_mode(0o700);
     fs::set_permissions(&wrapper_path, perms).expect("chmod 0700");
 
-    // 1. Markdown `--ipc-smoke <wrapper> --board` evaluates wired M03 live (1/16 PASS)
-    //    and leaves the remaining 15 rows untouched by `LOCAL_IPC_ONLY`.
+    // 1. Markdown `--ipc-smoke <wrapper> --board` evaluates wired M03 and M08 live
+    //    (2/16 PASS) and leaves the remaining 14 rows untouched by `LOCAL_IPC_ONLY`.
     let md_out = Command::new(matrix_bin())
         .arg("--ipc-smoke")
         .arg(&wrapper_path)
@@ -130,7 +130,7 @@ fn self_contained_cli_ipc_smoke_and_board_json_parse_cleanly_without_external_bi
     let md = String::from_utf8(md_out.stdout).expect("valid UTF-8 markdown");
     assert!(md.contains(STANDING_DISCLOSURES));
     assert!(md.contains(
-        "Compatibility: **1/16 PASS** (0 FAIL, 15 NOT_RUN) · Verification: **0/16 COMPLETE** (1 PARTIAL, 15 NOT_RUN)"
+        "Compatibility: **2/16 PASS** (0 FAIL, 14 NOT_RUN) · Verification: **0/16 COMPLETE** (2 PARTIAL, 14 NOT_RUN)"
     ));
     assert!(md.contains("## Live Streamer IPC Smoke (LOCAL_IPC_ONLY)"));
     assert!(md.contains("forwarded=1"));
@@ -172,13 +172,13 @@ fn self_contained_cli_ipc_smoke_and_board_json_parse_cleanly_without_external_bi
         doc2["ipc_smoke_runtime"]["tck_pid"]
     );
 
-    assert_eq!(doc["summary"]["pass"], 1);
+    assert_eq!(doc["summary"]["pass"], 2);
     assert_eq!(doc["summary"]["fail"], 0);
-    assert_eq!(doc["summary"]["not_run"], 15);
+    assert_eq!(doc["summary"]["not_run"], 14);
     assert_eq!(doc["summary"]["total"], 16);
     assert_eq!(doc["summary"]["verification_complete"], 0);
-    assert_eq!(doc["summary"]["verification_partial"], 1);
-    assert_eq!(doc["summary"]["verification_not_run"], 15);
+    assert_eq!(doc["summary"]["verification_partial"], 2);
+    assert_eq!(doc["summary"]["verification_not_run"], 14);
 
     let smoke = &doc["ipc_smoke"];
     assert_eq!(smoke["status"], "PASS");

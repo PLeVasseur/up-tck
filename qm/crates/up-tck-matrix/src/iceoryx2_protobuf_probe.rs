@@ -43,9 +43,7 @@ use up_core::{
     AuthorityName, EncodingId, EntityId, NoEnvelope, TopicAddress, UAttributes, UAttributesRef,
     UMessageType, UPriority, UStatusCode, UUID, UUri,
 };
-use up_transport_iceoryx2::{
-    Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber, ShmServiceConfig, TransportError,
-};
+use up_transport_iceoryx2::{Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber, TransportError};
 use up_wire_e2e::{
     CanonicalEndpoint, DataId, E2eEnvelope, E2eProfile1, FrameKind, Incarnation, OriginKind,
     SequenceCounter, SequenceStamp, StartMillis,
@@ -63,11 +61,11 @@ use crate::process_harness::{
     resolve_self_matrix_binary, wait_for_ready_file, wait_pair_bounded, write_ready_file_atomic,
 };
 
-const PROBE_AUTHORITY: &[u8] = b"veh.tck";
-const PROBE_TYPE_ID: u16 = 0x10AB;
-const PROBE_INSTANCE_ID: u16 = 1;
-const PROBE_MAJOR_VERSION: u8 = 1;
-const PROBE_TOPIC_RESOURCE: u16 = 0x8001;
+pub(crate) const PROBE_AUTHORITY: &[u8] = b"veh.tck";
+pub(crate) const PROBE_TYPE_ID: u16 = 0x10AB;
+pub(crate) const PROBE_INSTANCE_ID: u16 = 1;
+pub(crate) const PROBE_MAJOR_VERSION: u8 = 1;
+pub(crate) const PROBE_TOPIC_RESOURCE: u16 = 0x8001;
 
 /// Registry-assigned plain Protobuf payload encoding identifier (`2`,
 /// `UPAYLOAD_FORMAT_PROTOBUF`, `UPProtocol.Wires.Protobuf.encodingId`),
@@ -95,14 +93,118 @@ const _: () = {
 const PROBE_TTL_MS: u32 = 5_000;
 const PROBE_E2E_SEQ: u64 = 1;
 
-const PROBE_MAX_META: usize = 128;
-const PROBE_MAX_PAYLOAD: usize = 256;
+pub(crate) use shm_v0::{
+    PROBE_MAX_META, PROBE_MAX_PAYLOAD, default_shm_config, publish_loaned_v0_frame,
+    receive_v0_sample,
+};
+
 const ABORT_META_LEN: usize = 32;
 const ABORT_PAYLOAD_LEN: usize = 96;
 const ABORT_CANARY_LEN: usize = ABORT_META_LEN + ABORT_PAYLOAD_LEN;
 
 const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_TIMEOUT_MS: u64 = 8_000;
+
+/// Transport-only `v0` SHM framing helpers with zero wire-codec or E2E imports,
+/// shared by both safety-domain workers and untrusted QM relay workers.
+pub(crate) mod shm_v0 {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use up_transport_iceoryx2::{Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber, ShmServiceConfig};
+
+    pub(crate) const PROBE_MAX_META: usize = 128;
+    pub(crate) const PROBE_MAX_PAYLOAD: usize = 256;
+
+    pub(crate) struct ReceivedV0Frame {
+        pub(crate) metadata_len: u64,
+        pub(crate) metadata: Vec<u8>,
+        pub(crate) payload: Vec<u8>,
+    }
+
+    pub(crate) fn default_shm_config<'a>(service: &'a str, root: &'a str) -> ShmServiceConfig<'a> {
+        ShmServiceConfig::new(service, PROBE_MAX_META, PROBE_MAX_PAYLOAD)
+            .with_root_path(root)
+            .with_max_publishers(1)
+            .with_max_subscribers(1)
+    }
+
+    pub(crate) fn receive_v0_sample(
+        subscriber: &Iceoryx2ShmSubscriber,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<ReceivedV0Frame, String> {
+        let deadline = Instant::now() + timeout;
+        let sample = loop {
+            let _ = subscriber.update_connections();
+            match subscriber.receive() {
+                Ok(Some(sample)) => break sample,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!("{label} timed out waiting for SHM sample"));
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => return Err(format!("{label} receive failed: {err}")),
+            }
+        };
+
+        let header = *sample.header();
+        if header.version != 0
+            || header.reserved != [0_u8; 7]
+            || header.alignment != 1
+            || header.payload_offset != header.metadata_len
+        {
+            return Err(format!("{label} invalid v0 header: {header:?}"));
+        }
+
+        Ok(ReceivedV0Frame {
+            metadata_len: header.metadata_len,
+            metadata: sample.metadata().to_vec(),
+            payload: sample.payload().to_vec(),
+        })
+    }
+
+    pub(crate) fn publish_loaned_v0_frame(
+        cfg: &ShmServiceConfig<'_>,
+        meta_bytes: &[u8],
+        payload_bytes: &[u8],
+        label: &str,
+    ) -> Result<(Iceoryx2ShmPublisher, usize, u64), String> {
+        let mut publisher = Iceoryx2ShmPublisher::open_or_create(cfg)
+            .map_err(|err| format!("{label} open: {err}"))?;
+        let (delivered, frame_seq) =
+            publish_loaned_v0_frame_on(&mut publisher, meta_bytes, payload_bytes, label)?;
+        Ok((publisher, delivered, frame_seq))
+    }
+
+    pub(crate) fn publish_loaned_v0_frame_on(
+        publisher: &mut Iceoryx2ShmPublisher,
+        meta_bytes: &[u8],
+        payload_bytes: &[u8],
+        label: &str,
+    ) -> Result<(usize, u64), String> {
+        publisher
+            .update_connections()
+            .map_err(|err| format!("{label} update_connections: {err}"))?;
+
+        let mut loan = publisher
+            .loan_frame(meta_bytes.len(), payload_bytes.len())
+            .map_err(|err| format!("{label} loan_frame: {err}"))?;
+        loan.metadata_mut().copy_from_slice(meta_bytes);
+        loan.payload_mut().copy_from_slice(payload_bytes);
+        let receipt = loan.send().map_err(|err| format!("{label} send: {err}"))?;
+
+        if receipt.header.alignment != 1 || receipt.header.version != 0 {
+            return Err(format!(
+                "{label} unexpected v0 header: {:?}",
+                receipt.header
+            ));
+        }
+
+        Ok((receipt.delivered_subscribers, receipt.frame_seq))
+    }
+}
 
 fn spawn_worker(worker_bin: &Path, mode: &str, args: &[String]) -> Result<ChildKillGuard, String> {
     let child = Command::new(worker_bin)
@@ -177,7 +279,7 @@ fn run_verified_worker_pair(
     })
 }
 
-fn fresh_uuid_v7(nonce: u64) -> UUID {
+pub(crate) fn fresh_uuid_v7(nonce: u64) -> UUID {
     let raw_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0x0190_e4c3_1a2b_u64, |d| {
@@ -194,7 +296,7 @@ fn fresh_uuid_v7(nonce: u64) -> UUID {
     UUID::from_words(msb, lsb)
 }
 
-fn build_topic_uri(
+pub(crate) fn build_topic_uri(
     authority: &[u8],
     type_id: u16,
     instance_id: u16,
@@ -212,7 +314,7 @@ fn build_topic_uri(
     .map_err(|err| format!("topic UUri invalid: {err:?}"))
 }
 
-fn probe_topic_uri() -> Result<UUri, String> {
+pub(crate) fn probe_topic_uri() -> Result<UUri, String> {
     build_topic_uri(
         PROBE_AUTHORITY,
         PROBE_TYPE_ID,
@@ -222,7 +324,7 @@ fn probe_topic_uri() -> Result<UUri, String> {
     )
 }
 
-fn derive_publish_data_id(uri: &UUri, route_resource: u16) -> Result<DataId, String> {
+pub(crate) fn derive_publish_data_id(uri: &UUri, route_resource: u16) -> Result<DataId, String> {
     let endpoint = CanonicalEndpoint {
         authority: uri.authority_bytes(),
         type_id: uri.uentity_type_id(),
@@ -239,16 +341,16 @@ fn derive_publish_data_id(uri: &UUri, route_resource: u16) -> Result<DataId, Str
 ///
 /// Never derived from received untrusted frame metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ProtectedRouteConfig {
-    expected_kind: UMessageType,
-    declared_source: UUri,
-    route_resource: u16,
-    declared_data_id: DataId,
-    protected_encoding: EncodingId,
+pub(crate) struct ProtectedRouteConfig {
+    pub(crate) expected_kind: UMessageType,
+    pub(crate) declared_source: UUri,
+    pub(crate) route_resource: u16,
+    pub(crate) declared_data_id: DataId,
+    pub(crate) protected_encoding: EncodingId,
 }
 
 impl ProtectedRouteConfig {
-    fn for_publish_topic(
+    pub(crate) fn for_publish_topic(
         declared_source: UUri,
         protected_encoding: EncodingId,
     ) -> Result<Self, String> {
@@ -274,12 +376,12 @@ impl ProtectedRouteConfig {
     }
 }
 
-fn probe_protected_route() -> Result<ProtectedRouteConfig, String> {
+pub(crate) fn probe_protected_route() -> Result<ProtectedRouteConfig, String> {
     ProtectedRouteConfig::for_publish_topic(probe_topic_uri()?, PROTOBUF_E2E_PROFILE1_ENCODING)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ProtectedAdmissionError {
+pub(crate) enum ProtectedAdmissionError {
     MetadataDecode(UStatusCode),
     InvalidAttributes(String),
     WrongMessageKind(Option<UMessageType>),
@@ -299,7 +401,7 @@ enum ProtectedAdmissionError {
 }
 
 impl ProtectedAdmissionError {
-    const fn tag(&self) -> &'static str {
+    pub(crate) const fn tag(&self) -> &'static str {
         match self {
             Self::MetadataDecode(_) => "metadata_decode",
             Self::InvalidAttributes(_) => "invalid_attributes",
@@ -349,10 +451,10 @@ impl fmt::Display for ProtectedAdmissionError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct AdmittedProtectedFrame {
-    data_id: DataId,
-    encoding: EncodingId,
-    inner_bytes: Vec<u8>,
+pub(crate) struct AdmittedProtectedFrame {
+    pub(crate) data_id: DataId,
+    pub(crate) encoding: EncodingId,
+    pub(crate) inner_bytes: Vec<u8>,
 }
 
 /// Fail-closed protected Publish frame admission shared by both the positive
@@ -366,7 +468,7 @@ struct AdmittedProtectedFrame {
 ///    verifies equality with `route.declared_data_id`, and verifies the E2E
 ///    Profile 1 envelope strictly against the pre-declared `[route.declared_data_id]`
 ///    allowlist.
-fn admit_protected_publish_frame(
+pub(crate) fn admit_protected_publish_frame(
     route: &ProtectedRouteConfig,
     expected_uuid: UUID,
     expected_stamp: SequenceStamp,
@@ -455,17 +557,18 @@ fn admit_protected_publish_frame(
     })
 }
 
-fn build_publish_attributes(
+pub(crate) fn build_publish_attributes_with_ttl(
     uuid: UUID,
     topic: &UUri,
     encoding: EncodingId,
+    ttl_ms: u32,
 ) -> Result<UAttributes<0, 0>, String> {
     let topic_addr =
         TopicAddress::new(topic).map_err(|err| format!("TopicAddress::new failed: {err:?}"))?;
     let view = UAttributesRef::publish(uuid, topic_addr)
         .map_err(|err| format!("UAttributesRef::publish failed: {err:?}"))?
         .with_priority(UPriority::CS1)
-        .with_ttl(PROBE_TTL_MS)
+        .with_ttl(ttl_ms)
         .with_encoding(encoding);
     view.validate(true)
         .map_err(|err| format!("UAttributesRef::validate failed: {err:?}"))?;
@@ -476,7 +579,15 @@ fn build_publish_attributes(
     Ok(owned)
 }
 
-fn encode_attributes_wire(attrs: &UAttributes<0, 0>) -> Result<Vec<u8>, String> {
+fn build_publish_attributes(
+    uuid: UUID,
+    topic: &UUri,
+    encoding: EncodingId,
+) -> Result<UAttributes<0, 0>, String> {
+    build_publish_attributes_with_ttl(uuid, topic, encoding, PROBE_TTL_MS)
+}
+
+pub(crate) fn encode_attributes_wire(attrs: &UAttributes<0, 0>) -> Result<Vec<u8>, String> {
     let mut buf = [0_u8; PROBE_MAX_META];
     let len = encode_framed(
         &ProtobufAttributesCodec::<0, 0>::CURRENT,
@@ -490,13 +601,13 @@ fn encode_attributes_wire(attrs: &UAttributes<0, 0>) -> Result<Vec<u8>, String> 
         .ok_or_else(|| "encoded attributes slice out of bounds".to_owned())
 }
 
-fn build_status_payload(prefix: &str, nonce: u64) -> Result<OwnedStatus<64>, String> {
+pub(crate) fn build_status_payload(prefix: &str, nonce: u64) -> Result<OwnedStatus<64>, String> {
     let text = format!("{prefix}-{nonce:016x}");
     OwnedStatus::<64>::with_message(UStatusCode::OK, Some(&text))
         .map_err(|code| format!("OwnedStatus::with_message failed: {code:?}"))
 }
 
-fn encode_plain_status_wire(prefix: &str, nonce: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_plain_status_wire(prefix: &str, nonce: u64) -> Result<Vec<u8>, String> {
     let status = build_status_payload(prefix, nonce)?;
     let mut buf = [0_u8; PROBE_MAX_PAYLOAD];
     let len = encode_framed(&ProtobufStatusCodec::<64>, &NoEnvelope, &status, &mut buf)
@@ -506,7 +617,7 @@ fn encode_plain_status_wire(prefix: &str, nonce: u64) -> Result<Vec<u8>, String>
         .ok_or_else(|| "encoded status slice out of bounds".to_owned())
 }
 
-fn e2e_stamp_for_nonce(nonce: u64) -> Result<SequenceStamp, String> {
+pub(crate) fn e2e_stamp_for_nonce(nonce: u64) -> Result<SequenceStamp, String> {
     let start_ms = 10_000_u64.saturating_add(nonce & 0x00FF_FFFF);
     let entropy = u32::try_from((nonce >> 24) & 0xFFFF_FFFF)
         .map_err(|_| "incarnation entropy conversion failed".to_owned())?;
@@ -518,7 +629,7 @@ fn e2e_stamp_for_nonce(nonce: u64) -> Result<SequenceStamp, String> {
     Ok(SequenceStamp::new(counter, incarnation))
 }
 
-fn push_declared_route_args(args: &mut Vec<String>, route: &ProtectedRouteConfig) {
+pub(crate) fn push_declared_route_args(args: &mut Vec<String>, route: &ProtectedRouteConfig) {
     let authority = String::from_utf8_lossy(route.declared_source.authority_bytes()).into_owned();
     args.extend([
         "--declared-authority".to_owned(),
@@ -538,7 +649,7 @@ fn push_declared_route_args(args: &mut Vec<String>, route: &ProtectedRouteConfig
     ]);
 }
 
-fn parse_declared_route_config(args: &[String]) -> Result<ProtectedRouteConfig, String> {
+pub(crate) fn parse_declared_route_config(args: &[String]) -> Result<ProtectedRouteConfig, String> {
     let authority =
         parse_opt_flag_value(args, "--declared-authority")?.map_or(PROBE_AUTHORITY, str::as_bytes);
     let type_id = parse_opt_u16_hex_flag(args, "--declared-type-id")?.unwrap_or(PROBE_TYPE_ID);
@@ -564,7 +675,7 @@ fn parse_declared_route_config(args: &[String]) -> Result<ProtectedRouteConfig, 
     Ok(route)
 }
 
-fn parse_pub_source_and_encoding(
+pub(crate) fn parse_pub_source_and_encoding(
     args: &[String],
     default_encoding: EncodingId,
 ) -> Result<(UUri, EncodingId), String> {
@@ -582,18 +693,11 @@ fn parse_pub_source_and_encoding(
     Ok((source, encoding))
 }
 
-fn parse_uuid_flags(args: &[String]) -> Result<UUID, String> {
+pub(crate) fn parse_uuid_flags(args: &[String]) -> Result<UUID, String> {
     Ok(UUID::from_words(
         parse_u64_hex_flag(args, "--uuid-msb")?,
         parse_u64_hex_flag(args, "--uuid-lsb")?,
     ))
-}
-
-fn default_shm_config<'a>(service: &'a str, root: &'a str) -> ShmServiceConfig<'a> {
-    ShmServiceConfig::new(service, PROBE_MAX_META, PROBE_MAX_PAYLOAD)
-        .with_root_path(root)
-        .with_max_publishers(1)
-        .with_max_subscribers(1)
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -646,7 +750,10 @@ fn make_nonzero_abort_canary(
     (meta, payload, combined)
 }
 
-fn prepare_shm_subdir(tmp: &PrivateTempDir, name: &str) -> Result<(String, PathBuf), String> {
+pub(crate) fn prepare_shm_subdir(
+    tmp: &PrivateTempDir,
+    name: &str,
+) -> Result<(String, PathBuf), String> {
     let shm_dir = tmp.path().join("shm").join(name);
     let sync_dir = tmp.path().join("sync").join(name);
     fs::create_dir_all(&shm_dir).map_err(|err| format!("create shm dir failed: {err}"))?;
@@ -962,7 +1069,7 @@ fn run_bitflip_fault(
     })
 }
 
-fn failed_subcase(subcase_id: &str) -> SubcaseObservation {
+pub(crate) fn failed_subcase(subcase_id: &str) -> SubcaseObservation {
     SubcaseObservation {
         subcase_id: subcase_id.to_owned(),
         observed_sent: 1,
@@ -976,7 +1083,7 @@ fn failed_subcase(subcase_id: &str) -> SubcaseObservation {
     }
 }
 
-fn failed_fault(fault: FaultInjectionKind, err: String) -> FaultCheckEvidence {
+pub(crate) fn failed_fault(fault: FaultInjectionKind, err: String) -> FaultCheckEvidence {
     FaultCheckEvidence {
         fault,
         injected_events: 1,
@@ -1067,95 +1174,25 @@ pub fn run_internal_shm_protobuf_worker(mode: &str, args: &[String]) -> Result<(
     }
 }
 
-struct ReceivedV0Frame {
-    metadata_len: u64,
-    metadata: Vec<u8>,
-    payload: Vec<u8>,
+pub(crate) struct SealedE2eWireFrame {
+    pub(crate) meta_bytes: Vec<u8>,
+    pub(crate) framed_payload: Vec<u8>,
+    pub(crate) data_id: DataId,
+    pub(crate) encoding: EncodingId,
+    pub(crate) stamp: SequenceStamp,
 }
 
-fn receive_v0_sample(
-    subscriber: &Iceoryx2ShmSubscriber,
-    timeout: Duration,
-    label: &str,
-) -> Result<ReceivedV0Frame, String> {
-    let deadline = Instant::now() + timeout;
-    let sample = loop {
-        let _ = subscriber.update_connections();
-        match subscriber.receive() {
-            Ok(Some(sample)) => break sample,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    return Err(format!("{label} timed out waiting for SHM sample"));
-                }
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(err) => return Err(format!("{label} receive failed: {err}")),
-        }
-    };
-
-    let header = *sample.header();
-    if header.version != 0
-        || header.reserved != [0_u8; 7]
-        || header.alignment != 1
-        || header.payload_offset != header.metadata_len
-    {
-        return Err(format!("{label} invalid v0 header: {header:?}"));
-    }
-
-    Ok(ReceivedV0Frame {
-        metadata_len: header.metadata_len,
-        metadata: sample.metadata().to_vec(),
-        payload: sample.payload().to_vec(),
-    })
-}
-
-fn publish_loaned_v0_frame(
-    cfg: &ShmServiceConfig<'_>,
-    meta_bytes: &[u8],
-    payload_bytes: &[u8],
-    label: &str,
-) -> Result<(Iceoryx2ShmPublisher, usize, u64), String> {
-    let mut publisher =
-        Iceoryx2ShmPublisher::open_or_create(cfg).map_err(|err| format!("{label} open: {err}"))?;
-    publisher
-        .update_connections()
-        .map_err(|err| format!("{label} update_connections: {err}"))?;
-
-    let mut loan = publisher
-        .loan_frame(meta_bytes.len(), payload_bytes.len())
-        .map_err(|err| format!("{label} loan_frame: {err}"))?;
-    loan.metadata_mut().copy_from_slice(meta_bytes);
-    loan.payload_mut().copy_from_slice(payload_bytes);
-    let receipt = loan.send().map_err(|err| format!("{label} send: {err}"))?;
-
-    if receipt.header.alignment != 1 || receipt.header.version != 0 {
-        return Err(format!(
-            "{label} unexpected v0 header: {:?}",
-            receipt.header
-        ));
-    }
-
-    Ok((publisher, receipt.delivered_subscribers, receipt.frame_seq))
-}
-
-struct SealedE2eWireFrame {
-    meta_bytes: Vec<u8>,
-    framed_payload: Vec<u8>,
-    data_id: DataId,
-    encoding: EncodingId,
-    stamp: SequenceStamp,
-}
-
-fn build_e2e_wire_frame(
+pub(crate) fn build_e2e_wire_frame_with_ttl(
     args: &[String],
     uuid: UUID,
     nonce: u64,
+    ttl_ms: u32,
     status_prefix: &str,
     label: &str,
 ) -> Result<SealedE2eWireFrame, String> {
     let (source_topic, encoding) =
         parse_pub_source_and_encoding(args, PROTOBUF_E2E_PROFILE1_ENCODING)?;
-    let attrs = build_publish_attributes(uuid, &source_topic, encoding)?;
+    let attrs = build_publish_attributes_with_ttl(uuid, &source_topic, encoding, ttl_ms)?;
     let meta_bytes = encode_attributes_wire(&attrs)?;
     let data_id = derive_publish_data_id(&source_topic, source_topic.resource_id())?;
     let declared = [data_id];
@@ -1178,6 +1215,16 @@ fn build_e2e_wire_frame(
         encoding,
         stamp,
     })
+}
+
+fn build_e2e_wire_frame(
+    args: &[String],
+    uuid: UUID,
+    nonce: u64,
+    status_prefix: &str,
+    label: &str,
+) -> Result<SealedE2eWireFrame, String> {
+    build_e2e_wire_frame_with_ttl(args, uuid, nonce, PROBE_TTL_MS, status_prefix, label)
 }
 
 fn worker_plain_pub(args: &[String]) -> Result<(), String> {

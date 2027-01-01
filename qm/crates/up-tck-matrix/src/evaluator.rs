@@ -36,19 +36,25 @@ impl ProbeAdapter for UnwiredAdapter {
 }
 
 /// Live matrix adapter executing wired rows (`M03` via two-process `iceoryx2`
-/// with Protobuf Plain/E2E probe) and honestly reporting `NotRun` for all
-/// unwired rows (`M01..M02`, `M04..M16`).
+/// Protobuf Plain/E2E probe and `M08` via four-process cross-domain
+/// `iceoryx2 -> QM Streamer -> zenoh -> QM Streamer -> iceoryx2` Black-Channel
+/// probe) and honestly reporting `NotRun` for all unwired rows
+/// (`M01..M02`, `M04..M07`, `M09..M16`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LiveMatrixAdapter;
 
 impl ProbeAdapter for LiveMatrixAdapter {
     fn run_row(&self, spec: &MatrixRowSpec) -> ProbeOutcome {
-        if spec.id == "M03" {
-            crate::iceoryx2_protobuf_probe::run_iceoryx2_protobuf_probe(spec)
-        } else {
-            ProbeOutcome::NotRun {
-                reason: spec.unwired_not_run_reason.to_owned(),
+        match spec.id {
+            "M03" => crate::iceoryx2_protobuf_probe::run_iceoryx2_protobuf_probe(spec),
+            "M08" => {
+                crate::black_channel_iceoryx2_zenoh_probe::run_black_channel_iceoryx2_zenoh_probe(
+                    spec,
+                )
             }
+            _ => ProbeOutcome::NotRun {
+                reason: spec.unwired_not_run_reason.to_owned(),
+            },
         }
     }
 }

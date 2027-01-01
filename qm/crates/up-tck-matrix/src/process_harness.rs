@@ -9,7 +9,7 @@
 //! executable binary resolution (`resolve_self_matrix_binary`), atomic
 //! ready-file synchronization, and CLI flag/hex parsing helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::fs::{self, DirBuilder};
@@ -303,6 +303,101 @@ pub(crate) fn wait_pair_bounded(
     Ok((first_out, second_out))
 }
 
+/// Waits for a cohort of distinct spawned child processes under one shared
+/// deadline, verifying all child PIDs are pairwise distinct and distinct from
+/// the coordinator PID. If any child exits non-zero, errors, or times out,
+/// kills and reaps all remaining children immediately.
+pub(crate) fn wait_group_bounded(
+    mut children: Vec<(&'static str, ChildKillGuard)>,
+    timeout: Duration,
+) -> Result<Vec<BoundedChildOutput>, String> {
+    let harness_pid = std::process::id();
+    let mut seen_pids = BTreeSet::new();
+    seen_pids.insert(harness_pid);
+    let mut dup_info: Option<(&'static str, u32)> = None;
+    for &(label, ref guard) in &children {
+        if !seen_pids.insert(guard.pid()) {
+            dup_info = Some((label, guard.pid()));
+            break;
+        }
+    }
+    if let Some((label, dup)) = dup_info {
+        for (_, g) in &mut children {
+            g.kill_and_reap();
+        }
+        return Err(format!(
+            "distinct OS PID invariant violated: duplicate pid={dup} on worker '{label}' (harness={harness_pid})"
+        ));
+    }
+
+    let deadline = Instant::now() + timeout;
+    let total = children.len();
+    let mut outputs: Vec<Option<BoundedChildOutput>> = (0..total).map(|_| None).collect();
+    let mut remaining = total;
+
+    while remaining > 0 {
+        for idx in 0..total {
+            if outputs[idx].is_some() {
+                continue;
+            }
+            let (label, guard) = &mut children[idx];
+            match guard.try_take_exited() {
+                Ok(Some(out)) => {
+                    if !out.status.success() {
+                        let fail_label = *label;
+                        let fail_pid = out.pid;
+                        let fail_status = out.status;
+                        let fail_stderr = out.stderr.clone();
+                        for (_, g) in &mut children {
+                            g.kill_and_reap();
+                        }
+                        return Err(format!(
+                            "{fail_label} pid={fail_pid} failed ({fail_status}): {fail_stderr}"
+                        ));
+                    }
+                    outputs[idx] = Some(out);
+                    remaining = remaining.saturating_sub(1);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let fail_label = *label;
+                    for (_, g) in &mut children {
+                        g.kill_and_reap();
+                    }
+                    return Err(format!("{fail_label} wait failed: {err}"));
+                }
+            }
+        }
+
+        if remaining == 0 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let mut timed_out = Vec::new();
+            for (idx, (label, guard)) in children.iter_mut().enumerate() {
+                if outputs[idx].is_none() {
+                    let pid = guard.pid();
+                    guard.kill_and_reap();
+                    let (_stdout, stderr) = guard.join_readers();
+                    timed_out.push(format!("{label}(pid={pid}, stderr='{}')", stderr.trim()));
+                }
+            }
+            return Err(format!(
+                "worker cohort exceeded exit deadline ({} ms) and remaining workers were killed and reaped: {}",
+                timeout.as_millis(),
+                timed_out.join("; ")
+            ));
+        }
+        thread::sleep(CHILD_WAIT_POLL_INTERVAL);
+    }
+
+    outputs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, opt)| opt.ok_or_else(|| format!("missing collected output for worker #{idx}")))
+        .collect()
+}
+
 /// Executable file validation failure carrying target path and plain-text detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BinaryCheckError {
@@ -562,9 +657,19 @@ pub(crate) fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Result<&'a
     parse_opt_flag_value(args, flag)?.ok_or_else(|| format!("missing required flag {flag}"))
 }
 
+/// Returns `true` if `flag` appears as a standalone CLI token in `args`.
+pub(crate) fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|arg| arg == flag)
+}
+
 pub(crate) fn parse_u64_hex_flag(args: &[String], flag: &str) -> Result<u64, String> {
     let raw = parse_flag_value(args, flag)?;
     u64::from_str_radix(raw, 16).map_err(|err| format!("invalid hex u64 for {flag}: {err}"))
+}
+
+pub(crate) fn parse_u16_hex_flag(args: &[String], flag: &str) -> Result<u16, String> {
+    let raw = parse_flag_value(args, flag)?;
+    u16::from_str_radix(raw, 16).map_err(|err| format!("invalid hex u16 for {flag}: {err}"))
 }
 
 pub(crate) fn parse_opt_u16_hex_flag(args: &[String], flag: &str) -> Result<Option<u16>, String> {
@@ -650,6 +755,9 @@ mod tests {
             parse_opt_u16_hex_flag(&args, "--hex").expect("hex"),
             Some(0x1a2b)
         );
+        assert_eq!(parse_u16_hex_flag(&args, "--hex").expect("u16 hex"), 0x1a2b);
+        assert!(has_flag(&args, "--dangling"));
+        assert!(!has_flag(&args, "--absent"));
         assert!(parse_flag_value(&args, "--missing").is_err());
         assert!(parse_opt_flag_value(&args, "--dangling").is_err());
     }

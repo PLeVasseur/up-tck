@@ -6,6 +6,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use up_tck_matrix::black_channel_iceoryx2_zenoh_probe::run_internal_black_channel_worker;
 use up_tck_matrix::evaluator::{CapabilityBoard, LiveMatrixAdapter, UnwiredAdapter};
 use up_tck_matrix::iceoryx2_protobuf_probe::run_internal_shm_protobuf_worker;
 use up_tck_matrix::ipc_smoke::{run_internal_ipc_fixture, run_live_streamer_ipc_smoke};
@@ -15,7 +16,7 @@ fn usage() -> &'static str {
     "Usage: up-tck-matrix [--board] [--unwired] [--ipc-smoke [PATH] | ipc-smoke] [--streamer-bin <PATH>] [--format <markdown|json> | --json]\n\
      \n\
      Options:\n\
-       --board                   Evaluate wired matrix rows (live M03 TwoProc; remaining rows NOT_RUN) and print the 16-row board\n\
+       --board                   Evaluate wired matrix rows (live M03 and M08 multi-process probes; remaining rows NOT_RUN) and print the 16-row board\n\
        --unwired                 With --board, skip live probes and print the 0/16 PASS unwired board (zero child spawns)\n\
        --ipc-smoke [PATH]        Run live spawned up-streamer Unix IPC smoke + spawned-child break-test (LOCAL_IPC_ONLY)\n\
        ipc-smoke                 Subcommand alias for --ipc-smoke\n\
@@ -65,6 +66,23 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("up-tck-matrix shm-protobuf worker error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    // Hidden internal child-process worker mode used by `black_channel_iceoryx2_zenoh_probe`
+    // so safety-sender, qm-relay-a, qm-relay-b, and safety-receiver run as four distinct OS
+    // processes across iceoryx2 SHM and Zenoh TCP.
+    if raw_args.first().map(String::as_str) == Some("--internal-black-channel-worker") {
+        let Some(mode) = raw_args.get(1) else {
+            eprintln!("up-tck-matrix: missing mode for --internal-black-channel-worker");
+            return ExitCode::from(2);
+        };
+        return match run_internal_black_channel_worker(mode, &raw_args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("up-tck-matrix black-channel worker error: {err}");
                 ExitCode::FAILURE
             }
         };
