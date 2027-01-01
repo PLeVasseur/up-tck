@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Bounded synchronous TCP transport loop for `up-tck-agent`.
+//! Bounded synchronous TCP control loop for `up-tck-agent`.
+//!
+//! Current scope: emits the `initialize` handshake and synchronous request/reply
+//! envelopes only. Unsolicited asynchronous `onreceive` push notifications from
+//! live transport listeners are explicitly `UNIMPLEMENTED` until Wave 1-2
+//! transport backends are wired into `up-tck`.
 
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
-use crate::json::{FrameError, JsonError, JsonFrameDecoder};
+use crate::json::{FrameError, JsonError, JsonFrameDecoder, JsonValue, to_json_string};
 use crate::protocol::{AgentSession, Status, TransportBackend, UCode};
 
 /// Default TCP connect timeout.
@@ -90,11 +95,8 @@ impl From<JsonError> for RunnerError {
     }
 }
 
-fn write_json_line(
-    stream: &mut TcpStream,
-    value: &crate::json::JsonValue,
-) -> Result<(), RunnerError> {
-    let mut encoded = value.to_json_string()?;
+fn write_json_line(stream: &mut TcpStream, value: &JsonValue) -> Result<(), RunnerError> {
+    let mut encoded = to_json_string(value)?;
     encoded.push('\n');
     stream.write_all(encoded.as_bytes())?;
     stream.flush()?;
@@ -103,6 +105,11 @@ fn write_json_line(
 
 /// Connects to `manager` and executes the TCK control loop until the manager closes
 /// the socket or a fail-closed protocol/I/O error occurs.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] on connect failure, socket I/O error, framing error,
+/// or truncated EOF.
 pub fn connect_and_run<B: TransportBackend>(
     manager: SocketAddr,
     session: &mut AgentSession<B>,
@@ -113,6 +120,11 @@ pub fn connect_and_run<B: TransportBackend>(
 }
 
 /// Runs the TCK control loop over an established `TcpStream`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] on socket I/O error, framing error, duplicate keys,
+/// serialization failure, or truncated EOF.
 pub fn run_tcp_session<B: TransportBackend>(
     mut stream: TcpStream,
     session: &mut AgentSession<B>,

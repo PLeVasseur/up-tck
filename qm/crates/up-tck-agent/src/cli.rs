@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Strict fail-closed command-line argument parsing for `up-tck-agent`.
+//!
+//! Legacy `socket` transport is intentionally rejected (no silent fallback)
+//! because it is outside the locked 2x2x2 transport architecture (`iceoryx2`,
+//! `lola`, `zenoh`, `mqtt5`).
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -26,7 +30,12 @@ pub enum TransportKind {
 
 impl TransportKind {
     /// Strictly parses a transport name. Unknown names (including legacy `socket`)
-    /// are rejected rather than silently defaulted.
+    /// are rejected fail-closed rather than silently defaulted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::UnknownTransport`] when `raw` is not one of the four
+    /// supported 2x2x2 transports.
     pub fn parse(raw: &str) -> Result<Self, CliError> {
         match raw {
             "iceoryx2" => Ok(Self::Iceoryx2),
@@ -97,7 +106,7 @@ impl fmt::Display for CliError {
             Self::DuplicateFlag(flag) => write!(f, "duplicate argument: {flag}"),
             Self::UnknownTransport(name) => write!(
                 f,
-                "unknown transport '{name}' (expected one of: iceoryx2, lola, zenoh, mqtt5; silent fallback is disabled)"
+                "unknown or unimplemented transport '{name}' (expected one of: iceoryx2, lola, zenoh, mqtt5; legacy socket transport and silent fallback are disabled)"
             ),
             Self::InvalidSdkName(name) => write!(
                 f,
@@ -118,7 +127,7 @@ pub const fn usage_text() -> &'static str {
     "Usage: up-tck-agent --transport <iceoryx2|lola|zenoh|mqtt5> --sdkname <name> [--manager <addr:port>]\n\
      \n\
      Options:\n\
-       --transport <name>    Required transport backend (iceoryx2, lola, zenoh, mqtt5)\n\
+       --transport <name>    Required transport backend (iceoryx2, lola, zenoh, mqtt5; legacy socket rejected)\n\
        --sdkname <name>      Required SDK instance name sent in initialize (e.g. rust_1)\n\
        --manager <addr:port> Test Manager address (default: 127.0.0.5:33333)\n\
        -h, --help            Print this usage message"
@@ -152,8 +161,13 @@ where
     }
 }
 
-/// Parses command-line arguments (excluding argv[0]) strictly without silent defaults
+/// Parses command-line arguments (excluding `argv[0]`) strictly without silent defaults
 /// for `--transport` or `--sdkname`.
+///
+/// # Errors
+///
+/// Returns [`CliError`] if help is requested, any required flag is missing, a flag is
+/// repeated or unrecognized, or `--transport`/`--sdkname`/`--manager` fails validation.
 pub fn parse_args<I, S>(args: I) -> Result<CliConfig, CliError>
 where
     I: IntoIterator<Item = S>,

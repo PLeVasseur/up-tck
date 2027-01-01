@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Fail-closed TCK TCP JSON control protocol state machine.
+//!
+//! Aligns request shapes with upstream Behave (`authority_name`, nested
+//! `data.payload`, and top-level `payload`). Unwired Day-1 transport actions
+//! explicitly return `UNIMPLEMENTED` (`12`), and unsolicited `onreceive` push
+//! delivery remains `UNIMPLEMENTED` until Wave 1-2 transport backends are wired.
 
 use std::collections::BTreeMap;
 
+use serde::Serialize;
+
 use crate::cli::TransportKind;
-use crate::json::JsonValue;
+use crate::json::{JsonMap, JsonValue, to_json_string};
 
 /// Canonical uProtocol `UCode` status codes (`uprotocol/v1/ustatus.proto`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -88,6 +95,13 @@ pub struct Status {
     pub message: String,
 }
 
+#[derive(Serialize)]
+struct StatusWire<'a> {
+    code: i64,
+    code_name: &'static str,
+    message: &'a str,
+}
+
 impl Status {
     /// Constructs an `OK` status.
     #[must_use]
@@ -116,17 +130,18 @@ impl Status {
     /// Encodes status as the JSON object placed in response `"data"`.
     #[must_use]
     pub fn to_json_value(&self) -> JsonValue {
-        let mut map = BTreeMap::new();
-        map.insert("code".to_owned(), JsonValue::Integer(self.code.number()));
-        map.insert(
-            "code_name".to_owned(),
-            JsonValue::String(self.code.as_str().to_owned()),
-        );
-        map.insert(
-            "message".to_owned(),
-            JsonValue::String(self.message.clone()),
-        );
-        JsonValue::Object(map)
+        let wire = StatusWire {
+            code: self.code.number(),
+            code_name: self.code.as_str(),
+            message: &self.message,
+        };
+        serde_json::to_value(wire).unwrap_or_else(|_| {
+            let mut map = JsonMap::new();
+            map.insert("code".to_owned(), JsonValue::from(self.code.number()));
+            map.insert("code_name".to_owned(), JsonValue::from(self.code.as_str()));
+            map.insert("message".to_owned(), JsonValue::from(self.message.clone()));
+            JsonValue::Object(map)
+        })
     }
 }
 
@@ -142,10 +157,15 @@ pub trait TransportBackend {
     /// Initializes the underlying transport with the manager-assigned URI/config.
     fn initialize_transport(&mut self, data: &JsonValue) -> Status;
 
-    /// Sends a uProtocol message described by `data` and optional `payload`.
+    /// Sends a uProtocol message described by `data` and optional `payload`
+    /// (resolved from top-level `payload` or nested Behave `data.payload`).
     fn send(&mut self, data: &JsonValue, payload: Option<&JsonValue>) -> Status;
 
     /// Registers a listener for the resolved filter key and returns a retained guard handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-OK [`Status`] when the backend rejects listener registration.
     fn register_listener(
         &mut self,
         filter_key: &str,
@@ -158,7 +178,7 @@ pub trait TransportBackend {
 
 /// Day-1 fail-closed backend used until Wave 1-2 transport crates are linked into `up-tck`.
 ///
-/// Every data-plane action explicitly returns `UNIMPLEMENTED` rather than faking `OK`.
+/// Every data-plane action explicitly returns `UNIMPLEMENTED` (`12`) rather than faking `OK`.
 #[derive(Debug, Clone, Copy)]
 pub struct UnwiredBackend {
     kind: TransportKind,
@@ -175,7 +195,7 @@ impl UnwiredBackend {
         Status::error(
             UCode::Unimplemented,
             format!(
-                "transport backend '{}' is not wired for '{action}' in Day-1 bootstrap",
+                "transport backend '{}' is not wired for '{action}' (UNIMPLEMENTED)",
                 self.kind
             ),
         )
@@ -264,47 +284,45 @@ impl<B: TransportBackend> AgentSession<B> {
     /// Builds the initial `initialize` handshake message advertising `data.SDK_name`.
     #[must_use]
     pub fn initialize_message(&self) -> JsonValue {
-        let mut data = BTreeMap::new();
+        let mut data = JsonMap::new();
         data.insert(
             "SDK_name".to_owned(),
-            JsonValue::String(self.sdk_name.clone()),
+            JsonValue::from(self.sdk_name.clone()),
         );
         data.insert(
             "transport".to_owned(),
-            JsonValue::String(self.backend.transport_kind().as_str().to_owned()),
+            JsonValue::from(self.backend.transport_kind().as_str()),
         );
 
-        let mut root = BTreeMap::new();
-        root.insert(
-            "action".to_owned(),
-            JsonValue::String("initialize".to_owned()),
-        );
+        let mut root = JsonMap::new();
+        root.insert("action".to_owned(), JsonValue::from("initialize"));
         root.insert("data".to_owned(), JsonValue::Object(data));
-        root.insert("ue".to_owned(), JsonValue::String(self.sdk_name.clone()));
+        root.insert("ue".to_owned(), JsonValue::from(self.sdk_name.clone()));
         JsonValue::Object(root)
     }
 
     /// Builds an unsolicited `onreceive` notification addressed by `ue`.
+    ///
+    /// Note: unsolicited `onreceive` emission from live transport listeners is
+    /// currently `UNIMPLEMENTED` in [`crate::runner::run_tcp_session`] until
+    /// Wave 1-2 transport backends are wired.
     #[must_use]
     pub fn onreceive_message(&self, data: JsonValue) -> JsonValue {
-        let mut root = BTreeMap::new();
-        root.insert(
-            "action".to_owned(),
-            JsonValue::String("onreceive".to_owned()),
-        );
+        let mut root = JsonMap::new();
+        root.insert("action".to_owned(), JsonValue::from("onreceive"));
         root.insert("data".to_owned(), data);
-        root.insert("ue".to_owned(), JsonValue::String(self.sdk_name.clone()));
+        root.insert("ue".to_owned(), JsonValue::from(self.sdk_name.clone()));
         JsonValue::Object(root)
     }
 
-    /// Builds a protocol error response for framing or malformed message rejection.
+    /// Builds a protocol response envelope correlated by `action`, `test_id`, and `ue`.
     #[must_use]
     pub fn build_response(&self, action: &str, test_id: &str, status: &Status) -> JsonValue {
-        let mut root = BTreeMap::new();
-        root.insert("action".to_owned(), JsonValue::String(action.to_owned()));
+        let mut root = JsonMap::new();
+        root.insert("action".to_owned(), JsonValue::from(action));
         root.insert("data".to_owned(), status.to_json_value());
-        root.insert("test_id".to_owned(), JsonValue::String(test_id.to_owned()));
-        root.insert("ue".to_owned(), JsonValue::String(self.sdk_name.clone()));
+        root.insert("test_id".to_owned(), JsonValue::from(test_id));
+        root.insert("ue".to_owned(), JsonValue::from(self.sdk_name.clone()));
         JsonValue::Object(root)
     }
 
@@ -351,11 +369,11 @@ impl<B: TransportBackend> AgentSession<B> {
         };
 
         let data = obj.get("data");
-        let payload = obj.get("payload");
+        let top_level_payload = obj.get("payload");
 
         let status = match action {
             "initialize_transport" => self.handle_initialize_transport(data),
-            "send" => self.handle_send(data, payload),
+            "send" => self.handle_send(data, top_level_payload),
             "registerlistener" => self.handle_register_listener(data),
             "unregisterlistener" => self.handle_unregister_listener(data),
             unknown => Status::error(
@@ -393,7 +411,11 @@ impl<B: TransportBackend> AgentSession<B> {
         status
     }
 
-    fn handle_send(&mut self, data: Option<&JsonValue>, payload: Option<&JsonValue>) -> Status {
+    fn handle_send(
+        &mut self,
+        data: Option<&JsonValue>,
+        top_level_payload: Option<&JsonValue>,
+    ) -> Status {
         if !self.transport_initialized {
             return Status::error(
                 UCode::FailedPrecondition,
@@ -412,7 +434,10 @@ impl<B: TransportBackend> AgentSession<B> {
                 "send 'data' object must not be empty",
             );
         }
-        self.backend.send(value, payload)
+        // Align with both upstream Behave feature payloads (`data.payload`)
+        // and Python TestManager helper payloads (top-level `payload`).
+        let effective_payload = top_level_payload.or_else(|| map.get("payload"));
+        self.backend.send(value, effective_payload)
     }
 
     fn handle_register_listener(&mut self, data: Option<&JsonValue>) -> Status {
@@ -479,7 +504,13 @@ impl<B: TransportBackend> AgentSession<B> {
 }
 
 /// Computes a deterministic canonical key for a listener filter JSON object so
-/// registered listener guards are retained and matched reliably across commands.
+/// registered listener guards are retained and matched reliably across commands,
+/// preserving exact `u64` identifiers without float rounding collisions.
+///
+/// # Errors
+///
+/// Returns `INVALID_ARGUMENT` if `data` is not a non-empty JSON object or fails
+/// deterministic serialization.
 pub fn canonical_filter_key(data: &JsonValue) -> Result<String, Status> {
     let Some(map) = data.as_object() else {
         return Err(Status::error(
@@ -493,7 +524,7 @@ pub fn canonical_filter_key(data: &JsonValue) -> Result<String, Status> {
             "listener filter 'data' must not be empty",
         ));
     }
-    data.to_json_string()
+    to_json_string(data)
         .map_err(|err| Status::error(UCode::InvalidArgument, format!("invalid filter: {err}")))
 }
 
@@ -517,6 +548,21 @@ mod tests {
                 .and_then(JsonValue::as_str),
             Some("rust_1")
         );
+    }
+
+    #[test]
+    fn canonical_filter_key_distinguishes_large_u64_identifiers() {
+        let a = parse_json(
+            r#"{"authority_name":"me_authority","ue_id":9223372036854775808,"resource_id":32769}"#,
+        )
+        .expect("parse filter a");
+        let b = parse_json(
+            r#"{"authority_name":"me_authority","ue_id":9223372036854775809,"resource_id":32769}"#,
+        )
+        .expect("parse filter b");
+        let key_a = canonical_filter_key(&a).expect("key a");
+        let key_b = canonical_filter_key(&b).expect("key b");
+        assert_ne!(key_a, key_b);
     }
 
     #[test]

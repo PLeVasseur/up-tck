@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use up_tck_matrix::evaluator::{CapabilityBoard, DayOneUnwiredAdapter};
-use up_tck_matrix::ipc_smoke::run_live_streamer_ipc_smoke;
+use up_tck_matrix::ipc_smoke::{run_internal_ipc_fixture, run_live_streamer_ipc_smoke};
 use up_tck_matrix::render::{BoardFormat, render_ipc_smoke_only};
 
 fn usage() -> &'static str {
@@ -15,7 +15,7 @@ fn usage() -> &'static str {
      \n\
      Options:\n\
        --board                   Print the 16-row (M01..M16) capability board (0/16 PASS, 16 NOT_RUN)\n\
-       --ipc-smoke [PATH]        Run live spawned up-streamer Unix IPC smoke + planted-bug break-test (LOCAL_IPC_ONLY)\n\
+       --ipc-smoke [PATH]        Run live spawned up-streamer Unix IPC smoke + spawned-child break-test (LOCAL_IPC_ONLY)\n\
        ipc-smoke                 Subcommand alias for --ipc-smoke\n\
        --streamer-bin <PATH>     Explicit path to compiled up-streamer binary (overrides UP_STREAMER_BIN)\n\
        --format <markdown|json>  Output format (default: markdown)\n\
@@ -34,11 +34,29 @@ fn parse_format(val: &str) -> Result<BoardFormat, String> {
 }
 
 fn main() -> ExitCode {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+
+    // Hidden internal child-process fixture mode used by `ipc_smoke` break-tests
+    // so faulty children exercise the exact same spawn + ready-file + socket harness.
+    if raw_args.first().map(String::as_str) == Some("--internal-ipc-fixture") {
+        let Some(mode) = raw_args.get(1) else {
+            eprintln!("up-tck-matrix: missing mode for --internal-ipc-fixture");
+            return ExitCode::from(2);
+        };
+        return match run_internal_ipc_fixture(mode, &raw_args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("up-tck-matrix fixture error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let mut show_board = false;
     let mut run_ipc_smoke = false;
     let mut streamer_bin: Option<PathBuf> = None;
     let mut format = BoardFormat::Markdown;
-    let mut args = env::args().skip(1).peekable();
+    let mut args = raw_args.into_iter().peekable();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {

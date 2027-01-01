@@ -1,167 +1,54 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Zero-dependency RFC 8259 JSON parser, deterministic emitter, and streaming
-//! object frame decoder for split and coalesced TCP reads.
+//! Strict RFC 8259 JSON codec and streaming object frame decoder backed by
+//! `serde` and `serde_json`.
+//!
+//! Security and determinism invariants enforced on every frame:
+//! - Exact per-object byte cap (`MAX_FRAME_BYTES = 1 MiB`), separating adjacent
+//!   valid frames cleanly before rejecting oversized objects.
+//! - Identical container depth limit (`MAX_JSON_DEPTH = 64`) on framing, parsing,
+//!   and serialization (including empty innermost containers).
+//! - Strict duplicate object key rejection at every nesting level.
+//! - Exact `u64` and `i64` integer preservation via `serde_json::Number` (avoiding
+//!   `f64` precision collisions above `i64::MAX`, e.g. `9223372036854775808` vs
+//!   `9223372036854775809`).
+//! - Deterministic sorted key order (`serde_json::Map` uses `BTreeMap` by default).
 
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::fmt;
 
-/// Maximum JSON container nesting depth permitted during decode and framing.
+use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
+
+/// Maximum JSON container nesting depth permitted during framing, parsing, and serialization.
+///
+/// Depth is counted by container nesting: a scalar has depth `0`, `[]` or `{}` has
+/// depth `1`, and 64 nested containers is the maximum permitted depth; 65 is rejected.
 pub const MAX_JSON_DEPTH: usize = 64;
 
-/// Maximum buffered byte length of a single incoming JSON object frame (1 MiB).
+/// Maximum byte length of a single incoming JSON object frame (1 MiB).
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
 
-/// JSON value AST with deterministic object key ordering (`BTreeMap`).
-#[derive(Debug, Clone, PartialEq)]
-pub enum JsonValue {
-    /// JSON `null`.
-    Null,
-    /// JSON boolean.
-    Bool(bool),
-    /// Exact signed 64-bit integer.
-    Integer(i64),
-    /// Finite IEEE-754 floating-point number.
-    Float(f64),
-    /// UTF-8 JSON string.
-    String(String),
-    /// Ordered JSON array.
-    Array(Vec<JsonValue>),
-    /// Deterministic JSON object.
-    Object(BTreeMap<String, JsonValue>),
-}
+/// Canonical JSON value backed by `serde_json::Value` (`BTreeMap` object ordering
+/// and exact `u64`/`i64` integer storage).
+pub type JsonValue = serde_json::Value;
 
-impl JsonValue {
-    /// Builds an empty JSON object.
-    #[must_use]
-    pub fn object() -> Self {
-        Self::Object(BTreeMap::new())
-    }
-
-    /// Returns this value as a string slice if it is `JsonValue::String`.
-    #[must_use]
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::String(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    /// Returns this value as an `i64` if it is `JsonValue::Integer`.
-    #[must_use]
-    pub const fn as_i64(&self) -> Option<i64> {
-        match self {
-            Self::Integer(v) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Returns this value as an object map if it is `JsonValue::Object`.
-    #[must_use]
-    pub const fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
-        match self {
-            Self::Object(map) => Some(map),
-            _ => None,
-        }
-    }
-
-    /// Looks up a field on a `JsonValue::Object`.
-    #[must_use]
-    pub fn get(&self, key: &str) -> Option<&JsonValue> {
-        self.as_object().and_then(|map| map.get(key))
-    }
-
-    /// Serializes this JSON value into a compact deterministic RFC 8259 string.
-    pub fn to_json_string(&self) -> Result<String, JsonError> {
-        let mut out = String::new();
-        self.write_json(&mut out, 0)?;
-        Ok(out)
-    }
-
-    fn write_json(&self, out: &mut String, depth: usize) -> Result<(), JsonError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(JsonError::DepthLimitExceeded);
-        }
-        match self {
-            Self::Null => out.push_str("null"),
-            Self::Bool(true) => out.push_str("true"),
-            Self::Bool(false) => out.push_str("false"),
-            Self::Integer(v) => {
-                use fmt::Write as _;
-                let _ = write!(out, "{v}");
-            }
-            Self::Float(v) => {
-                if !v.is_finite() {
-                    return Err(JsonError::NonFiniteFloat);
-                }
-                use fmt::Write as _;
-                let _ = write!(out, "{v}");
-            }
-            Self::String(s) => write_escaped_string(s, out),
-            Self::Array(items) => {
-                out.push('[');
-                for (idx, item) in items.iter().enumerate() {
-                    if idx > 0 {
-                        out.push(',');
-                    }
-                    item.write_json(out, depth + 1)?;
-                }
-                out.push(']');
-            }
-            Self::Object(map) => {
-                out.push('{');
-                for (idx, (k, v)) in map.iter().enumerate() {
-                    if idx > 0 {
-                        out.push(',');
-                    }
-                    write_escaped_string(k, out);
-                    out.push(':');
-                    v.write_json(out, depth + 1)?;
-                }
-                out.push('}');
-            }
-        }
-        Ok(())
-    }
-}
-
-fn write_escaped_string(raw: &str, out: &mut String) {
-    out.push('"');
-    for ch in raw.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
+/// Canonical deterministic JSON object map (`serde_json::Map`).
+pub type JsonMap = serde_json::Map<String, JsonValue>;
 
 /// JSON parsing or serialization error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonError {
     /// Unexpected end of input while parsing.
     UnexpectedEof,
-    /// Unexpected token or byte at offset.
-    UnexpectedChar { offset: usize, detail: String },
-    /// Trailing non-whitespace characters after root value.
-    TrailingData { offset: usize },
+    /// Syntax or structural JSON error reported by `serde_json`.
+    Syntax { detail: String },
+    /// Trailing non-whitespace characters after the root value.
+    TrailingData { detail: String },
     /// Nesting exceeded `MAX_JSON_DEPTH`.
     DepthLimitExceeded,
-    /// Invalid string escape or Unicode surrogate pair.
-    InvalidEscape { offset: usize },
-    /// Invalid number literal.
-    InvalidNumber { offset: usize },
-    /// Attempted to serialize NaN or Infinity.
+    /// Duplicate key encountered in a JSON object.
+    DuplicateKey { key: String },
+    /// Attempted to parse or serialize a non-finite floating-point value.
     NonFiniteFloat,
 }
 
@@ -169,343 +56,215 @@ impl fmt::Display for JsonError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnexpectedEof => f.write_str("unexpected end of JSON input"),
-            Self::UnexpectedChar { offset, detail } => {
-                write!(f, "JSON syntax error at byte {offset}: {detail}")
-            }
-            Self::TrailingData { offset } => {
-                write!(f, "unexpected trailing JSON data at byte {offset}")
-            }
+            Self::Syntax { detail } => write!(f, "JSON syntax error: {detail}"),
+            Self::TrailingData { detail } => write!(f, "unexpected trailing JSON data: {detail}"),
             Self::DepthLimitExceeded => {
                 write!(f, "JSON nesting exceeded limit ({MAX_JSON_DEPTH})")
             }
-            Self::InvalidEscape { offset } => {
-                write!(f, "invalid JSON escape sequence at byte {offset}")
-            }
-            Self::InvalidNumber { offset } => {
-                write!(f, "invalid JSON number literal at byte {offset}")
-            }
-            Self::NonFiniteFloat => f.write_str("cannot serialize non-finite JSON float"),
+            Self::DuplicateKey { key } => write!(f, "duplicate JSON object key '{key}'"),
+            Self::NonFiniteFloat => f.write_str("non-finite JSON float is not permitted"),
         }
     }
 }
 
 impl std::error::Error for JsonError {}
 
-/// Parses a single complete RFC 8259 JSON value.
-pub fn parse_json(input: &str) -> Result<JsonValue, JsonError> {
-    let mut parser = Parser::new(input);
-    parser.skip_ws();
-    let value = parser.parse_value(0)?;
-    parser.skip_ws();
-    if parser.pos < parser.bytes.len() {
-        return Err(JsonError::TrailingData { offset: parser.pos });
+/// Verifies that `value` does not exceed `MAX_JSON_DEPTH` container levels.
+fn validate_value_depth(value: &JsonValue, current_depth: usize) -> Result<(), JsonError> {
+    match value {
+        JsonValue::Array(items) => {
+            let next_depth = current_depth + 1;
+            if next_depth > MAX_JSON_DEPTH {
+                return Err(JsonError::DepthLimitExceeded);
+            }
+            for item in items {
+                validate_value_depth(item, next_depth)?;
+            }
+            Ok(())
+        }
+        JsonValue::Object(map) => {
+            let next_depth = current_depth + 1;
+            if next_depth > MAX_JSON_DEPTH {
+                return Err(JsonError::DepthLimitExceeded);
+            }
+            for val in map.values() {
+                validate_value_depth(val, next_depth)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
+}
+
+/// Serializes `value` into a compact deterministic RFC 8259 string, enforcing the
+/// same `MAX_JSON_DEPTH` container limit as [`parse_json`].
+///
+/// # Errors
+///
+/// Returns [`JsonError::DepthLimitExceeded`] when nesting exceeds `MAX_JSON_DEPTH`
+/// or [`JsonError::Syntax`] if `serde_json` serialization fails.
+pub fn to_json_string(value: &JsonValue) -> Result<String, JsonError> {
+    validate_value_depth(value, 0)?;
+    serde_json::to_string(value).map_err(|err| JsonError::Syntax {
+        detail: err.to_string(),
+    })
+}
+
+/// Parses a single complete RFC 8259 JSON value with `serde_json`, rejecting
+/// duplicate object keys, trailing data, and nesting deeper than `MAX_JSON_DEPTH`.
+///
+/// # Errors
+///
+/// Returns [`JsonError`] on malformed JSON, trailing data, duplicate keys, or
+/// excessive container nesting.
+pub fn parse_json(input: &str) -> Result<JsonValue, JsonError> {
+    let mut de = serde_json::Deserializer::from_str(input);
+    let mut reject: Option<JsonError> = None;
+    let seed = StrictJsonValueSeed {
+        depth: 0,
+        reject: &mut reject,
+    };
+
+    let value = match seed.deserialize(&mut de) {
+        Ok(val) => val,
+        Err(err) => {
+            if let Some(strict_err) = reject {
+                return Err(strict_err);
+            }
+            if err.is_eof() {
+                return Err(JsonError::UnexpectedEof);
+            }
+            return Err(JsonError::Syntax {
+                detail: err.to_string(),
+            });
+        }
+    };
+
+    de.end().map_err(|err| JsonError::TrailingData {
+        detail: err.to_string(),
+    })?;
     Ok(value)
 }
 
-struct Parser<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
+struct StrictJsonValueSeed<'a> {
+    depth: usize,
+    reject: &'a mut Option<JsonError>,
 }
 
-impl<'a> Parser<'a> {
-    fn new(src: &'a str) -> Self {
-        Self {
-            src,
-            bytes: src.as_bytes(),
-            pos: 0,
-        }
+impl<'de> DeserializeSeed<'de> for StrictJsonValueSeed<'_> {
+    type Value = JsonValue;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StrictJsonValueSeed<'_> {
+    type Value = JsonValue;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid RFC 8259 JSON value without duplicate keys")
     }
 
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(JsonValue::Bool(v))
     }
 
-    fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(JsonValue::Number(serde_json::Number::from(v)))
     }
 
-    fn expect_bytes(&mut self, expected: &[u8]) -> Result<(), JsonError> {
-        let end = self.pos + expected.len();
-        if self.bytes.get(self.pos..end) == Some(expected) {
-            self.pos = end;
-            Ok(())
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(JsonValue::Number(serde_json::Number::from(v)))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        if let Some(num) = serde_json::Number::from_f64(v) {
+            Ok(JsonValue::Number(num))
         } else {
-            Err(JsonError::UnexpectedChar {
-                offset: self.pos,
-                detail: format!("expected '{}'", String::from_utf8_lossy(expected)),
-            })
+            *self.reject = Some(JsonError::NonFiniteFloat);
+            Err(E::custom("non-finite JSON float"))
         }
     }
 
-    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(JsonError::DepthLimitExceeded);
-        }
-        self.skip_ws();
-        let b = self.peek().ok_or(JsonError::UnexpectedEof)?;
-        match b {
-            b'n' => {
-                self.expect_bytes(b"null")?;
-                Ok(JsonValue::Null)
-            }
-            b't' => {
-                self.expect_bytes(b"true")?;
-                Ok(JsonValue::Bool(true))
-            }
-            b'f' => {
-                self.expect_bytes(b"false")?;
-                Ok(JsonValue::Bool(false))
-            }
-            b'"' => self.parse_string().map(JsonValue::String),
-            b'[' => self.parse_array(depth + 1),
-            b'{' => self.parse_object(depth + 1),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            other => Err(JsonError::UnexpectedChar {
-                offset: self.pos,
-                detail: format!("unexpected byte 0x{other:02x}"),
-            }),
-        }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(JsonValue::String(v.to_owned()))
     }
 
-    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(JsonError::DepthLimitExceeded);
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(JsonValue::String(v))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(JsonValue::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(JsonValue::Null)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let next_depth = self.depth + 1;
+        if next_depth > MAX_JSON_DEPTH {
+            *self.reject = Some(JsonError::DepthLimitExceeded);
+            return Err(A::Error::custom("JSON depth limit exceeded"));
         }
-        self.pos += 1; // '['
         let mut items = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
+        while let Some(item) = seq.next_element_seed(StrictJsonValueSeed {
+            depth: next_depth,
+            reject: self.reject,
+        })? {
+            items.push(item);
         }
-        loop {
-            items.push(self.parse_value(depth)?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                Some(_) => {
-                    return Err(JsonError::UnexpectedChar {
-                        offset: self.pos,
-                        detail: "expected ',' or ']' in array".to_owned(),
-                    });
-                }
-                None => return Err(JsonError::UnexpectedEof),
-            }
-        }
+        Ok(JsonValue::Array(items))
     }
 
-    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(JsonError::DepthLimitExceeded);
+    fn visit_map<A>(self, mut map_access: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let next_depth = self.depth + 1;
+        if next_depth > MAX_JSON_DEPTH {
+            *self.reject = Some(JsonError::DepthLimitExceeded);
+            return Err(A::Error::custom("JSON depth limit exceeded"));
         }
-        self.pos += 1; // '{'
-        let mut map = BTreeMap::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(map));
+        let mut map = JsonMap::new();
+        while let Some(key) = map_access.next_key::<String>()? {
+            if map.contains_key(&key) {
+                *self.reject = Some(JsonError::DuplicateKey { key });
+                return Err(A::Error::custom("duplicate JSON object key"));
+            }
+            let val = map_access.next_value_seed(StrictJsonValueSeed {
+                depth: next_depth,
+                reject: self.reject,
+            })?;
+            map.insert(key, val);
         }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err(JsonError::UnexpectedChar {
-                    offset: self.pos,
-                    detail: "expected string key in object".to_owned(),
-                });
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(JsonError::UnexpectedChar {
-                    offset: self.pos,
-                    detail: "expected ':' after object key".to_owned(),
-                });
-            }
-            self.pos += 1;
-            let value = self.parse_value(depth)?;
-            map.insert(key, value);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(map));
-                }
-                Some(_) => {
-                    return Err(JsonError::UnexpectedChar {
-                        offset: self.pos,
-                        detail: "expected ',' or '}' in object".to_owned(),
-                    });
-                }
-                None => return Err(JsonError::UnexpectedEof),
-            }
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, JsonError> {
-        self.pos += 1; // opening '"'
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(out);
-            }
-            if b == b'\\' {
-                let esc_start = self.pos;
-                self.pos += 1;
-                let esc = self.peek().ok_or(JsonError::UnexpectedEof)?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let code = self.parse_hex_u16(esc_start)?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                return Err(JsonError::InvalidEscape { offset: esc_start });
-                            }
-                            self.pos += 2;
-                            let low = self.parse_hex_u16(esc_start)?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err(JsonError::InvalidEscape { offset: esc_start });
-                            }
-                            let combined = 0x10000
-                                + ((u32::from(code) - 0xD800) << 10)
-                                + (u32::from(low) - 0xDC00);
-                            let ch = char::from_u32(combined)
-                                .ok_or(JsonError::InvalidEscape { offset: esc_start })?;
-                            out.push(ch);
-                        } else if (0xDC00..=0xDFFF).contains(&code) {
-                            return Err(JsonError::InvalidEscape { offset: esc_start });
-                        } else {
-                            let ch = char::from_u32(u32::from(code))
-                                .ok_or(JsonError::InvalidEscape { offset: esc_start })?;
-                            out.push(ch);
-                        }
-                    }
-                    _ => return Err(JsonError::InvalidEscape { offset: esc_start }),
-                }
-            } else if b < 0x20 {
-                return Err(JsonError::UnexpectedChar {
-                    offset: self.pos,
-                    detail: "unescaped control character in string".to_owned(),
-                });
-            } else {
-                let rest = &self.src[self.pos..];
-                let ch = rest.chars().next().ok_or(JsonError::UnexpectedEof)?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
-            }
-        }
-        Err(JsonError::UnexpectedEof)
-    }
-
-    fn parse_hex_u16(&mut self, err_offset: usize) -> Result<u16, JsonError> {
-        let slice = self
-            .src
-            .get(self.pos..self.pos + 4)
-            .ok_or(JsonError::InvalidEscape { offset: err_offset })?;
-        if !slice.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(JsonError::InvalidEscape { offset: err_offset });
-        }
-        let val = u16::from_str_radix(slice, 16)
-            .map_err(|_| JsonError::InvalidEscape { offset: err_offset })?;
-        self.pos += 4;
-        Ok(val)
-    }
-
-    fn parse_number(&mut self) -> Result<JsonValue, JsonError> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => {
-                self.pos += 1;
-            }
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err(JsonError::InvalidNumber { offset: start }),
-        }
-
-        let mut is_float = false;
-        if self.peek() == Some(b'.') {
-            is_float = true;
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(JsonError::InvalidNumber { offset: start });
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            is_float = true;
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(JsonError::InvalidNumber { offset: start });
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-
-        let token = &self.src[start..self.pos];
-        if !is_float && let Ok(v) = token.parse::<i64>() {
-            return Ok(JsonValue::Integer(v));
-        }
-        let v: f64 = token
-            .parse()
-            .map_err(|_| JsonError::InvalidNumber { offset: start })?;
-        if !v.is_finite() {
-            return Err(JsonError::InvalidNumber { offset: start });
-        }
-        Ok(JsonValue::Float(v))
+        Ok(JsonValue::Object(map))
     }
 }
 
 /// Streaming frame decoding error for TCP JSON control messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameError {
-    /// Incoming buffered frame exceeded `MAX_FRAME_BYTES`.
+    /// A single incoming JSON object exceeded `MAX_FRAME_BYTES`.
     FrameTooLarge { limit: usize },
     /// Frame did not begin with a JSON object `{`.
     InvalidFrameStart { byte: u8 },
-    /// Brace nesting exceeded `MAX_JSON_DEPTH`.
+    /// Container nesting exceeded `MAX_JSON_DEPTH`.
     DepthLimitExceeded,
     /// Frame bytes were not valid UTF-8.
     InvalidUtf8,
-    /// Complete brace-delimited slice was invalid JSON.
+    /// Complete brace-delimited slice was invalid JSON or had duplicate keys.
     InvalidJson(JsonError),
 }
 
@@ -521,7 +280,7 @@ impl fmt::Display for FrameError {
             Self::DepthLimitExceeded => {
                 write!(
                     f,
-                    "JSON frame brace depth exceeded limit ({MAX_JSON_DEPTH})"
+                    "JSON frame container depth exceeded limit ({MAX_JSON_DEPTH})"
                 )
             }
             Self::InvalidUtf8 => f.write_str("JSON frame contained invalid UTF-8"),
@@ -534,13 +293,19 @@ impl std::error::Error for FrameError {}
 
 /// Incremental decoder that extracts top-level JSON objects (`{...}`) from a
 /// byte stream regardless of TCP segmentation, coalescing, or newline delimiters.
+///
+/// Enforces `MAX_FRAME_BYTES` per individual JSON object rather than across
+/// adjacent frames, so a 1 MiB object immediately followed by `{}` decodes as
+/// two valid frames without false rejection.
 #[derive(Debug, Default)]
 pub struct JsonFrameDecoder {
-    buf: Vec<u8>,
-    scan_pos: usize,
-    depth: usize,
+    current: Vec<u8>,
+    completed: VecDeque<Result<Vec<u8>, FrameError>>,
+    brace_depth: usize,
+    container_depth: usize,
     in_string: bool,
     escaped: bool,
+    fatal_error: Option<FrameError>,
 }
 
 impl JsonFrameDecoder {
@@ -550,48 +315,57 @@ impl JsonFrameDecoder {
         Self::default()
     }
 
-    /// Appends received TCP bytes to the internal bounded buffer.
+    /// Feeds received TCP bytes into the incremental object framer.
+    ///
+    /// Separates completed top-level objects as bytes arrive so two adjacent
+    /// valid objects (e.g. a full 1 MiB object followed by `{}`) are never
+    /// rejected due to combined buffer length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrameError::FrameTooLarge`] immediately when the in-progress
+    /// single object exceeds `MAX_FRAME_BYTES` and no earlier complete frame
+    /// is queued ahead of it, or repeats an already-latched fatal framing error.
     pub fn push(&mut self, chunk: &[u8]) -> Result<(), FrameError> {
-        if self.buf.len().saturating_add(chunk.len()) > MAX_FRAME_BYTES {
-            return Err(FrameError::FrameTooLarge {
-                limit: MAX_FRAME_BYTES,
-            });
-        }
-        self.buf.extend_from_slice(chunk);
-        Ok(())
-    }
-
-    /// Returns `true` if non-whitespace unclosed frame bytes remain in the buffer.
-    #[must_use]
-    pub fn has_pending_bytes(&self) -> bool {
-        self.buf
-            .iter()
-            .any(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-    }
-
-    /// Extracts the next complete top-level JSON object frame if available.
-    pub fn next_frame(&mut self) -> Result<Option<JsonValue>, FrameError> {
-        if self.depth == 0 {
-            let leading_ws = self
-                .buf
-                .iter()
-                .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-                .count();
-            if leading_ws > 0 {
-                self.buf.drain(..leading_ws);
-                self.scan_pos = 0;
-            }
-            let Some(&first) = self.buf.first() else {
-                return Ok(None);
-            };
-            if first != b'{' {
-                return Err(FrameError::InvalidFrameStart { byte: first });
-            }
+        if let Some(err) = &self.fatal_error {
+            return Err(err.clone());
         }
 
-        while self.scan_pos < self.buf.len() {
-            let b = self.buf[self.scan_pos];
-            self.scan_pos += 1;
+        for &b in chunk {
+            if self.brace_depth == 0 {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    continue;
+                }
+                if b != b'{' {
+                    let err = FrameError::InvalidFrameStart { byte: b };
+                    self.fatal_error = Some(err.clone());
+                    self.completed.push_back(Err(err));
+                    return Ok(());
+                }
+                self.current.push(b);
+                self.brace_depth = 1;
+                self.container_depth = 1;
+                continue;
+            }
+
+            if self.current.len() >= MAX_FRAME_BYTES {
+                let err = FrameError::FrameTooLarge {
+                    limit: MAX_FRAME_BYTES,
+                };
+                self.current.clear();
+                self.brace_depth = 0;
+                self.container_depth = 0;
+                self.in_string = false;
+                self.escaped = false;
+                self.fatal_error = Some(err.clone());
+                if self.completed.is_empty() {
+                    return Err(err);
+                }
+                self.completed.push_back(Err(err));
+                return Ok(());
+            }
+
+            self.current.push(b);
 
             if self.in_string {
                 if self.escaped {
@@ -607,31 +381,73 @@ impl JsonFrameDecoder {
             match b {
                 b'"' => self.in_string = true,
                 b'{' => {
-                    self.depth += 1;
-                    if self.depth > MAX_JSON_DEPTH {
-                        return Err(FrameError::DepthLimitExceeded);
+                    self.brace_depth += 1;
+                    self.container_depth += 1;
+                    if self.container_depth > MAX_JSON_DEPTH {
+                        let err = FrameError::DepthLimitExceeded;
+                        self.current.clear();
+                        self.brace_depth = 0;
+                        self.container_depth = 0;
+                        self.fatal_error = Some(err.clone());
+                        self.completed.push_back(Err(err));
+                        return Ok(());
+                    }
+                }
+                b'[' => {
+                    self.container_depth += 1;
+                    if self.container_depth > MAX_JSON_DEPTH {
+                        let err = FrameError::DepthLimitExceeded;
+                        self.current.clear();
+                        self.brace_depth = 0;
+                        self.container_depth = 0;
+                        self.fatal_error = Some(err.clone());
+                        self.completed.push_back(Err(err));
+                        return Ok(());
+                    }
+                }
+                b']' => {
+                    if self.container_depth > self.brace_depth {
+                        self.container_depth -= 1;
                     }
                 }
                 b'}' => {
-                    self.depth -= 1;
-                    if self.depth == 0 {
-                        let frame_len = self.scan_pos;
-                        let frame_bytes: Vec<u8> = self.buf.drain(..frame_len).collect();
-                        self.scan_pos = 0;
+                    self.brace_depth -= 1;
+                    self.container_depth = self.container_depth.saturating_sub(1);
+                    if self.brace_depth == 0 {
+                        let frame_bytes = std::mem::take(&mut self.current);
+                        self.container_depth = 0;
                         self.in_string = false;
                         self.escaped = false;
-
-                        let text = std::str::from_utf8(&frame_bytes)
-                            .map_err(|_| FrameError::InvalidUtf8)?;
-                        let value = parse_json(text).map_err(FrameError::InvalidJson)?;
-                        return Ok(Some(value));
+                        self.completed.push_back(Ok(frame_bytes));
                     }
                 }
                 _ => {}
             }
         }
 
-        Ok(None)
+        Ok(())
+    }
+
+    /// Returns `true` if unclosed frame bytes or undecoded frames remain buffered.
+    #[must_use]
+    pub fn has_pending_bytes(&self) -> bool {
+        !self.current.is_empty() || !self.completed.is_empty()
+    }
+
+    /// Extracts and strictly parses the next complete top-level JSON object frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrameError`] on invalid start byte, oversized frame, depth overflow,
+    /// invalid UTF-8, duplicate object keys, or invalid JSON syntax.
+    pub fn next_frame(&mut self) -> Result<Option<JsonValue>, FrameError> {
+        let Some(next) = self.completed.pop_front() else {
+            return Ok(None);
+        };
+        let frame_bytes = next?;
+        let text = std::str::from_utf8(&frame_bytes).map_err(|_| FrameError::InvalidUtf8)?;
+        let value = parse_json(text).map_err(FrameError::InvalidJson)?;
+        Ok(Some(value))
     }
 }
 
@@ -643,9 +459,75 @@ mod tests {
     fn roundtrips_escaped_strings_and_nested_objects() {
         let raw = r#"{"action":"send","data":{"msg":"line1\n\"quoted\"\\path\u0020ok","num":-42,"flag":true,"empty":null,"arr":[1,2.5,"a"]},"test_id":"t-1"}"#;
         let parsed = parse_json(raw).expect("valid JSON should parse");
-        let emitted = parsed.to_json_string().expect("emit should succeed");
+        let emitted = to_json_string(&parsed).expect("emit should succeed");
         let reparsed = parse_json(&emitted).expect("reparse should succeed");
         assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn preserves_exact_u64_values_above_i64_max_without_f64_collision() {
+        let raw_a = r#"{"id":9223372036854775808}"#;
+        let raw_b = r#"{"id":9223372036854775809}"#;
+        let val_a = parse_json(raw_a).expect("parse u64 a");
+        let val_b = parse_json(raw_b).expect("parse u64 b");
+        assert_ne!(val_a, val_b);
+        assert_eq!(
+            val_a.get("id").and_then(JsonValue::as_u64),
+            Some(9_223_372_036_854_775_808_u64)
+        );
+        assert_eq!(
+            val_b.get("id").and_then(JsonValue::as_u64),
+            Some(9_223_372_036_854_775_809_u64)
+        );
+        assert_eq!(to_json_string(&val_a).expect("emit a"), raw_a);
+        assert_eq!(to_json_string(&val_b).expect("emit b"), raw_b);
+    }
+
+    #[test]
+    fn rejects_duplicate_keys_at_top_level_and_nested_levels() {
+        let dup_top = r#"{"action":"send","action":"bogus","test_id":"1"}"#;
+        assert_eq!(
+            parse_json(dup_top),
+            Err(JsonError::DuplicateKey {
+                key: "action".to_owned(),
+            })
+        );
+
+        let dup_nested = r#"{"action":"registerlistener","data":{"ue_id":1,"ue_id":2}}"#;
+        assert_eq!(
+            parse_json(dup_nested),
+            Err(JsonError::DuplicateKey {
+                key: "ue_id".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn parser_and_writer_enforce_matching_64_level_depth_limit() {
+        fn nested_empty_arrays(levels: usize) -> JsonValue {
+            let mut val = JsonValue::Array(Vec::new());
+            for _ in 1..levels {
+                val = JsonValue::Array(vec![val]);
+            }
+            val
+        }
+
+        let depth_64 = nested_empty_arrays(MAX_JSON_DEPTH);
+        let emitted_64 = to_json_string(&depth_64).expect("depth 64 must serialize");
+        let parsed_64 = parse_json(&emitted_64).expect("depth 64 must parse");
+        assert_eq!(parsed_64, depth_64);
+
+        let depth_65 = nested_empty_arrays(MAX_JSON_DEPTH + 1);
+        assert_eq!(
+            to_json_string(&depth_65),
+            Err(JsonError::DepthLimitExceeded)
+        );
+        let raw_65 = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH + 1),
+            "]".repeat(MAX_JSON_DEPTH + 1)
+        );
+        assert_eq!(parse_json(&raw_65), Err(JsonError::DepthLimitExceeded));
     }
 
     #[test]
@@ -678,6 +560,62 @@ mod tests {
             Some("c")
         );
         assert!(!decoder.has_pending_bytes());
+    }
+
+    #[test]
+    fn decoder_separates_exact_1mib_object_followed_immediately_by_second_object() {
+        // AST-09 regression: 1,048,575 bytes pending + "}{}" MUST yield both valid frames!
+        let prefix = b"{\"k\":\"";
+        let suffix = b"\"}";
+        let filler_len = MAX_FRAME_BYTES - prefix.len() - suffix.len();
+        let mut frame_one = Vec::with_capacity(MAX_FRAME_BYTES);
+        frame_one.extend_from_slice(prefix);
+        frame_one.resize(prefix.len() + filler_len, b'a');
+        frame_one.extend_from_slice(suffix);
+        assert_eq!(frame_one.len(), MAX_FRAME_BYTES);
+
+        let mut decoder = JsonFrameDecoder::new();
+        decoder
+            .push(&frame_one[..MAX_FRAME_BYTES - 1])
+            .expect("push 1,048,575 pending bytes");
+        assert!(decoder.next_frame().expect("incomplete").is_none());
+
+        decoder
+            .push(b"}{}")
+            .expect("closing 1 MiB frame plus second frame must succeed");
+        let first = decoder
+            .next_frame()
+            .expect("decode first frame")
+            .expect("first 1 MiB frame present");
+        let second = decoder
+            .next_frame()
+            .expect("decode second frame")
+            .expect("second {} frame present");
+        assert_eq!(
+            first.get("k").and_then(JsonValue::as_str).map(str::len),
+            Some(filler_len)
+        );
+        assert_eq!(second, JsonValue::Object(JsonMap::new()));
+        assert!(decoder.next_frame().expect("drained").is_none());
+        assert!(!decoder.has_pending_bytes());
+
+        // Single object exceeding 1 MiB by 1 byte must still fail closed.
+        let mut oversized = Vec::with_capacity(MAX_FRAME_BYTES + 1);
+        oversized.extend_from_slice(prefix);
+        oversized.resize(prefix.len() + filler_len + 1, b'a');
+        oversized.extend_from_slice(suffix);
+        assert_eq!(oversized.len(), MAX_FRAME_BYTES + 1);
+
+        let mut bad_decoder = JsonFrameDecoder::new();
+        let err = bad_decoder
+            .push(&oversized)
+            .expect_err("1 MiB + 1 byte object must fail closed");
+        assert_eq!(
+            err,
+            FrameError::FrameTooLarge {
+                limit: MAX_FRAME_BYTES,
+            }
+        );
     }
 
     #[test]

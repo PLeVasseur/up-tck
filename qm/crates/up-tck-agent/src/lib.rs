@@ -2,13 +2,20 @@
 
 //! Fail-closed Rust Technology Compatibility Kit (TCK) control agent.
 //!
-//! Fixes the upstream `up-tck` Rust agent defects documented in `XCHK-11`:
+//! Fixes the upstream `up-tck` Rust agent defects documented in `XCHK-11` and `AST-09`:
 //! - Accepts `--transport`, `--sdkname`, and `--manager` (default `127.0.0.5:33333`).
-//! - Strictly validates `--transport` with zero silent fallback to socket.
-//! - Decodes split and coalesced TCP JSON frames with bounded buffering.
+//! - Strictly validates `--transport` with zero silent fallback to legacy `socket`
+//!   (legacy `socket` transport is explicitly rejected fail-closed).
+//! - Decodes split and coalesced TCP JSON frames with per-object 1 MiB framing limits,
+//!   matching 64-level parse/write depth limits, duplicate-key rejection, and exact
+//!   64-bit unsigned integer preservation backed by `serde` and `serde_json`.
+//! - Aligns request envelopes with upstream Behave fields (`authority_name`, nested
+//!   `data.payload` as well as top-level `payload`).
 //! - Returns explicit error statuses (`UNIMPLEMENTED`, `INVALID_ARGUMENT`,
-//!   `FAILED_PRECONDITION`, `NOT_FOUND`, `ALREADY_EXISTS`) instead of `OK`
-//!   for unknown, malformed, or unwired actions.
+//!   `FAILED_PRECONDITION`, `NOT_FOUND`, `ALREADY_EXISTS`) instead of `OK` for
+//!   unknown, malformed, or unwired actions.
+//! - Unsolicited `onreceive` push notifications from live transport listeners remain
+//!   `UNIMPLEMENTED` until Wave 1-2 transport backends are wired into `up-tck`.
 
 pub mod cli;
 pub mod json;

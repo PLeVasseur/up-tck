@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Zero self-deception matrix scoring engine and break-test unit suite.
+//! Zero self-deception matrix scoring engine derived strictly from observed
+//! subcase deliveries, payload equality, recipient fan-out counts, refusal
+//! causes, replay state snapshots, and planted-fault observations (with zero
+//! adapter-supplied pass booleans).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::catalog::matrix_catalog;
 use crate::model::{
-    BoardSummary, CopyExpectation, FailReason, FaultInjectionKind, MatrixRowResult, MatrixRowSpec,
-    ProbeEvidence, ProbeOutcome, RowStatus,
+    BoardSummary, CopyExpectation, FailReason, FaultEgressRule, FaultInjectionKind,
+    MatrixRowResult, MatrixRowSpec, ProbeEvidence, ProbeOutcome, RefusalEgressRule,
+    ReplayWindowRule, RequiredFaultSpec, RowStatus, SubcaseKind, SubcaseObservation, SubcaseSpec,
 };
 
 /// Pluggable probe executor invoked per matrix row.
@@ -49,7 +53,7 @@ impl CapabilityBoard {
         Self { rows }
     }
 
-    /// Computes exact pass/fail/not-run totals.
+    /// Computes exact pass/fail/not-run totals dynamically from row statuses.
     #[must_use]
     pub fn summary(&self) -> BoardSummary {
         let mut pass = 0usize;
@@ -71,18 +75,21 @@ impl CapabilityBoard {
     }
 }
 
-/// Scores a single matrix row strictly fail-closed:
+/// Scores a single matrix row strictly fail-closed from observed evidence:
 /// 1. `ProbeOutcome::NotRun` stays `RowStatus::NotRun` (never `Pass`).
-/// 2. Positive check failure produces `FailReason::PositiveCheckFailed`.
-/// 3. Duplicate planted-fault records produce `FailReason::DuplicateFaultHookRecord`.
-/// 4. Any required planted-fault hook omitted produces `FailReason::MissingFaultHookCoverage`.
-/// 5. Any planted-fault check that silently passed (`rejected_fault == false`) is
-///    automatically demoted to `FailReason::FalseGreenDetected`.
-/// 6. Every executed row must send at least one input frame (`observed_sent >= 1`).
-/// 7. Every positive delivery row (`M01..M11`, `M14..M16`) requires `observed_deliveries >= 1`,
-///    `observed_sent == observed_deliveries`, and `observed_egress_bytes > 0` (`AST-03`).
-/// 8. Copy-count, exact-copy, zero-copy, zero-egress-bytes, and zero-delivery invariants
-///    are strictly enforced.
+/// 2. Every required subcase in `spec.required_subcases` must be observed once
+///    with no duplicates and no unexpected subcases.
+/// 3. Every positive subcase enforces `sent >= 1`, non-empty byte-equal payloads,
+///    exact fan-out conservation (`observed_deliveries == sent * expected_recipients`),
+///    exact distinct recipient count (catching `M16` 1/2 partial fan-out and
+///    duplicate-recipient deliveries), and copy budgets.
+/// 4. Every negative refusal subcase enforces `sent >= 1`, zero deliveries,
+///    explicit matching refusal cause, optional zero egress bytes / zero copies,
+///    and optional intact replay window state.
+/// 5. Every required planted fault in `spec.required_faults` must be injected
+///    (`injected_events >= 1`) with no duplicates and rejected with zero deliveries,
+///    optional zero egress bytes, and explicit matching refusal cause; otherwise
+///    it is automatically demoted to `FailReason::FalseGreenDetected`.
 #[must_use]
 pub fn evaluate_row(spec: MatrixRowSpec, outcome: ProbeOutcome) -> MatrixRowResult {
     let status = match outcome {
@@ -93,164 +100,380 @@ pub fn evaluate_row(spec: MatrixRowSpec, outcome: ProbeOutcome) -> MatrixRowResu
 }
 
 fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
-    if !ev.positive_passed {
-        return RowStatus::Fail {
-            reason: FailReason::PositiveCheckFailed {
-                detail: ev.positive_detail.clone(),
-            },
-        };
+    let executed_tools = ev.executed_tools.clone();
+    let fail = |reason: FailReason| RowStatus::Fail {
+        reason,
+        executed_tools: executed_tools.clone(),
+    };
+
+    // 1. Validate subcase coverage (no missing, no duplicates, no unexpected IDs).
+    let expected_subcases: BTreeMap<&str, SubcaseSpec> =
+        spec.required_subcases.iter().map(|s| (s.id, *s)).collect();
+    let mut observed_subcases: BTreeMap<&str, &SubcaseObservation> = BTreeMap::new();
+    for obs in &ev.subcases {
+        if !expected_subcases.contains_key(obs.subcase_id.as_str()) {
+            return fail(FailReason::UnexpectedSubcaseRecord {
+                subcase_id: obs.subcase_id.clone(),
+            });
+        }
+        if observed_subcases
+            .insert(obs.subcase_id.as_str(), obs)
+            .is_some()
+        {
+            return fail(FailReason::DuplicateSubcaseRecord {
+                subcase_id: obs.subcase_id.clone(),
+            });
+        }
     }
 
-    // Verify at least one planted-fault break-test executed, no duplicates exist,
-    // and every required fault hook is covered.
+    let missing_subcases: Vec<String> = spec
+        .required_subcases
+        .iter()
+        .filter(|req| !observed_subcases.contains_key(req.id))
+        .map(|req| req.id.to_owned())
+        .collect();
+    if !missing_subcases.is_empty() {
+        return fail(FailReason::MissingSubcaseCoverage {
+            missing: missing_subcases,
+        });
+    }
+
+    // 2. Validate planted-fault hook coverage and observed rejections.
     if spec.required_faults.is_empty() || ev.planted_fault_checks.is_empty() {
-        return RowStatus::Fail {
-            reason: FailReason::MissingFaultHookCoverage {
-                missing: spec.required_faults.to_vec(),
-            },
-        };
+        return fail(FailReason::MissingFaultHookCoverage {
+            missing: spec.required_faults.iter().map(|f| f.fault).collect(),
+        });
     }
 
+    let expected_faults: BTreeMap<FaultInjectionKind, RequiredFaultSpec> =
+        spec.required_faults.iter().map(|f| (f.fault, *f)).collect();
     let mut seen_faults: BTreeSet<FaultInjectionKind> = BTreeSet::new();
     for check in &ev.planted_fault_checks {
+        if !expected_faults.contains_key(&check.fault) {
+            return fail(FailReason::UnexpectedFaultHookRecord { fault: check.fault });
+        }
         if !seen_faults.insert(check.fault) {
-            return RowStatus::Fail {
-                reason: FailReason::DuplicateFaultHookRecord { fault: check.fault },
-            };
+            return fail(FailReason::DuplicateFaultHookRecord { fault: check.fault });
         }
     }
 
-    let mut missing: Vec<FaultInjectionKind> = Vec::new();
-    for &required in spec.required_faults {
-        if !seen_faults.contains(&required) {
-            missing.push(required);
-        }
-    }
-    if !missing.is_empty() {
-        return RowStatus::Fail {
-            reason: FailReason::MissingFaultHookCoverage { missing },
-        };
+    let missing_faults: Vec<FaultInjectionKind> = spec
+        .required_faults
+        .iter()
+        .filter(|req| !seen_faults.contains(&req.fault))
+        .map(|req| req.fault)
+        .collect();
+    if !missing_faults.is_empty() {
+        return fail(FailReason::MissingFaultHookCoverage {
+            missing: missing_faults,
+        });
     }
 
-    // Zero self-deception rule: any planted-fault check that silently passed
-    // instead of rejecting is automatically demoted to FalseGreenDetected.
     for check in &ev.planted_fault_checks {
-        if !check.rejected_fault {
-            return RowStatus::Fail {
-                reason: FailReason::FalseGreenDetected {
-                    fault: check.fault,
-                    detail: check.detail.clone(),
-                },
-            };
+        let req = expected_faults[&check.fault];
+        if let Err(reason) = score_fault_check(req, check) {
+            return fail(reason);
         }
     }
 
-    // Positive delivery conservation and negative refusal invariants (AST-03).
-    if spec.copy_expectation.requires_positive_delivery() {
-        if ev.observed_deliveries == 0 {
-            return RowStatus::Fail {
-                reason: FailReason::ZeroDeliveriesOnPositiveRow,
-            };
-        }
-        if ev.observed_sent == 0 || ev.observed_sent != ev.observed_deliveries {
-            return RowStatus::Fail {
-                reason: FailReason::DeliveryCountMismatch {
-                    sent: ev.observed_sent,
-                    delivered: ev.observed_deliveries,
-                },
-            };
-        }
-        if ev.observed_egress_bytes == 0 {
-            return RowStatus::Fail {
-                reason: FailReason::ZeroBytesOnPositiveRow,
-            };
-        }
-    } else if ev.observed_sent == 0 {
-        return RowStatus::Fail {
-            reason: FailReason::ZeroSentAttempted,
-        };
-    }
+    // 3. Score every required subcase strictly from observed counts, payloads,
+    //    recipients, refusal causes, replay snapshots, and copy budgets.
+    let mut max_observed_copies: u32 = 0;
+    let mut total_observed_deliveries: u32 = 0;
+    let mut total_observed_bytes: usize = 0;
 
-    // Copy budget and refusal invariants.
-    match spec.copy_expectation {
-        CopyExpectation::ZeroCopy => {
-            if ev.observed_copies > 0 {
-                return RowStatus::Fail {
-                    reason: FailReason::CopyBudgetExceeded {
-                        max_allowed: 0,
-                        observed: ev.observed_copies,
-                    },
-                };
+    for req in spec.required_subcases {
+        let obs = observed_subcases[req.id];
+        match score_subcase(*req, obs) {
+            Ok((copies, deliveries, bytes)) => {
+                max_observed_copies = max_observed_copies.max(copies);
+                total_observed_deliveries = total_observed_deliveries.saturating_add(deliveries);
+                total_observed_bytes = total_observed_bytes.saturating_add(bytes);
             }
-        }
-        CopyExpectation::ExactCopies { expected_copies } => {
-            if ev.observed_copies != expected_copies {
-                return RowStatus::Fail {
-                    reason: FailReason::CopyCountMismatch {
-                        expected: expected_copies,
-                        observed: ev.observed_copies,
-                    },
-                };
-            }
-        }
-        CopyExpectation::MaxCopies { max_copies } => {
-            if ev.observed_copies > max_copies {
-                return RowStatus::Fail {
-                    reason: FailReason::CopyBudgetExceeded {
-                        max_allowed: max_copies,
-                        observed: ev.observed_copies,
-                    },
-                };
-            }
-        }
-        CopyExpectation::ZeroEgressBytes => {
-            if ev.observed_egress_bytes > 0 {
-                return RowStatus::Fail {
-                    reason: FailReason::EgressBytesNotZero {
-                        observed_bytes: ev.observed_egress_bytes,
-                    },
-                };
-            }
-            if ev.observed_deliveries > 0 {
-                return RowStatus::Fail {
-                    reason: FailReason::UnexpectedDelivery {
-                        delivered_count: ev.observed_deliveries,
-                    },
-                };
-            }
-            if ev.observed_copies > 0 {
-                return RowStatus::Fail {
-                    reason: FailReason::CopyBudgetExceeded {
-                        max_allowed: 0,
-                        observed: ev.observed_copies,
-                    },
-                };
-            }
-        }
-        CopyExpectation::ZeroDelivery => {
-            if ev.observed_deliveries > 0 {
-                return RowStatus::Fail {
-                    reason: FailReason::UnexpectedDelivery {
-                        delivered_count: ev.observed_deliveries,
-                    },
-                };
-            }
+            Err(reason) => return fail(reason),
         }
     }
 
     RowStatus::Pass {
-        observed_copies: ev.observed_copies,
-        observed_deliveries: ev.observed_deliveries,
-        observed_bytes: ev.observed_egress_bytes,
+        verified_subcases: spec.required_subcases.len(),
+        max_observed_copies,
+        total_observed_deliveries,
+        total_observed_bytes,
         verified_fault_hooks: ev.planted_fault_checks.len(),
+        executed_tools,
     }
+}
+
+fn score_fault_check(
+    req: RequiredFaultSpec,
+    check: &crate::model::FaultCheckEvidence,
+) -> Result<(), FailReason> {
+    if check.injected_events == 0 {
+        return Err(FailReason::FalseGreenDetected {
+            fault: check.fault,
+            detail: "fault hook was never injected (injected_events == 0)".to_owned(),
+        });
+    }
+    if check.observed_deliveries > 0 {
+        return Err(FailReason::FalseGreenDetected {
+            fault: check.fault,
+            detail: format!(
+                "faulted run delivered {} message(s) instead of rejecting ({})",
+                check.observed_deliveries, check.detail
+            ),
+        });
+    }
+    if req.egress_rule == FaultEgressRule::MustBeZeroEgress && check.observed_egress_bytes > 0 {
+        return Err(FailReason::FalseGreenDetected {
+            fault: check.fault,
+            detail: format!(
+                "faulted run emitted {} egress bytes (expected 0; {})",
+                check.observed_egress_bytes, check.detail
+            ),
+        });
+    }
+    match check.observed_refusal_cause {
+        Some(observed) if observed == req.expected_refusal_cause => Ok(()),
+        Some(observed) => Err(FailReason::FalseGreenDetected {
+            fault: check.fault,
+            detail: format!(
+                "wrong refusal cause observed: expected '{}', observed '{}' ({})",
+                req.expected_refusal_cause.as_str(),
+                observed.as_str(),
+                check.detail
+            ),
+        }),
+        None => Err(FailReason::FalseGreenDetected {
+            fault: check.fault,
+            detail: format!(
+                "no refusal cause observed (expected '{}'; {})",
+                req.expected_refusal_cause.as_str(),
+                check.detail
+            ),
+        }),
+    }
+}
+
+fn score_subcase(
+    req: SubcaseSpec,
+    obs: &SubcaseObservation,
+) -> Result<(u32, u32, usize), FailReason> {
+    if obs.observed_sent == 0 {
+        return Err(FailReason::ZeroSentAttempted {
+            subcase_id: obs.subcase_id.clone(),
+        });
+    }
+
+    match req.kind {
+        SubcaseKind::PositiveDelivery {
+            expected_recipients,
+            copy_expectation,
+        } => score_positive_subcase(obs, expected_recipients, copy_expectation),
+        SubcaseKind::NegativeRefusal {
+            expected_cause,
+            egress_rule,
+            replay_rule,
+        } => score_negative_subcase(obs, expected_cause, egress_rule, replay_rule),
+    }
+}
+
+fn score_positive_subcase(
+    obs: &SubcaseObservation,
+    expected_recipients: u32,
+    copy_expectation: CopyExpectation,
+) -> Result<(u32, u32, usize), FailReason> {
+    if obs.deliveries.is_empty() {
+        return Err(FailReason::ZeroDeliveriesOnPositiveRow {
+            subcase_id: obs.subcase_id.clone(),
+        });
+    }
+    if obs.expected_payload_bytes.is_empty() {
+        return Err(FailReason::ZeroBytesOnPositiveRow {
+            subcase_id: obs.subcase_id.clone(),
+        });
+    }
+
+    let mut per_recipient: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut verified_bytes: usize = 0;
+
+    for delivery in &obs.deliveries {
+        if delivery.recipient_id.trim().is_empty() {
+            return Err(FailReason::EmptyRecipientId {
+                subcase_id: obs.subcase_id.clone(),
+            });
+        }
+        if delivery.observed_payload_bytes.is_empty() {
+            return Err(FailReason::ZeroBytesOnPositiveRow {
+                subcase_id: obs.subcase_id.clone(),
+            });
+        }
+        if delivery.observed_payload_bytes != obs.expected_payload_bytes {
+            return Err(FailReason::PayloadMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                recipient_id: delivery.recipient_id.clone(),
+                expected_len: obs.expected_payload_bytes.len(),
+                observed_len: delivery.observed_payload_bytes.len(),
+            });
+        }
+        let count = per_recipient
+            .entry(delivery.recipient_id.as_str())
+            .or_insert(0);
+        *count = count.saturating_add(1);
+        verified_bytes = verified_bytes.saturating_add(delivery.observed_payload_bytes.len());
+    }
+
+    for (&recipient, &count) in &per_recipient {
+        if count > obs.observed_sent {
+            return Err(FailReason::DuplicateRecipientDelivery {
+                subcase_id: obs.subcase_id.clone(),
+                recipient_id: recipient.to_owned(),
+                expected_per_recipient: obs.observed_sent,
+                observed_for_recipient: count,
+            });
+        }
+    }
+
+    let expected_deliveries = obs.observed_sent.saturating_mul(expected_recipients);
+    let observed_deliveries = u32::try_from(obs.deliveries.len()).unwrap_or(u32::MAX);
+    let distinct_recipients = per_recipient.len();
+
+    if expected_recipients > 1
+        && (distinct_recipients < expected_recipients as usize
+            || observed_deliveries < expected_deliveries
+            || per_recipient.values().any(|&c| c != obs.observed_sent))
+    {
+        return Err(FailReason::IncompleteFanout {
+            subcase_id: obs.subcase_id.clone(),
+            expected_recipients,
+            observed_distinct_recipients: distinct_recipients,
+            expected_deliveries,
+            observed_deliveries,
+        });
+    }
+
+    if observed_deliveries != expected_deliveries
+        || distinct_recipients != expected_recipients as usize
+    {
+        return Err(FailReason::DeliveryCountMismatch {
+            subcase_id: obs.subcase_id.clone(),
+            sent: obs.observed_sent,
+            expected_deliveries,
+            delivered: observed_deliveries,
+        });
+    }
+
+    check_copy_expectation(&obs.subcase_id, copy_expectation, obs.observed_copies)?;
+    Ok((obs.observed_copies, observed_deliveries, verified_bytes))
+}
+
+fn score_negative_subcase(
+    obs: &SubcaseObservation,
+    expected_cause: crate::model::RefusalCause,
+    egress_rule: RefusalEgressRule,
+    replay_rule: ReplayWindowRule,
+) -> Result<(u32, u32, usize), FailReason> {
+    if !obs.deliveries.is_empty() {
+        let delivered_count = u32::try_from(obs.deliveries.len()).unwrap_or(u32::MAX);
+        return Err(FailReason::UnexpectedDelivery {
+            subcase_id: obs.subcase_id.clone(),
+            delivered_count,
+        });
+    }
+
+    if egress_rule == RefusalEgressRule::ZeroEgressBytes {
+        if obs.observed_egress_bytes > 0 {
+            return Err(FailReason::EgressBytesNotZero {
+                subcase_id: obs.subcase_id.clone(),
+                observed_bytes: obs.observed_egress_bytes,
+            });
+        }
+        if obs.observed_copies > 0 {
+            return Err(FailReason::CopyBudgetExceeded {
+                subcase_id: obs.subcase_id.clone(),
+                max_allowed: 0,
+                observed: obs.observed_copies,
+            });
+        }
+    }
+
+    match obs.observed_refusal_cause {
+        None => {
+            return Err(FailReason::MissingRefusalCause {
+                subcase_id: obs.subcase_id.clone(),
+                expected_cause,
+            });
+        }
+        Some(observed_cause) if observed_cause != expected_cause => {
+            return Err(FailReason::RefusalCauseMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                expected_cause,
+                observed_cause,
+            });
+        }
+        Some(_) => {}
+    }
+
+    if replay_rule == ReplayWindowRule::MustRemainIntact {
+        let intact = obs.replay_window.is_some_and(|snap| {
+            snap.before_high_water == snap.after_high_water
+                && snap.before_bitmap == snap.after_bitmap
+        });
+        if !intact {
+            return Err(FailReason::ReplayStateMutatedOrUnobserved {
+                subcase_id: obs.subcase_id.clone(),
+            });
+        }
+    }
+
+    Ok((obs.observed_copies, 0, 0))
+}
+
+fn check_copy_expectation(
+    subcase_id: &str,
+    expectation: CopyExpectation,
+    observed_copies: u32,
+) -> Result<(), FailReason> {
+    match expectation {
+        CopyExpectation::ZeroCopy | CopyExpectation::ZeroEgressBytes => {
+            if observed_copies > 0 {
+                return Err(FailReason::CopyBudgetExceeded {
+                    subcase_id: subcase_id.to_owned(),
+                    max_allowed: 0,
+                    observed: observed_copies,
+                });
+            }
+        }
+        CopyExpectation::ExactCopies { expected_copies } => {
+            if observed_copies != expected_copies {
+                return Err(FailReason::CopyCountMismatch {
+                    subcase_id: subcase_id.to_owned(),
+                    expected: expected_copies,
+                    observed: observed_copies,
+                });
+            }
+        }
+        CopyExpectation::MaxCopies { max_copies } => {
+            if observed_copies > max_copies {
+                return Err(FailReason::CopyBudgetExceeded {
+                    subcase_id: subcase_id.to_owned(),
+                    max_allowed: max_copies,
+                    observed: observed_copies,
+                });
+            }
+        }
+        CopyExpectation::ZeroDelivery => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::catalog::MATRIX_ROW_COUNT;
-    use crate::model::{FaultCheckEvidence, STANDING_DISCLOSURES, VerificationTool};
+    use crate::model::{
+        DeliveryObservation, FaultCheckEvidence, RefusalCause, ReplayWindowSnapshot, RowCategory,
+        STANDING_DISCLOSURES, VerificationTool,
+    };
 
     fn row_by_id(id: &str) -> MatrixRowSpec {
         matrix_catalog()
@@ -259,334 +482,395 @@ mod tests {
             .expect("row id must exist in catalog")
     }
 
+    fn passing_subcase_for(spec: SubcaseSpec) -> SubcaseObservation {
+        let payload = format!("verified-payload-for-{}", spec.id).into_bytes();
+        match spec.kind {
+            SubcaseKind::PositiveDelivery {
+                expected_recipients,
+                copy_expectation,
+            } => {
+                let observed_copies = match copy_expectation {
+                    CopyExpectation::ZeroCopy => 0,
+                    CopyExpectation::ExactCopies { expected_copies } => expected_copies,
+                    CopyExpectation::MaxCopies { max_copies } => max_copies,
+                    CopyExpectation::ZeroEgressBytes | CopyExpectation::ZeroDelivery => 0,
+                };
+                let deliveries = (1..=expected_recipients)
+                    .map(|idx| DeliveryObservation {
+                        recipient_id: format!("sub-{idx}"),
+                        observed_payload_bytes: payload.clone(),
+                    })
+                    .collect();
+                SubcaseObservation {
+                    subcase_id: spec.id.to_owned(),
+                    observed_sent: 1,
+                    expected_payload_bytes: payload.clone(),
+                    deliveries,
+                    observed_copies,
+                    observed_egress_bytes: payload.len() * expected_recipients as usize,
+                    observed_refusal_cause: None,
+                    replay_window: None,
+                }
+            }
+            SubcaseKind::NegativeRefusal {
+                expected_cause,
+                replay_rule,
+                ..
+            } => SubcaseObservation {
+                subcase_id: spec.id.to_owned(),
+                observed_sent: 1,
+                expected_payload_bytes: Vec::new(),
+                deliveries: Vec::new(),
+                observed_copies: 0,
+                observed_egress_bytes: 0,
+                observed_refusal_cause: Some(expected_cause),
+                replay_window: match replay_rule {
+                    ReplayWindowRule::NotRequired => None,
+                    ReplayWindowRule::MustRemainIntact => Some(ReplayWindowSnapshot {
+                        before_high_water: 42,
+                        after_high_water: 42,
+                        before_bitmap: 0b1011,
+                        after_bitmap: 0b1011,
+                    }),
+                },
+            },
+        }
+    }
+
     fn passing_evidence_for(spec: &MatrixRowSpec) -> ProbeEvidence {
-        let (observed_copies, observed_egress_bytes, observed_deliveries) =
-            match spec.copy_expectation {
-                CopyExpectation::ZeroCopy => (0, 64, 1),
-                CopyExpectation::ExactCopies { expected_copies } => (expected_copies, 64, 1),
-                CopyExpectation::MaxCopies { max_copies } => (max_copies, 64, 1),
-                CopyExpectation::ZeroEgressBytes | CopyExpectation::ZeroDelivery => (0, 0, 0),
-            };
         ProbeEvidence {
-            positive_passed: true,
-            positive_detail: "positive probe verified".to_owned(),
+            subcases: spec
+                .required_subcases
+                .iter()
+                .map(|&s| passing_subcase_for(s))
+                .collect(),
             planted_fault_checks: spec
                 .required_faults
                 .iter()
-                .map(|&fault| FaultCheckEvidence {
-                    fault,
-                    rejected_fault: true,
-                    detail: "injected fault rejected as required".to_owned(),
+                .map(|&req| FaultCheckEvidence {
+                    fault: req.fault,
+                    injected_events: 1,
+                    observed_deliveries: 0,
+                    observed_egress_bytes: 0,
+                    observed_refusal_cause: Some(req.expected_refusal_cause),
+                    detail: "injected fault rejected with expected cause".to_owned(),
                 })
                 .collect(),
-            observed_copies,
-            observed_egress_bytes,
-            observed_sent: 1,
-            observed_deliveries,
+            executed_tools: vec![VerificationTool::TwoProc],
         }
     }
 
     #[test]
-    fn break_test_m02_with_zero_deliveries_fails_and_verified_delivery_passes() {
-        // AST-03 regression test: M02 with 0 deliveries, 0 bytes, 0 copies + 2 fault rejections
-        // MUST FAIL, never PASS.
-        let m02 = row_by_id("M02");
-        let zero_delivery_ev = ProbeEvidence {
-            positive_passed: true,
-            positive_detail: "vacuous positive flag without delivery".to_owned(),
-            planted_fault_checks: m02
-                .required_faults
-                .iter()
-                .map(|&fault| FaultCheckEvidence {
-                    fault,
-                    rejected_fault: true,
-                    detail: "injected fault rejected".to_owned(),
-                })
-                .collect(),
-            observed_copies: 0,
-            observed_egress_bytes: 0,
-            observed_sent: 0,
-            observed_deliveries: 0,
-        };
-        let failed = evaluate_row(m02.clone(), ProbeOutcome::Executed(zero_delivery_ev));
+    fn break_test_m16_missing_recipient_and_duplicate_recipient_both_fail_red() {
+        let m16 = row_by_id("M16");
+
+        // 1. Missing recipient (1/2 subscribers delivered) MUST FAIL RED with IncompleteFanout.
+        let mut missing_sub = passing_evidence_for(&m16);
+        missing_sub.subcases[0].deliveries.pop();
+        assert_eq!(missing_sub.subcases[0].deliveries.len(), 1);
+        let res_missing = evaluate_row(m16.clone(), ProbeOutcome::Executed(missing_sub));
         assert_eq!(
-            failed.status,
+            res_missing.status,
             RowStatus::Fail {
-                reason: FailReason::ZeroDeliveriesOnPositiveRow,
+                reason: FailReason::IncompleteFanout {
+                    subcase_id: "iceoryx2_two_subscriber_fanout_custody".to_owned(),
+                    expected_recipients: 2,
+                    observed_distinct_recipients: 1,
+                    expected_deliveries: 2,
+                    observed_deliveries: 1,
+                },
+                executed_tools: vec![VerificationTool::TwoProc],
             }
         );
 
-        // M02 with >= 1 verified delivery (sent == delivered), non-zero bytes, 0 copies,
-        // and all required fault rejections MUST PASS.
-        let valid_ev = passing_evidence_for(&m02);
-        let passed = evaluate_row(m02, ProbeOutcome::Executed(valid_ev));
+        // 2. Duplicate delivery to the SAME recipient (2 deliveries, both to sub-1) MUST FAIL RED!
+        let mut dup_sub = passing_evidence_for(&m16);
+        dup_sub.subcases[0].deliveries[1].recipient_id = "sub-1".to_owned();
+        let res_dup = evaluate_row(m16.clone(), ProbeOutcome::Executed(dup_sub));
         assert_eq!(
-            passed.status,
-            RowStatus::Pass {
-                observed_copies: 0,
-                observed_deliveries: 1,
-                observed_bytes: 64,
-                verified_fault_hooks: 2,
+            res_dup.status,
+            RowStatus::Fail {
+                reason: FailReason::DuplicateRecipientDelivery {
+                    subcase_id: "iceoryx2_two_subscriber_fanout_custody".to_owned(),
+                    recipient_id: "sub-1".to_owned(),
+                    expected_per_recipient: 1,
+                    observed_for_recipient: 2,
+                },
+                executed_tools: vec![VerificationTool::TwoProc],
             }
         );
+
+        // 3. Delivering to BOTH distinct subscribers (sub-1 and sub-2) with byte-equal payload PASSES!
+        let valid = passing_evidence_for(&m16);
+        let res_pass = evaluate_row(m16, ProbeOutcome::Executed(valid));
+        assert!(matches!(
+            res_pass.status,
+            RowStatus::Pass {
+                verified_subcases: 1,
+                max_observed_copies: 0,
+                total_observed_deliveries: 2,
+                verified_fault_hooks: 2,
+                ..
+            }
+        ));
     }
 
     #[test]
-    fn break_test_all_positive_rows_require_nonzero_deliveries_matched_sent_and_nonzero_bytes() {
-        let positive_ids = [
-            "M01", "M02", "M03", "M04", "M05", "M06", "M07", "M08", "M09", "M10", "M11", "M14",
-            "M15", "M16",
-        ];
-        for id in positive_ids {
-            let spec = row_by_id(id);
+    fn break_test_combined_rows_cannot_pass_by_exercising_only_one_half() {
+        for combined_id in [
+            "M03", "M04", "M05", "M07", "M11", "M12", "M13", "M14", "M15",
+        ] {
+            let spec = row_by_id(combined_id);
             assert!(
-                spec.copy_expectation.requires_positive_delivery(),
-                "{id} must require positive delivery"
+                spec.required_subcases.len() >= 2,
+                "{combined_id} must require >= 2 subcases"
             );
 
-            // Zero deliveries must fail.
-            let mut zero_deliv = passing_evidence_for(&spec);
-            zero_deliv.observed_deliveries = 0;
-            let res = evaluate_row(spec.clone(), ProbeOutcome::Executed(zero_deliv));
+            let mut partial = passing_evidence_for(&spec);
+            let omitted = partial.subcases.pop().expect("subcase").subcase_id;
+            let res = evaluate_row(spec, ProbeOutcome::Executed(partial));
             assert_eq!(
                 res.status,
                 RowStatus::Fail {
-                    reason: FailReason::ZeroDeliveriesOnPositiveRow,
-                },
-                "{id} must fail when observed_deliveries == 0"
-            );
-
-            // Mismatched sent != delivered must fail.
-            let mut mismatch = passing_evidence_for(&spec);
-            mismatch.observed_sent = 2;
-            mismatch.observed_deliveries = 1;
-            let res = evaluate_row(spec.clone(), ProbeOutcome::Executed(mismatch));
-            assert_eq!(
-                res.status,
-                RowStatus::Fail {
-                    reason: FailReason::DeliveryCountMismatch {
-                        sent: 2,
-                        delivered: 1,
+                    reason: FailReason::MissingSubcaseCoverage {
+                        missing: vec![omitted],
                     },
+                    executed_tools: vec![VerificationTool::TwoProc],
                 },
-                "{id} must fail when observed_sent != observed_deliveries"
-            );
-
-            // Zero bytes on positive row must fail.
-            let mut zero_bytes = passing_evidence_for(&spec);
-            zero_bytes.observed_egress_bytes = 0;
-            let res = evaluate_row(spec.clone(), ProbeOutcome::Executed(zero_bytes));
-            assert_eq!(
-                res.status,
-                RowStatus::Fail {
-                    reason: FailReason::ZeroBytesOnPositiveRow,
-                },
-                "{id} must fail when observed_egress_bytes == 0"
-            );
-
-            // Valid evidence passes.
-            let valid = passing_evidence_for(&spec);
-            let res = evaluate_row(spec, ProbeOutcome::Executed(valid));
-            assert!(
-                matches!(res.status, RowStatus::Pass { .. }),
-                "{id} should pass with valid positive delivery + fault rejections"
+                "{combined_id} must fail when any required subcase is omitted"
             );
         }
     }
 
     #[test]
-    fn break_test_m06_with_zero_copies_and_duplicate_faults_fail() {
-        // AST-03 line 57: M06 requires 1 opaque copy (iceoryx2 0.11 no adopt); 0 copies must fail.
+    fn break_test_payload_mismatch_and_zero_deliveries_fail_without_adapter_booleans() {
+        // M08 payload mismatch (1 byte corrupted or fabricated) MUST FAIL RED.
+        let m08 = row_by_id("M08");
+        let mut bad_payload = passing_evidence_for(&m08);
+        bad_payload.subcases[0].deliveries[0].observed_payload_bytes = vec![0xAA];
+        let res = evaluate_row(m08, ProbeOutcome::Executed(bad_payload));
+        assert!(matches!(
+            res.status,
+            RowStatus::Fail {
+                reason: FailReason::PayloadMismatch { .. },
+                ..
+            }
+        ));
+
+        // M02 zero deliveries MUST FAIL RED.
+        let m02 = row_by_id("M02");
+        let mut zero_deliv = passing_evidence_for(&m02);
+        zero_deliv.subcases[0].deliveries.clear();
+        let res_m02 = evaluate_row(m02, ProbeOutcome::Executed(zero_deliv));
+        assert!(matches!(
+            res_m02.status,
+            RowStatus::Fail {
+                reason: FailReason::ZeroDeliveriesOnPositiveRow { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn break_test_m12_and_m13_require_explicit_refusal_cause_zero_egress_and_replay_intact() {
+        // M12 silent drop with no refusal cause MUST FAIL RED.
+        let m12 = row_by_id("M12");
+        let mut no_cause = passing_evidence_for(&m12);
+        no_cause.subcases[0].observed_refusal_cause = None;
+        let res_no_cause = evaluate_row(m12.clone(), ProbeOutcome::Executed(no_cause));
+        assert_eq!(
+            res_no_cause.status,
+            RowStatus::Fail {
+                reason: FailReason::MissingRefusalCause {
+                    subcase_id: "iceoryx2_native_to_zenoh_refused".to_owned(),
+                    expected_cause: RefusalCause::NativeToNetDisallowed,
+                },
+                executed_tools: vec![VerificationTool::TwoProc],
+            }
+        );
+
+        // M12 leaking egress bytes MUST FAIL RED.
+        let mut leaked = passing_evidence_for(&m12);
+        leaked.subcases[0].observed_egress_bytes = 64;
+        let res_leaked = evaluate_row(m12, ProbeOutcome::Executed(leaked));
+        assert_eq!(
+            res_leaked.status,
+            RowStatus::Fail {
+                reason: FailReason::EgressBytesNotZero {
+                    subcase_id: "iceoryx2_native_to_zenoh_refused".to_owned(),
+                    observed_bytes: 64,
+                },
+                executed_tools: vec![VerificationTool::TwoProc],
+            }
+        );
+
+        // M13 omitting replay snapshot or mutating replay state MUST FAIL RED.
+        let m13 = row_by_id("M13");
+        let mut mutated_replay = passing_evidence_for(&m13);
+        mutated_replay.subcases[0].replay_window = Some(ReplayWindowSnapshot {
+            before_high_water: 42,
+            after_high_water: 43,
+            before_bitmap: 0b1011,
+            after_bitmap: 0b1111,
+        });
+        let res_replay = evaluate_row(m13, ProbeOutcome::Executed(mutated_replay));
+        assert_eq!(
+            res_replay.status,
+            RowStatus::Fail {
+                reason: FailReason::ReplayStateMutatedOrUnobserved {
+                    subcase_id: "invalid_e2e_drop_replay_intact".to_owned(),
+                },
+                executed_tools: vec![VerificationTool::TwoProc],
+            }
+        );
+    }
+
+    #[test]
+    fn break_test_unrejected_or_wrong_cause_planted_fault_demotes_to_false_green() {
+        let m08 = row_by_id("M08");
+
+        // Fault delivered a message instead of dropping -> FalseGreenDetected.
+        let mut leaked_fault = passing_evidence_for(&m08);
+        leaked_fault.planted_fault_checks[0].observed_deliveries = 1;
+        leaked_fault.planted_fault_checks[0].observed_refusal_cause = None;
+        let res = evaluate_row(m08.clone(), ProbeOutcome::Executed(leaked_fault));
+        assert!(matches!(
+            res.status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::BitFlip,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // Fault rejected with wrong refusal cause -> FalseGreenDetected.
+        let mut wrong_cause = passing_evidence_for(&m08);
+        wrong_cause.planted_fault_checks[0].observed_refusal_cause = Some(RefusalCause::ExpiredTtl);
+        let res_wrong = evaluate_row(m08, ProbeOutcome::Executed(wrong_cause));
+        assert!(matches!(
+            res_wrong.status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::BitFlip,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn break_test_m06_exact_copy_and_duplicate_fault_and_zero_copy_enforcement() {
         let m06 = row_by_id("M06");
         let mut zero_copy_m06 = passing_evidence_for(&m06);
-        zero_copy_m06.observed_copies = 0;
+        zero_copy_m06.subcases[0].observed_copies = 0;
         let res = evaluate_row(m06.clone(), ProbeOutcome::Executed(zero_copy_m06));
         assert_eq!(
             res.status,
             RowStatus::Fail {
                 reason: FailReason::CopyCountMismatch {
+                    subcase_id: "safety_streamer_iceoryx2_native_e2e".to_owned(),
                     expected: 1,
                     observed: 0,
                 },
+                executed_tools: vec![VerificationTool::TwoProc],
             }
         );
 
-        // Duplicate fault records must fail.
         let mut dup_fault = passing_evidence_for(&m06);
         dup_fault
             .planted_fault_checks
             .push(dup_fault.planted_fault_checks[0].clone());
-        let dup_res = evaluate_row(m06, ProbeOutcome::Executed(dup_fault));
+        let res_dup = evaluate_row(m06, ProbeOutcome::Executed(dup_fault));
         assert_eq!(
-            dup_res.status,
+            res_dup.status,
             RowStatus::Fail {
                 reason: FailReason::DuplicateFaultHookRecord {
                     fault: FaultInjectionKind::MidCopySourceMutation,
                 },
+                executed_tools: vec![VerificationTool::TwoProc],
             }
         );
-    }
 
-    #[test]
-    fn break_test_planted_fault_that_passes_is_demoted_to_false_green() {
-        let spec = row_by_id("M08");
-        let mut ev = passing_evidence_for(&spec);
-        ev.planted_fault_checks[0].rejected_fault = false;
-        ev.planted_fault_checks[0].detail =
-            "bit flip silently reached receiver without DATA_LOSS".to_owned();
-
-        let result = evaluate_row(spec, ProbeOutcome::Executed(ev));
-        assert_eq!(
-            result.status,
-            RowStatus::Fail {
-                reason: FailReason::FalseGreenDetected {
-                    fault: FaultInjectionKind::BitFlip,
-                    detail: "bit flip silently reached receiver without DATA_LOSS".to_owned(),
-                },
-            }
-        );
-    }
-
-    #[test]
-    fn break_test_zero_copy_row_with_nonzero_copies_fails() {
         for zero_copy_id in ["M01", "M02", "M04", "M16"] {
             let spec = row_by_id(zero_copy_id);
             let mut ev = passing_evidence_for(&spec);
-            ev.observed_copies = 1;
-
-            let result = evaluate_row(spec, ProbeOutcome::Executed(ev));
-            assert_eq!(
-                result.status,
+            ev.subcases[0].observed_copies = 1;
+            let res_zc = evaluate_row(spec, ProbeOutcome::Executed(ev));
+            assert!(matches!(
+                res_zc.status,
                 RowStatus::Fail {
                     reason: FailReason::CopyBudgetExceeded {
                         max_allowed: 0,
                         observed: 1,
+                        ..
                     },
-                },
-                "zero-copy row {zero_copy_id} must fail when observed_copies > 0"
-            );
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
-    fn break_test_unexecuted_adapter_stays_not_run_and_never_passes() {
-        let board = CapabilityBoard::evaluate(&DayOneUnwiredAdapter);
-        let summary = board.summary();
-        assert_eq!(summary.total, MATRIX_ROW_COUNT);
-        assert_eq!(summary.pass, 0);
-        assert_eq!(summary.fail, 0);
-        assert_eq!(summary.not_run, MATRIX_ROW_COUNT);
-        for row in &board.rows {
+    fn all_16_rows_pass_when_complete_observed_evidence_is_supplied_and_stay_not_run_on_day_one() {
+        let board_day1 = CapabilityBoard::evaluate(&DayOneUnwiredAdapter);
+        let summary_day1 = board_day1.summary();
+        assert_eq!(summary_day1.total, MATRIX_ROW_COUNT);
+        assert_eq!(summary_day1.pass, 0);
+        assert_eq!(summary_day1.fail, 0);
+        assert_eq!(summary_day1.not_run, MATRIX_ROW_COUNT);
+        for row in &board_day1.rows {
+            assert!(row.status.executed_tools().is_empty());
+        }
+
+        for spec in matrix_catalog() {
+            let ev = passing_evidence_for(&spec);
+            let res = evaluate_row(spec.clone(), ProbeOutcome::Executed(ev));
             assert!(
-                matches!(row.status, RowStatus::NotRun { .. }),
-                "row {} must stay NotRun on Day 1",
-                row.spec.id
+                matches!(res.status, RowStatus::Pass { .. }),
+                "row {} should pass with full observed evidence, got {:?}",
+                spec.id,
+                res.status
             );
         }
     }
 
     #[test]
-    fn break_test_missing_fault_hook_and_refusal_violations_fail() {
-        // Missing required fault hook on M09 (requires Replay + WrongDataId).
-        let m09 = row_by_id("M09");
-        let mut m09_ev = passing_evidence_for(&m09);
-        m09_ev
-            .planted_fault_checks
-            .retain(|c| c.fault != FaultInjectionKind::WrongDataId);
-        let m09_res = evaluate_row(m09, ProbeOutcome::Executed(m09_ev));
-        assert_eq!(
-            m09_res.status,
-            RowStatus::Fail {
-                reason: FailReason::MissingFaultHookCoverage {
-                    missing: vec![FaultInjectionKind::WrongDataId],
-                },
-            }
-        );
-
-        // Native -> Net refusal row M12 with 0 attempted sends must fail.
-        let m12 = row_by_id("M12");
-        let mut m12_zero_sent = passing_evidence_for(&m12);
-        m12_zero_sent.observed_sent = 0;
-        let m12_zero_res = evaluate_row(m12.clone(), ProbeOutcome::Executed(m12_zero_sent));
-        assert_eq!(
-            m12_zero_res.status,
-            RowStatus::Fail {
-                reason: FailReason::ZeroSentAttempted,
-            }
-        );
-
-        // Native -> Net refusal row M12 leaking bytes must fail.
-        let mut m12_ev = passing_evidence_for(&m12);
-        m12_ev.observed_egress_bytes = 64;
-        let m12_res = evaluate_row(m12, ProbeOutcome::Executed(m12_ev));
-        assert_eq!(
-            m12_res.status,
-            RowStatus::Fail {
-                reason: FailReason::EgressBytesNotZero { observed_bytes: 64 },
-            }
-        );
-
-        // Invalid E2E row M13 delivering a message must fail.
-        let m13 = row_by_id("M13");
-        let mut m13_ev = passing_evidence_for(&m13);
-        m13_ev.observed_deliveries = 1;
-        let m13_res = evaluate_row(m13, ProbeOutcome::Executed(m13_ev));
-        assert_eq!(
-            m13_res.status,
-            RowStatus::Fail {
-                reason: FailReason::UnexpectedDelivery { delivered_count: 1 },
-            }
-        );
-    }
-
-    #[test]
-    fn catalog_covers_exact_m01_through_m16_accurate_tools_and_disclosures() {
+    fn catalog_enforces_safety_boundary_direct_serialized_plain_and_no_oracle_tags() {
         let rows = matrix_catalog();
         assert_eq!(rows.len(), 16);
+        let mut has_direct_safety_serialized_plain = false;
+
         for (idx, row) in rows.iter().enumerate() {
-            let expected_id = format!("M{:02}", idx + 1);
-            assert_eq!(row.id, expected_id);
+            assert_eq!(row.id, format!("M{:02}", idx + 1));
             assert!(
-                !row.required_faults.is_empty(),
-                "every row must require at least one planted-fault hook"
-            );
-            assert!(
-                !row.verification_tools.is_empty(),
-                "every row must declare verification tool tags"
-            );
-            assert!(
-                row.verification_tools.contains(&VerificationTool::TwoProc),
-                "{} must declare 2-Proc live multi-process verification",
+                !row.path.contains("iceoryx2(QM)"),
+                "M14/catalog must never label iceoryx2 as QM: {}",
                 row.id
             );
-            for tool in row.verification_tools {
-                assert_ne!(
-                    tool.as_str(),
-                    "Oracle",
-                    "bogus Oracle tag must not appear on {}",
-                    row.id
-                );
+            assert!(
+                !row.path.contains("LoLa(QM)"),
+                "catalog must never label LoLa as QM: {}",
+                row.id
+            );
+            if row.category == RowCategory::DirectSafetyShm
+                && row.wire_and_safety_mode.contains("Serialized")
+                && row.wire_and_safety_mode.contains("Plain")
+            {
+                has_direct_safety_serialized_plain = true;
+            }
+            for tool in row.planned_tools {
+                assert_ne!(tool.as_str(), "Oracle");
             }
         }
         assert!(
-            row_by_id("M11")
-                .verification_tools
-                .contains(&VerificationTool::StaticVectors)
+            has_direct_safety_serialized_plain,
+            "direct safety SHM rows must explicitly cover Serialized Plain"
         );
-        assert!(
-            row_by_id("M09")
-                .verification_tools
-                .contains(&VerificationTool::Stateright)
-        );
-        assert!(
-            row_by_id("M16")
-                .verification_tools
-                .contains(&VerificationTool::ElfQemu)
-        );
+        assert!(row_by_id("M14").path.contains("iceoryx2(no_std, Safety)"));
         assert!(STANDING_DISCLOSURES.contains("PRODUCTION = NO-GO"));
-        assert!(STANDING_DISCLOSURES.contains("SILICON_QUALIFICATION = NO-GO"));
-        assert!(STANDING_DISCLOSURES.contains("ASIL-B = NO-GO"));
-        assert!(STANDING_DISCLOSURES.contains("QEMU_EMULATED_ONLY"));
         assert!(STANDING_DISCLOSURES.contains("PRODUCT_QUALIFICATION_PASS = false"));
     }
 }

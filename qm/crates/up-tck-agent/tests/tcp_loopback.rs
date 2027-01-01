@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Real loopback `TcpListener` integration tests and planted-bug break-tests for `up-tck-agent`.
+//! Real loopback `TcpListener` integration tests and planted-bug break-tests for `up-tck-agent`,
+//! aligned with upstream Behave field names (`authority_name`, nested `data.payload`).
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -9,16 +10,16 @@ use std::thread;
 use std::time::Duration;
 
 use up_tck_agent::cli::TransportKind;
-use up_tck_agent::json::{JsonValue, parse_json};
+use up_tck_agent::json::{FrameError, JsonError, JsonValue, parse_json};
 use up_tck_agent::protocol::{AgentSession, ListenerHandle, Status, TransportBackend, UCode};
-use up_tck_agent::runner::{RunConfig, connect_and_run};
+use up_tck_agent::runner::{RunConfig, RunnerError, connect_and_run};
 
 #[derive(Debug)]
 struct RecordingBackend {
     kind: TransportKind,
     next_handle: u64,
     initialized_count: usize,
-    sent_count: usize,
+    sent_payloads: Vec<Option<JsonValue>>,
     registered_filters: Vec<(String, ListenerHandle)>,
     unregistered_filters: Vec<(String, ListenerHandle)>,
 }
@@ -29,7 +30,7 @@ impl RecordingBackend {
             kind,
             next_handle: 1,
             initialized_count: 0,
-            sent_count: 0,
+            sent_payloads: Vec::new(),
             registered_filters: Vec::new(),
             unregistered_filters: Vec::new(),
         }
@@ -46,8 +47,8 @@ impl TransportBackend for RecordingBackend {
         Status::ok()
     }
 
-    fn send(&mut self, _data: &JsonValue, _payload: Option<&JsonValue>) -> Status {
-        self.sent_count += 1;
+    fn send(&mut self, _data: &JsonValue, payload: Option<&JsonValue>) -> Status {
+        self.sent_payloads.push(payload.cloned());
         Status::ok()
     }
 
@@ -92,7 +93,7 @@ fn response_code_name(resp: &JsonValue) -> &str {
 }
 
 #[test]
-fn loopback_valid_sdkname_handshake_and_listener_guard_lifecycle() {
+fn loopback_behave_aligned_handshake_nested_payload_and_listener_guard_lifecycle() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
     let addr = listener.local_addr().expect("local addr");
 
@@ -127,16 +128,16 @@ fn loopback_valid_sdkname_handshake_and_listener_guard_lifecycle() {
     );
 
     // 2. Send before initialize_transport must fail closed with FAILED_PRECONDITION.
-    conn.write_all(br#"{"action":"send","data":{"attributes":{"id":"1"}},"test_id":"t-pre"}"#)
+    conn.write_all(br#"{"action":"send","data":{"attributes":{"id":{"msb":"112808788591603906","lsb":"11713802770567977244"}}},"test_id":"t-pre"}"#)
         .expect("write pre-init send");
     conn.flush().expect("flush");
     let pre_resp = read_json_line(&mut reader);
     assert_eq!(response_code(&pre_resp), UCode::FailedPrecondition.number());
     assert_eq!(response_code_name(&pre_resp), "FAILED_PRECONDITION");
 
-    // 3. initialize_transport with assigned URI succeeds.
+    // 3. initialize_transport with upstream Behave authority_name shape succeeds.
     conn.write_all(
-        br#"{"action":"initialize_transport","data":{"authority":"vehicle.local","ue_id":65538},"test_id":"t-init"}"#,
+        br#"{"action":"initialize_transport","data":{"authority_name":"me_authority","ue_id":65538,"ue_version_major":1},"test_id":"t-init"}"#,
     )
     .expect("write initialize_transport");
     conn.flush().expect("flush");
@@ -147,30 +148,47 @@ fn loopback_valid_sdkname_handshake_and_listener_guard_lifecycle() {
         Some("t-init")
     );
 
-    // 4. registerlistener retains guard; duplicate register returns ALREADY_EXISTS.
-    let reg = br#"{"action":"registerlistener","data":{"authority":"vehicle.local","ue_id":65538,"resource_id":32768},"test_id":"t-reg-1"}"#;
+    // 4. registerlistener retains guard using Behave authority_name fields; duplicate returns ALREADY_EXISTS.
+    let reg = br#"{"action":"registerlistener","data":{"authority_name":"me_authority","ue_id":65538,"ue_version_major":1,"resource_id":32769},"test_id":"t-reg-1"}"#;
     conn.write_all(reg).expect("write register");
     conn.flush().expect("flush");
     let reg_resp = read_json_line(&mut reader);
     assert_eq!(response_code(&reg_resp), UCode::Ok.number());
 
-    let dup = br#"{"action":"registerlistener","data":{"resource_id":32768,"ue_id":65538,"authority":"vehicle.local"},"test_id":"t-reg-dup"}"#;
+    let dup = br#"{"action":"registerlistener","data":{"resource_id":32769,"ue_version_major":1,"ue_id":65538,"authority_name":"me_authority"},"test_id":"t-reg-dup"}"#;
     conn.write_all(dup).expect("write duplicate register");
     conn.flush().expect("flush");
     let dup_resp = read_json_line(&mut reader);
     assert_eq!(response_code(&dup_resp), UCode::AlreadyExists.number());
 
-    // 5. send succeeds once transport is initialized.
+    // 5. Distinct u64 identifiers above i64::MAX must NOT collide as listener keys (AST-09).
+    let reg_u64_a = br#"{"action":"registerlistener","data":{"authority_name":"me_authority","ue_id":9223372036854775808,"resource_id":32769},"test_id":"t-u64-a"}"#;
+    conn.write_all(reg_u64_a).expect("write u64 a");
+    conn.flush().expect("flush");
+    assert_eq!(
+        response_code(&read_json_line(&mut reader)),
+        UCode::Ok.number()
+    );
+
+    let reg_u64_b = br#"{"action":"registerlistener","data":{"authority_name":"me_authority","ue_id":9223372036854775809,"resource_id":32769},"test_id":"t-u64-b"}"#;
+    conn.write_all(reg_u64_b).expect("write u64 b");
+    conn.flush().expect("flush");
+    assert_eq!(
+        response_code(&read_json_line(&mut reader)),
+        UCode::Ok.number()
+    );
+
+    // 6. send with upstream Behave nested data.payload succeeds and forwards payload.
     conn.write_all(
-        br#"{"action":"send","data":{"attributes":{"id":"2"}},"payload":{"value":"abc"},"test_id":"t-send"}"#,
+        br#"{"action":"send","data":{"attributes":{"id":{"msb":"112808788591603906","lsb":"11713802770567977244"},"source":{"authority_name":"me_authority","ue_id":65538,"ue_version_major":1,"resource_id":32769},"priority":"UPRIORITY_CS1","type":"UMESSAGE_TYPE_PUBLISH"},"payload":"BYTES:type.googleapis.com/google.protobuf.Int32Value"},"test_id":"t-send"}"#,
     )
-    .expect("write send");
+    .expect("write behave send");
     conn.flush().expect("flush");
     let send_resp = read_json_line(&mut reader);
     assert_eq!(response_code(&send_resp), UCode::Ok.number());
 
-    // 6. unregisterlistener matches retained guard even with reordered keys; second returns NOT_FOUND.
-    let unreg = br#"{"action":"unregisterlistener","data":{"ue_id":65538,"authority":"vehicle.local","resource_id":32768},"test_id":"t-unreg-1"}"#;
+    // 7. unregisterlistener matches retained guard even with reordered keys; second returns NOT_FOUND.
+    let unreg = br#"{"action":"unregisterlistener","data":{"ue_id":65538,"ue_version_major":1,"authority_name":"me_authority","resource_id":32769},"test_id":"t-unreg-1"}"#;
     conn.write_all(unreg).expect("write unregister");
     conn.flush().expect("flush");
     let unreg_resp = read_json_line(&mut reader);
@@ -185,13 +203,62 @@ fn loopback_valid_sdkname_handshake_and_listener_guard_lifecycle() {
     drop(conn);
 
     let (stats, session) = agent_thread.join().expect("agent thread joins cleanly");
-    assert_eq!(stats.requests_handled, 7);
+    assert_eq!(stats.requests_handled, 9);
     assert!(session.is_transport_initialized());
-    assert_eq!(session.active_listener_count(), 0);
+    assert_eq!(session.active_listener_count(), 2);
     assert_eq!(session.backend().initialized_count, 1);
-    assert_eq!(session.backend().sent_count, 1);
-    assert_eq!(session.backend().registered_filters.len(), 1);
+    assert_eq!(session.backend().sent_payloads.len(), 1);
+    assert_eq!(
+        session.backend().sent_payloads[0]
+            .as_ref()
+            .and_then(JsonValue::as_str),
+        Some("BYTES:type.googleapis.com/google.protobuf.Int32Value")
+    );
+    assert_eq!(session.backend().registered_filters.len(), 3);
     assert_eq!(session.backend().unregistered_filters.len(), 1);
+}
+
+#[test]
+fn planted_bug_break_test_duplicate_control_keys_fail_closed() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
+    let addr = listener.local_addr().expect("local addr");
+
+    let agent_thread = thread::spawn(move || {
+        let mut session = AgentSession::new("rust_9", RecordingBackend::new(TransportKind::Zenoh));
+        let cfg = RunConfig {
+            connect_timeout: Duration::from_secs(2),
+            read_timeout: Some(Duration::from_secs(5)),
+            write_timeout: Some(Duration::from_secs(5)),
+        };
+        connect_and_run(addr, &mut session, cfg)
+    });
+
+    let (mut conn, _) = listener.accept().expect("accept agent");
+    conn.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set timeout");
+    let mut reader = BufReader::new(conn.try_clone().expect("clone stream"));
+
+    let _init = read_json_line(&mut reader);
+    conn.write_all(br#"{"action":"send","action":"bogus","data":{},"test_id":"dup-key"}"#)
+        .expect("write duplicate control key frame");
+    conn.flush().expect("flush");
+
+    let resp = read_json_line(&mut reader);
+    assert_eq!(response_code(&resp), UCode::InvalidArgument.number());
+    assert_eq!(response_code_name(&resp), "INVALID_ARGUMENT");
+
+    drop(reader);
+    drop(conn);
+
+    let err = agent_thread
+        .join()
+        .expect("agent thread joins")
+        .expect_err("duplicate control key must fail closed");
+    assert!(matches!(
+        err,
+        RunnerError::Frame(FrameError::InvalidJson(JsonError::DuplicateKey { ref key }))
+            if key == "action"
+    ));
 }
 
 #[test]
@@ -296,8 +363,8 @@ fn binary_rejects_unknown_transport_fail_closed() {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("unknown transport"),
-            "stderr should report unknown transport, got: {stderr}"
+            stderr.contains("unknown or unimplemented transport"),
+            "stderr should report unknown or unimplemented transport, got: {stderr}"
         );
     }
 }
