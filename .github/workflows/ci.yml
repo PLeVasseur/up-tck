@@ -94,7 +94,13 @@ jobs:
           RUSTDOCFLAGS="-D warnings" cargo "+${RUST_TOOLCHAIN}" doc \
             --manifest-path qm/Cargo.toml --locked --no-deps
           cargo "+${RUST_TOOLCHAIN}" run -q --manifest-path qm/Cargo.toml \
-            -p up-tck-matrix --locked -- --board --json | python3 -m json.tool >/dev/null
+            -p up-tck-matrix --locked -- --board --json | python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+summary = doc["summary"]
+assert summary["fail"] == 0, f"expected summary.fail == 0, got {summary}"
+assert summary["pass"] >= 1, f"expected summary.pass >= 1, got {summary}"
+'
 
       - name: Record mandatory disclosures
         if: always()

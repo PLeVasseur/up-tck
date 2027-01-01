@@ -62,7 +62,7 @@ pub enum VerificationTool {
     Loom,
     /// Kani bounded model checking.
     Kani,
-    /// Charon/Aeneas Speed-2 functional verification of frozen leaf safety kernels.
+    /// Charon/Aeneas functional verification of frozen leaf safety kernels.
     Aeneas,
     /// 5-ISA bare-metal ELF static scan and QEMU emulation.
     ElfQemu,
@@ -633,6 +633,22 @@ pub enum FailReason {
     },
 }
 
+impl FailReason {
+    /// Returns `true` when this failure marks a rejected or malformed
+    /// `executed_tools` list (empty, duplicate, unexpected, or missing a
+    /// required tool), so invalid tool lists are never credited as coverage.
+    #[must_use]
+    pub const fn is_invalid_executed_tools(&self) -> bool {
+        matches!(
+            self,
+            Self::EmptyExecutedTools
+                | Self::DuplicateExecutedTool { .. }
+                | Self::UnexpectedExecutedTool { .. }
+                | Self::MissingRequiredTool { .. }
+        )
+    }
+}
+
 impl fmt::Display for FailReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -824,7 +840,8 @@ pub enum VerificationStatus {
     Complete,
     /// `executed_tools` is non-empty and missing one or more `spec.planned_tools`.
     Partial,
-    /// `executed_tools` is empty (always used on `RowStatus::NotRun`; also on `RowStatus::Fail` if no tools ran).
+    /// `executed_tools` is empty or failed tool-list validation (always used on
+    /// `RowStatus::NotRun`; also on `RowStatus::Fail` when no valid tools ran).
     NotRun,
 }
 
@@ -877,7 +894,8 @@ impl RowStatus {
         }
     }
 
-    /// Tools that actually executed for this row (empty for `NotRun`).
+    /// Validated tools that actually executed for this row (empty for `NotRun`
+    /// and for rows whose `executed_tools` failed validation).
     #[must_use]
     pub fn executed_tools(&self) -> &[VerificationTool] {
         match self {

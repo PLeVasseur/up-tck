@@ -108,21 +108,31 @@ impl CapabilityBoard {
 }
 
 /// Derives [`VerificationStatus`] and canonical `unrun_planned_tools` strictly
-/// from `executed_tools` vs `planned_tools`.
+/// from validated `executed_tools` vs `planned_tools`.
+///
+/// Any `RowStatus::NotRun` or `RowStatus::Fail` caused by a rejected/malformed
+/// `executed_tools` list is reported as [`VerificationStatus::NotRun`] with the
+/// full `planned_tools` slice unrun.
 #[must_use]
 pub fn derive_verification(
     planned_tools: &[VerificationTool],
     status: &RowStatus,
 ) -> (VerificationStatus, Vec<VerificationTool>) {
+    let invalid_or_not_run = match status {
+        RowStatus::NotRun { .. } => true,
+        RowStatus::Fail { reason, .. } => reason.is_invalid_executed_tools(),
+        RowStatus::Pass { .. } => false,
+    };
     let executed = status.executed_tools();
+    if invalid_or_not_run || executed.is_empty() {
+        return (VerificationStatus::NotRun, planned_tools.to_vec());
+    }
     let unrun_planned_tools: Vec<VerificationTool> = planned_tools
         .iter()
         .copied()
         .filter(|tool| !executed.contains(tool))
         .collect();
-    let verification = if matches!(status, RowStatus::NotRun { .. }) || executed.is_empty() {
-        VerificationStatus::NotRun
-    } else if unrun_planned_tools.is_empty() {
+    let verification = if unrun_planned_tools.is_empty() {
         VerificationStatus::Complete
     } else {
         VerificationStatus::Partial
@@ -201,8 +211,12 @@ fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
     };
 
     // 1. Validate executed_tools (non-empty, dup-free, subset of planned, TwoProc required).
+    //    A rejected/malformed tool list is never credited as executed tool coverage.
     if let Err(reason) = validate_executed_tools(spec, &ev.executed_tools) {
-        return fail(reason);
+        return RowStatus::Fail {
+            reason,
+            executed_tools: Vec::new(),
+        };
     }
 
     // 2. Validate subcase coverage (no missing, no duplicates, no unexpected IDs).
@@ -1125,7 +1139,8 @@ mod tests {
         assert_eq!(res_empty.verification, VerificationStatus::NotRun);
         assert_eq!(res_empty.unrun_planned_tools, m03.planned_tools);
 
-        // 2. Duplicate tool fails with DuplicateExecutedTool.
+        // 2. Duplicate tool fails with DuplicateExecutedTool and VerificationStatus::NotRun
+        //    (even when all planned tools are present alongside the duplicate).
         let mut dup = passing_evidence_for(&m03);
         dup.executed_tools = vec![VerificationTool::TwoProc, VerificationTool::TwoProc];
         let res_dup = evaluate_row(m03.clone(), ProbeOutcome::Executed(dup));
@@ -1135,11 +1150,32 @@ mod tests {
                 reason: FailReason::DuplicateExecutedTool {
                     tool: VerificationTool::TwoProc,
                 },
-                executed_tools: vec![VerificationTool::TwoProc, VerificationTool::TwoProc],
+                executed_tools: Vec::new(),
             }
         );
+        assert_eq!(res_dup.verification, VerificationStatus::NotRun);
+        assert_eq!(res_dup.unrun_planned_tools, m03.planned_tools);
 
-        // 3. Tool outside spec.planned_tools fails with UnexpectedExecutedTool (Loom not planned on M03).
+        let mut dup_all_planned = passing_evidence_for(&m03);
+        dup_all_planned.executed_tools = m03.planned_tools.to_vec();
+        dup_all_planned
+            .executed_tools
+            .push(VerificationTool::TwoProc);
+        let res_dup_all = evaluate_row(m03.clone(), ProbeOutcome::Executed(dup_all_planned));
+        assert_eq!(
+            res_dup_all.status,
+            RowStatus::Fail {
+                reason: FailReason::DuplicateExecutedTool {
+                    tool: VerificationTool::TwoProc,
+                },
+                executed_tools: Vec::new(),
+            }
+        );
+        assert_eq!(res_dup_all.verification, VerificationStatus::NotRun);
+        assert_eq!(res_dup_all.unrun_planned_tools, m03.planned_tools);
+
+        // 3. Tool outside spec.planned_tools fails with UnexpectedExecutedTool and
+        //    VerificationStatus::NotRun (both paired with TwoProc and Loom alone).
         let mut unexpected = passing_evidence_for(&m03);
         unexpected.executed_tools = vec![VerificationTool::TwoProc, VerificationTool::Loom];
         let res_unexpected = evaluate_row(m03.clone(), ProbeOutcome::Executed(unexpected));
@@ -1149,11 +1185,28 @@ mod tests {
                 reason: FailReason::UnexpectedExecutedTool {
                     tool: VerificationTool::Loom,
                 },
-                executed_tools: vec![VerificationTool::TwoProc, VerificationTool::Loom],
+                executed_tools: Vec::new(),
             }
         );
+        assert_eq!(res_unexpected.verification, VerificationStatus::NotRun);
+        assert_eq!(res_unexpected.unrun_planned_tools, m03.planned_tools);
 
-        // 4. Missing required TwoProc fails with MissingRequiredTool.
+        let mut loom_only = passing_evidence_for(&m03);
+        loom_only.executed_tools = vec![VerificationTool::Loom];
+        let res_loom_only = evaluate_row(m03.clone(), ProbeOutcome::Executed(loom_only));
+        assert_eq!(
+            res_loom_only.status,
+            RowStatus::Fail {
+                reason: FailReason::UnexpectedExecutedTool {
+                    tool: VerificationTool::Loom,
+                },
+                executed_tools: Vec::new(),
+            }
+        );
+        assert_eq!(res_loom_only.verification, VerificationStatus::NotRun);
+        assert_eq!(res_loom_only.unrun_planned_tools, m03.planned_tools);
+
+        // 4. Missing required TwoProc fails with MissingRequiredTool and VerificationStatus::NotRun.
         let mut missing_two_proc = passing_evidence_for(&m03);
         missing_two_proc.executed_tools = vec![VerificationTool::StaticVectors];
         let res_missing = evaluate_row(m03.clone(), ProbeOutcome::Executed(missing_two_proc));
@@ -1163,10 +1216,23 @@ mod tests {
                 reason: FailReason::MissingRequiredTool {
                     tool: VerificationTool::TwoProc,
                 },
-                executed_tools: vec![VerificationTool::StaticVectors],
+                executed_tools: Vec::new(),
             }
         );
-        assert_eq!(res_missing.verification, VerificationStatus::Partial);
+        assert_eq!(res_missing.verification, VerificationStatus::NotRun);
+        assert_eq!(res_missing.unrun_planned_tools, m03.planned_tools);
+
+        // Direct derive_verification call also refuses to credit invalid executed_tools.
+        let forged_fail = RowStatus::Fail {
+            reason: FailReason::DuplicateExecutedTool {
+                tool: VerificationTool::TwoProc,
+            },
+            executed_tools: m03.planned_tools.to_vec(),
+        };
+        assert_eq!(
+            derive_verification(m03.planned_tools, &forged_fail),
+            (VerificationStatus::NotRun, m03.planned_tools.to_vec())
+        );
 
         // 5. Partial valid subset ([TwoProc]) yields Compatibility PASS + Verification PARTIAL with canonical unrun list.
         let partial = passing_evidence_for(&m03);
