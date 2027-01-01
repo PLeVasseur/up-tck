@@ -29,7 +29,7 @@ cargo +1.100.1 test --manifest-path qm/Cargo.toml --release --locked
 cargo +1.100.1 pkgid --manifest-path qm/Cargo.toml --locked -p up-core
 cargo deny --manifest-path qm/Cargo.toml --config deny.toml --locked check
 RUSTDOCFLAGS="-D warnings" cargo +1.100.1 doc --manifest-path qm/Cargo.toml --locked --no-deps
-cargo +1.100.1 run -q --manifest-path qm/Cargo.toml -p up-tck-matrix --locked -- --board --json | python3 -m json.tool >/dev/null
+cargo +1.100.1 run -q --manifest-path qm/Cargo.toml -p up-tck-matrix --locked -- --board --json >/dev/null
 ```
 
 To run the ignored external `up-streamer` live IPC test against a compiled binary:

@@ -11,16 +11,23 @@
 use std::env;
 use std::error::Error;
 use std::fmt;
-use std::fs::{self, DirBuilder, File};
+use std::fs::File;
 use std::io::{Cursor, ErrorKind, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::process_harness::{
+    BinaryCheckError, ChildKillGuard, ChildWaitError, PrivateTempDir, ReadyWaitError, encode_hex,
+    next_fresh_nonce, parse_flag_value, parse_opt_flag_value, resolve_self_matrix_binary,
+    validate_executable_file, wait_for_child_ready_file, write_ready_file_atomic,
+};
+
+pub use crate::process_harness::MAX_CHILD_OUTPUT_BYTES;
+pub use crate::process_harness::PrivateTempDir as ExclusiveTempDir;
 
 /// Standing scope badge for live Unix-socket IPC smoke receipts.
 pub const IPC_SMOKE_SCOPE: &str = "LOCAL_IPC_ONLY";
@@ -37,9 +44,6 @@ pub const MAX_IPC_METADATA_BYTES: usize = 64 * 1024;
 /// Upper bound on opaque payload bytes accepted per IPC frame (16 MiB).
 pub const MAX_IPC_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum captured stdout/stderr bytes per spawned child process (64 KiB).
-pub const MAX_CHILD_OUTPUT_BYTES: usize = 64 * 1024;
-
 /// Maximum raw egress bytes buffered during a single smoke receiver read (1 MiB).
 const MAX_SMOKE_EGRESS_READ_BYTES: u64 = 1_048_576;
 
@@ -48,10 +52,6 @@ const ALLOWED_ENCODING_ID: u16 = 0x0002;
 const DISALLOWED_ENCODING_ID: u16 = 0x00ff;
 const DEFAULT_MAX_PAYLOAD: usize = 4096;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
-
-static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
-static NEXT_PAYLOAD_NONCE: AtomicUsize = AtomicUsize::new(1);
 
 /// One binary IPC frame matching `up-streamer`'s 32-byte big-endian wire header
 /// followed by opaque `metadata` and `payload` byte sections.
@@ -278,227 +278,15 @@ pub struct IpcSmokeReport {
     pub streamer_stderr: String,
 }
 
-/// Exclusive temporary directory guard created with atomic `mkdir(2)` (`0o700`).
-/// Never opens or recursively deletes a pre-existing directory.
-#[derive(Debug)]
-pub struct ExclusiveTempDir {
-    path: PathBuf,
-}
-
-impl ExclusiveTempDir {
-    /// Creates a brand-new exclusive temporary directory under `env::temp_dir()`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IpcSmokeError::Io`] if creation fails or collides across all retries.
-    pub fn new(label: &str) -> Result<Self, IpcSmokeError> {
-        let base = env::temp_dir();
-        let pid = std::process::id();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0_u128, |d| d.as_nanos());
-
-        for attempt in 0..1024_usize {
-            let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let candidate = base.join(format!("up-tck-ipc-{label}-{pid}-{nanos}-{seq}-{attempt}"));
-            match DirBuilder::new().mode(0o700).create(&candidate) {
-                Ok(()) => return Ok(Self { path: candidate }),
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(IpcSmokeError::Io(format!(
-                        "failed to exclusively create temp dir '{}': {err}",
-                        candidate.display()
-                    )));
-                }
-            }
-        }
-
-        Err(IpcSmokeError::Io(format!(
-            "exhausted exclusive temp dir creation retries for label '{label}'"
-        )))
-    }
-
-    /// Path to the exclusively created temporary directory.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ExclusiveTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-#[derive(Debug)]
-struct BoundedPipeRead {
-    bytes: Vec<u8>,
-    truncated: bool,
-}
-
-fn spawn_bounded_reader<R: Read + Send + 'static>(pipe: R) -> JoinHandle<BoundedPipeRead> {
-    thread::spawn(move || {
-        let cap_plus_one = (MAX_CHILD_OUTPUT_BYTES + 1) as u64;
-        let mut buf = Vec::new();
-        let _ = pipe.take(cap_plus_one).read_to_end(&mut buf);
-        let truncated = buf.len() > MAX_CHILD_OUTPUT_BYTES;
-        if truncated {
-            buf.truncate(MAX_CHILD_OUTPUT_BYTES);
-        }
-        BoundedPipeRead {
-            bytes: buf,
-            truncated,
-        }
-    })
-}
-
-#[derive(Debug)]
-struct BoundedChildOutput {
-    status: ExitStatus,
-    stderr_text: String,
-}
-
-/// RAII child guard that retains ownership of the `Child` handle across
-/// bounded deadline waits, captures bounded stdout/stderr in joined reader
-/// threads, and kills + reaps on timeout or early error.
-struct ChildKillGuard {
-    child: Option<Child>,
-    pid: u32,
-    stdout_reader: Option<JoinHandle<BoundedPipeRead>>,
-    stderr_reader: Option<JoinHandle<BoundedPipeRead>>,
-}
-
-impl ChildKillGuard {
-    fn new(mut child: Child) -> Self {
-        let pid = child.id();
-        let stdout_reader = child.stdout.take().map(spawn_bounded_reader);
-        let stderr_reader = child.stderr.take().map(spawn_bounded_reader);
-        Self {
-            child: Some(child),
-            pid,
-            stdout_reader,
-            stderr_reader,
-        }
-    }
-
-    const fn pid(&self) -> u32 {
-        self.pid
-    }
-
-    fn child_mut(&mut self) -> Result<&mut Child, IpcSmokeError> {
-        self.child
-            .as_mut()
-            .ok_or_else(|| IpcSmokeError::Io("child handle already reaped".to_owned()))
-    }
-
-    fn kill_and_reap(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-
-    fn join_readers(&mut self) -> (String, String) {
-        let stdout = self
-            .stdout_reader
-            .take()
-            .and_then(|h| h.join().ok())
-            .map(format_bounded_pipe)
-            .unwrap_or_default();
-        let stderr = self
-            .stderr_reader
-            .take()
-            .and_then(|h| h.join().ok())
-            .map(format_bounded_pipe)
-            .unwrap_or_default();
-        (stdout, stderr)
-    }
-
-    fn wait_bounded(&mut self, timeout: Duration) -> Result<BoundedChildOutput, IpcSmokeError> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let child = self.child_mut()?;
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    self.child = None;
-                    let (_stdout_text, stderr_text) = self.join_readers();
-                    return Ok(BoundedChildOutput {
-                        status,
-                        stderr_text,
-                    });
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        self.kill_and_reap();
-                        let (_stdout, stderr) = self.join_readers();
-                        return Err(IpcSmokeError::Timeout {
-                            phase: TimeoutPhase::ChildExit,
-                            detail: format!(
-                                "child pid={} exceeded exit deadline ({} ms) and was killed and reaped (stderr='{}')",
-                                self.pid,
-                                timeout.as_millis(),
-                                stderr.trim()
-                            ),
-                        });
-                    }
-                    thread::sleep(CHILD_WAIT_POLL_INTERVAL);
-                }
-                Err(err) => {
-                    self.kill_and_reap();
-                    let _ = self.join_readers();
-                    return Err(IpcSmokeError::Io(format!("child try_wait failed: {err}")));
-                }
-            }
-        }
-    }
-}
-
-impl Drop for ChildKillGuard {
-    fn drop(&mut self) {
-        self.kill_and_reap();
-        let _ = self.join_readers();
-    }
-}
-
-fn format_bounded_pipe(read: BoundedPipeRead) -> String {
-    let mut text = String::from_utf8_lossy(&read.bytes).trim().to_owned();
-    if read.truncated {
-        text.push_str(" [truncated at 64 KiB]");
-    }
-    text
-}
-
 /// Validates that `bin_path` exists, is a regular file, and has Unix executable permission bits.
 ///
 /// # Errors
 ///
 /// Returns [`IpcSmokeError::MissingOrNonExecutableBinary`] when any check fails.
 pub fn validate_executable_binary(bin_path: &Path) -> Result<PathBuf, IpcSmokeError> {
-    if bin_path.as_os_str().is_empty() {
-        return Err(IpcSmokeError::MissingOrNonExecutableBinary {
-            path: bin_path.to_path_buf(),
-            detail: "path is empty".to_owned(),
-        });
-    }
-    let meta =
-        fs::metadata(bin_path).map_err(|err| IpcSmokeError::MissingOrNonExecutableBinary {
-            path: bin_path.to_path_buf(),
-            detail: err.to_string(),
-        })?;
-    if !meta.is_file() {
-        return Err(IpcSmokeError::MissingOrNonExecutableBinary {
-            path: bin_path.to_path_buf(),
-            detail: "path is not a regular file".to_owned(),
-        });
-    }
-    if (meta.permissions().mode() & 0o111) == 0 {
-        return Err(IpcSmokeError::MissingOrNonExecutableBinary {
-            path: bin_path.to_path_buf(),
-            detail: "file does not have executable permission bits set".to_owned(),
-        });
-    }
-    Ok(fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf()))
+    validate_executable_file(bin_path).map_err(|BinaryCheckError { path, detail }| {
+        IpcSmokeError::MissingOrNonExecutableBinary { path, detail }
+    })
 }
 
 /// Parses `forwarded=<N>` and `refused=<M>` counters from child stderr telemetry.
@@ -787,7 +575,8 @@ pub fn execute_child_session(
     valid_frame: &IpcFrame,
     timeout: Duration,
 ) -> Result<ChildSessionOutput, (Option<u32>, IpcSmokeError)> {
-    let tmp = ExclusiveTempDir::new("session").map_err(|err| (None, err))?;
+    let tmp = PrivateTempDir::new("ipc-session")
+        .map_err(|err| (None, IpcSmokeError::Io(err.to_string())))?;
     let ingress_sock = tmp.path().join("ingress.sock");
     let egress_sock = tmp.path().join("egress.sock");
     let ready_file = tmp.path().join("streamer.ready");
@@ -905,13 +694,22 @@ pub fn execute_child_session(
         .join()
         .map_err(|_| IpcSmokeError::Io("receiver thread panicked".to_owned()));
 
-    let output = child_wait_res.map_err(|e| (Some(child_pid), e))?;
+    let output = child_wait_res.map_err(|err| {
+        let mapped = match err {
+            ChildWaitError::Timeout { .. } => IpcSmokeError::Timeout {
+                phase: TimeoutPhase::ChildExit,
+                detail: err.to_string(),
+            },
+            other => IpcSmokeError::Io(other.to_string()),
+        };
+        (Some(child_pid), mapped)
+    })?;
     if !output.status.success() {
         return Err((
             Some(child_pid),
             IpcSmokeError::ChildProcessFailed {
                 status: output.status.to_string(),
-                stderr: output.stderr_text,
+                stderr: output.stderr,
             },
         ));
     }
@@ -921,13 +719,12 @@ pub fn execute_child_session(
         .map_err(|e| (Some(child_pid), e))?;
 
     // 6. Explicitly verify child refusal telemetry in the smoke path itself.
-    let telemetry =
-        parse_streamer_telemetry(&output.stderr_text).map_err(|e| (Some(child_pid), e))?;
+    let telemetry = parse_streamer_telemetry(&output.stderr).map_err(|e| (Some(child_pid), e))?;
     if telemetry.forwarded != 1 || telemetry.refused != 1 {
         return Err((
             Some(child_pid),
             IpcSmokeError::RefusalTelemetryMismatch {
-                stderr: output.stderr_text,
+                stderr: output.stderr,
                 detail: format!(
                     "expected forwarded=1 and refused=1, observed forwarded={} refused={}",
                     telemetry.forwarded, telemetry.refused
@@ -941,7 +738,7 @@ pub fn execute_child_session(
         child_pid,
         wire_bytes,
         telemetry,
-        child_stderr: output.stderr_text,
+        child_stderr: output.stderr,
     })
 }
 
@@ -1024,51 +821,40 @@ fn await_ready_pid(
     child_guard: &mut ChildKillGuard,
     timeout: Duration,
 ) -> Result<u32, IpcSmokeError> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Ok(contents) = fs::read_to_string(ready_file) {
-            for line in contents.lines() {
-                if let Some(pid_text) = line.strip_prefix("pid=") {
-                    return pid_text.trim().parse::<u32>().map_err(|err| {
-                        IpcSmokeError::Io(format!(
-                            "ready file '{}' has invalid pid '{pid_text}': {err}",
-                            ready_file.display()
-                        ))
-                    });
-                }
-            }
-            return Err(IpcSmokeError::Io(format!(
-                "ready file '{}' missing pid= line",
-                ready_file.display()
-            )));
-        }
-        if let Some(status) = child_guard
-            .child_mut()?
-            .try_wait()
-            .map_err(|err| IpcSmokeError::Io(format!("try_wait failed: {err}")))?
-        {
-            child_guard.child = None;
-            let (_stdout, stderr) = child_guard.join_readers();
+    let contents = match wait_for_child_ready_file(ready_file, child_guard, timeout) {
+        Ok(contents) => contents,
+        Err(ReadyWaitError::ChildExited(out)) => {
             return Err(IpcSmokeError::ChildProcessFailed {
-                status: status.to_string(),
-                stderr: if stderr.is_empty() {
+                status: out.status.to_string(),
+                stderr: if out.stderr.is_empty() {
                     "exited before publishing ready file".to_owned()
                 } else {
-                    stderr
+                    out.stderr
                 },
             });
         }
-        if Instant::now() >= deadline {
+        Err(ReadyWaitError::Timeout(detail)) => {
             return Err(IpcSmokeError::Timeout {
                 phase: TimeoutPhase::ReadyFile,
-                detail: format!(
-                    "timed out waiting for ready file '{}'",
-                    ready_file.display()
-                ),
+                detail,
             });
         }
-        thread::sleep(Duration::from_millis(2));
+        Err(ReadyWaitError::Io(detail)) => return Err(IpcSmokeError::Io(detail)),
+    };
+    for line in contents.lines() {
+        if let Some(pid_text) = line.strip_prefix("pid=") {
+            return pid_text.trim().parse::<u32>().map_err(|err| {
+                IpcSmokeError::Io(format!(
+                    "ready file '{}' has invalid pid '{pid_text}': {err}",
+                    ready_file.display()
+                ))
+            });
+        }
     }
+    Err(IpcSmokeError::Io(format!(
+        "ready file '{}' missing pid= line",
+        ready_file.display()
+    )))
 }
 
 fn accept_with_timeout(
@@ -1089,19 +875,16 @@ fn accept_with_timeout(
                 return Ok(stream);
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                if let Some(status) = child_guard
-                    .child_mut()?
-                    .try_wait()
-                    .map_err(|e| IpcSmokeError::Io(format!("try_wait failed: {e}")))?
+                if let Some(out) = child_guard
+                    .try_take_exited()
+                    .map_err(|e| IpcSmokeError::Io(e.to_string()))?
                 {
-                    child_guard.child = None;
-                    let (_stdout, stderr) = child_guard.join_readers();
                     return Err(IpcSmokeError::ChildProcessFailed {
-                        status: status.to_string(),
-                        stderr: if stderr.is_empty() {
+                        status: out.status.to_string(),
+                        stderr: if out.stderr.is_empty() {
                             "exited before egress connection accepted".to_owned()
                         } else {
-                            stderr
+                            out.stderr
                         },
                     });
                 }
@@ -1123,7 +906,7 @@ fn accept_with_timeout(
 /// Generates a fresh per-run disallowed-encoding frame with unique nonce bytes.
 #[must_use]
 pub fn fresh_disallowed_frame() -> IpcFrame {
-    let nonce = next_run_nonce();
+    let nonce = next_fresh_nonce();
     let mut payload = b"up-tck-disallowed-encoding-zero-egress-".to_vec();
     payload.extend_from_slice(&nonce.to_be_bytes());
     IpcFrame {
@@ -1140,7 +923,7 @@ pub fn fresh_disallowed_frame() -> IpcFrame {
 /// hardcoded responder cannot fake byte-for-byte payload equality.
 #[must_use]
 pub fn fresh_valid_frame() -> IpcFrame {
-    let nonce = next_run_nonce();
+    let nonce = next_fresh_nonce();
     let mut metadata = vec![0x00, 0xff, 0x81, 0x5a, 0xa5, 0x13, 0x37, 0x42];
     metadata.extend_from_slice(&nonce.to_be_bytes());
     let mut payload = b"up-tck-live-streamer-ipc-opaque-\x00\xff\xaa\x55-".to_vec();
@@ -1155,40 +938,6 @@ pub fn fresh_valid_frame() -> IpcFrame {
     }
 }
 
-fn next_run_nonce() -> u64 {
-    let seq = NEXT_PAYLOAD_NONCE.fetch_add(1, Ordering::Relaxed) as u64;
-    let pid = u64::from(std::process::id());
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0_u64, |d| u64::from(d.subsec_nanos()));
-    (pid << 32) ^ (nanos << 8) ^ seq
-}
-
-fn resolve_self_matrix_binary() -> Result<PathBuf, IpcSmokeError> {
-    let current = env::current_exe().map_err(|err| {
-        IpcSmokeError::Io(format!("unable to resolve current executable path: {err}"))
-    })?;
-    if current
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|stem| stem == "up-tck-matrix")
-    {
-        return validate_executable_binary(&current);
-    }
-    if let Some(deps_dir) = current.parent()
-        && let Some(profile_dir) = deps_dir.parent()
-    {
-        let sibling = profile_dir.join("up-tck-matrix");
-        if sibling.is_file() {
-            return validate_executable_binary(&sibling);
-        }
-    }
-    Err(IpcSmokeError::MissingOrNonExecutableBinary {
-        path: current,
-        detail: "could not locate up-tck-matrix binary for internal child-process break-test fixtures; pass fixture_bin explicitly via run_live_streamer_ipc_smoke_with_fixture".to_owned(),
-    })
-}
-
 /// Executes the full live `up-tck -> up-streamer` Unix socket compatibility smoke test
 /// using the current `up-tck-matrix` executable to spawn real faulty child fixtures.
 ///
@@ -1197,7 +946,10 @@ fn resolve_self_matrix_binary() -> Result<PathBuf, IpcSmokeError> {
 /// Fails closed on any binary validation, spawned break-test, disallowed-frame leak,
 /// missing/duplicate delivery, byte mismatch, timeout, or refusal telemetry failure.
 pub fn run_live_streamer_ipc_smoke(streamer_bin: &Path) -> Result<IpcSmokeReport, IpcSmokeError> {
-    let fixture_bin = resolve_self_matrix_binary()?;
+    let fixture_bin =
+        resolve_self_matrix_binary().map_err(|BinaryCheckError { path, detail }| {
+            IpcSmokeError::MissingOrNonExecutableBinary { path, detail }
+        })?;
     run_live_streamer_ipc_smoke_with_fixture(streamer_bin, &fixture_bin)
 }
 
@@ -1281,20 +1033,8 @@ pub fn run_internal_ipc_fixture(mode: &str, args: &[String]) -> Result<(), IpcSm
         ))
     })?;
 
-    // Publish ready file atomically via temp-file + rename.
-    let tmp_ready = cfg.ready_file.with_extension("ready.tmp");
-    fs::write(&tmp_ready, format!("pid={}\n", std::process::id())).map_err(|err| {
-        IpcSmokeError::Io(format!(
-            "fixture failed writing temp ready file '{}': {err}",
-            tmp_ready.display()
-        ))
-    })?;
-    fs::rename(&tmp_ready, &cfg.ready_file).map_err(|err| {
-        IpcSmokeError::Io(format!(
-            "fixture failed renaming ready file '{}': {err}",
-            cfg.ready_file.display()
-        ))
-    })?;
+    write_ready_file_atomic(&cfg.ready_file, &format!("pid={}\n", std::process::id()))
+        .map_err(IpcSmokeError::Io)?;
 
     let (mut ingress_stream, _) = ingress_listener
         .accept()
@@ -1363,57 +1103,69 @@ struct FixtureArgs {
 }
 
 fn parse_fixture_cli_args(args: &[String]) -> Result<FixtureArgs, IpcSmokeError> {
-    let mut ingress_sock: Option<PathBuf> = None;
-    let mut egress_sock: Option<PathBuf> = None;
-    let mut ready_file: Option<PathBuf> = None;
-    let mut source_key: Option<u64> = None;
-    let mut allowed_encoding: Option<u16> = None;
-    let mut max_payload: Option<usize> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        let val = args
-            .get(i + 1)
-            .ok_or_else(|| IpcSmokeError::Io(format!("fixture missing value for {flag}")))?;
-        match flag {
-            "--ingress-sock" => ingress_sock = Some(PathBuf::from(val)),
-            "--egress-sock" => egress_sock = Some(PathBuf::from(val)),
-            "--ready-file" => ready_file = Some(PathBuf::from(val)),
-            "--source-key" => {
-                source_key = Some(val.parse::<u64>().map_err(|e| {
-                    IpcSmokeError::Io(format!("fixture invalid --source-key '{val}': {e}"))
-                })?);
-            }
-            "--allowed-encoding" => {
-                allowed_encoding = Some(val.parse::<u16>().map_err(|e| {
-                    IpcSmokeError::Io(format!("fixture invalid --allowed-encoding '{val}': {e}"))
-                })?);
-            }
-            "--max-payload" => {
-                max_payload = Some(val.parse::<usize>().map_err(|e| {
-                    IpcSmokeError::Io(format!("fixture invalid --max-payload '{val}': {e}"))
-                })?);
-            }
-            other => {
-                return Err(IpcSmokeError::Io(format!(
-                    "fixture unknown argument '{other}'"
-                )));
-            }
+    const KNOWN_FLAGS: &[&str] = &[
+        "--ingress-sock",
+        "--egress-sock",
+        "--ready-file",
+        "--source-key",
+        "--allowed-encoding",
+        "--max-payload",
+    ];
+    let mut idx = 0;
+    while idx < args.len() {
+        let flag = args[idx].as_str();
+        if !KNOWN_FLAGS.contains(&flag) {
+            return Err(IpcSmokeError::Io(format!(
+                "fixture unknown argument '{flag}'"
+            )));
         }
-        i += 2;
+        if args.get(idx + 1).is_none() {
+            return Err(IpcSmokeError::Io(format!(
+                "fixture missing value for {flag}"
+            )));
+        }
+        idx += 2;
     }
 
+    let map_err = |msg: String| IpcSmokeError::Io(format!("fixture {msg}"));
+    let ingress_sock = PathBuf::from(parse_flag_value(args, "--ingress-sock").map_err(map_err)?);
+    let egress_sock = PathBuf::from(parse_flag_value(args, "--egress-sock").map_err(map_err)?);
+    let ready_file = PathBuf::from(parse_flag_value(args, "--ready-file").map_err(map_err)?);
+    let source_key = parse_opt_flag_value(args, "--source-key")
+        .map_err(map_err)?
+        .map(|val| {
+            val.parse::<u64>().map_err(|e| {
+                IpcSmokeError::Io(format!("fixture invalid --source-key '{val}': {e}"))
+            })
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_SOURCE_KEY);
+    let allowed_encoding = parse_opt_flag_value(args, "--allowed-encoding")
+        .map_err(map_err)?
+        .map(|val| {
+            val.parse::<u16>().map_err(|e| {
+                IpcSmokeError::Io(format!("fixture invalid --allowed-encoding '{val}': {e}"))
+            })
+        })
+        .transpose()?
+        .unwrap_or(ALLOWED_ENCODING_ID);
+    let max_payload = parse_opt_flag_value(args, "--max-payload")
+        .map_err(map_err)?
+        .map(|val| {
+            val.parse::<usize>().map_err(|e| {
+                IpcSmokeError::Io(format!("fixture invalid --max-payload '{val}': {e}"))
+            })
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_MAX_PAYLOAD);
+
     Ok(FixtureArgs {
-        ingress_sock: ingress_sock
-            .ok_or_else(|| IpcSmokeError::Io("fixture missing --ingress-sock".to_owned()))?,
-        egress_sock: egress_sock
-            .ok_or_else(|| IpcSmokeError::Io("fixture missing --egress-sock".to_owned()))?,
-        ready_file: ready_file
-            .ok_or_else(|| IpcSmokeError::Io("fixture missing --ready-file".to_owned()))?,
-        source_key: source_key.unwrap_or(DEFAULT_SOURCE_KEY),
-        allowed_encoding: allowed_encoding.unwrap_or(ALLOWED_ENCODING_ID),
-        max_payload: max_payload.unwrap_or(DEFAULT_MAX_PAYLOAD),
+        ingress_sock,
+        egress_sock,
+        ready_file,
+        source_key,
+        allowed_encoding,
+        max_payload,
     })
 }
 
@@ -1482,13 +1234,7 @@ fn sha256_file_hex(path: &Path) -> Result<String, IpcSmokeError> {
         }
         hasher.update(&chunk[..n]);
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    Ok(hex)
+    Ok(encode_hex(&hasher.finalize()))
 }
 
 struct Sha256State {
@@ -1685,6 +1431,8 @@ impl Sha256State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn wire_frame_round_trip_and_malformed_rejection() {
@@ -1714,18 +1462,6 @@ mod tests {
             read_frame(&mut Cursor::new(&bad_flags)),
             Err(IpcSmokeError::Framing(_))
         ));
-    }
-
-    #[test]
-    fn exclusive_temp_dir_creates_0700_dir_and_removes_on_drop() {
-        let path = {
-            let guard = ExclusiveTempDir::new("unit").expect("create exclusive temp dir");
-            let meta = fs::metadata(guard.path()).expect("stat temp dir");
-            assert!(meta.is_dir());
-            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
-            guard.path().to_path_buf()
-        };
-        assert!(!path.exists(), "exclusive temp dir must be cleaned on drop");
     }
 
     #[test]
@@ -1776,17 +1512,6 @@ mod tests {
         let b = fresh_valid_frame();
         assert_ne!(a.payload, b.payload);
         assert_ne!(a.metadata, b.metadata);
-    }
-
-    #[test]
-    fn bounded_pipe_reader_caps_output_at_64_kib() {
-        let oversized = vec![b'x'; MAX_CHILD_OUTPUT_BYTES + 4096];
-        let handle = spawn_bounded_reader(Cursor::new(oversized));
-        let read = handle.join().expect("bounded reader joins");
-        assert!(read.truncated);
-        assert_eq!(read.bytes.len(), MAX_CHILD_OUTPUT_BYTES);
-        let formatted = format_bounded_pipe(read);
-        assert!(formatted.ends_with("[truncated at 64 KiB]"));
     }
 
     #[test]

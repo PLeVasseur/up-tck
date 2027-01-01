@@ -144,3 +144,76 @@ fn cli_board_unwired_json_parses_cleanly_with_serde_json_and_unknown_flag_fails_
         .expect("run up-tck-matrix --unwired without --board");
     assert_eq!(unwired_only.status.code(), Some(2));
 }
+
+#[test]
+fn cli_board_live_json_exits_zero_on_pass_and_nonzero_on_failed_row() {
+    let bin = env!("CARGO_BIN_EXE_up-tck-matrix");
+
+    // 1. Live --board --json exits 0 when evaluated rows pass and remaining rows are NOT_RUN.
+    let ok = Command::new(bin)
+        .args(["--board", "--json"])
+        .output()
+        .expect("run up-tck-matrix --board --json");
+    assert!(
+        ok.status.success(),
+        "expected exit 0 from passing live --board --json, stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let ok_stdout = String::from_utf8(ok.stdout).expect("valid UTF-8 json stdout");
+    assert!(!ok_stdout.contains('!'));
+    let ok_doc: Value = serde_json::from_str(&ok_stdout).expect("valid passing board JSON");
+    assert_eq!(ok_doc["summary"]["pass"], 1);
+    assert_eq!(ok_doc["summary"]["fail"], 0);
+    assert_eq!(ok_doc["summary"]["not_run"], 15);
+    assert_eq!(ok_doc["summary"]["total"], 16);
+    assert_eq!(ok_doc["summary"]["verification_partial"], 1);
+    assert_eq!(ok_doc["rows"][2]["id"], "M03");
+    assert_eq!(ok_doc["rows"][2]["compatibility"], "PASS");
+
+    // 2. Planted live board failure (invalid worker executable override) prints the JSON board
+    //    with summary.fail == 1 and exits non-zero.
+    let fail_json = Command::new(bin)
+        .args(["--board", "--json"])
+        .env("UP_TCK_MATRIX_BIN", "/nonexistent/up-tck-matrix-fail-probe")
+        .output()
+        .expect("run failing up-tck-matrix --board --json");
+    assert_eq!(
+        fail_json.status.code(),
+        Some(1),
+        "expected exit 1 when live board reports summary.fail > 0"
+    );
+    let fail_stdout = String::from_utf8(fail_json.stdout).expect("valid UTF-8 failing json");
+    assert!(!fail_stdout.contains('!'));
+    let fail_doc: Value = serde_json::from_str(&fail_stdout).expect("valid failing board JSON");
+    assert_eq!(fail_doc["summary"]["pass"], 0);
+    assert_eq!(fail_doc["summary"]["fail"], 1);
+    assert_eq!(fail_doc["summary"]["not_run"], 15);
+    assert_eq!(fail_doc["summary"]["total"], 16);
+    assert_eq!(fail_doc["rows"][2]["id"], "M03");
+    assert_eq!(fail_doc["rows"][2]["compatibility"], "FAIL");
+    assert_eq!(fail_doc["rows"][2]["verification"], "NOT_RUN");
+
+    // 3. Same planted failure in Markdown mode also exits non-zero after printing the board.
+    let fail_md = Command::new(bin)
+        .arg("--board")
+        .env("UP_TCK_MATRIX_BIN", "/nonexistent/up-tck-matrix-fail-probe")
+        .output()
+        .expect("run failing up-tck-matrix --board");
+    assert_eq!(
+        fail_md.status.code(),
+        Some(1),
+        "expected exit 1 from failing Markdown --board"
+    );
+    let fail_md_stdout = String::from_utf8(fail_md.stdout).expect("valid UTF-8 failing markdown");
+    assert!(fail_md_stdout.contains("0/16 PASS"));
+    assert!(fail_md_stdout.contains("1 FAIL"));
+    assert!(!fail_md_stdout.contains('!'));
+
+    // 4. --board --unwired spawns zero children and exits 0 regardless of UP_TCK_MATRIX_BIN.
+    let unwired = Command::new(bin)
+        .args(["--board", "--unwired", "--json"])
+        .env("UP_TCK_MATRIX_BIN", "/nonexistent/up-tck-matrix-fail-probe")
+        .output()
+        .expect("run up-tck-matrix --board --unwired --json");
+    assert!(unwired.status.success());
+}

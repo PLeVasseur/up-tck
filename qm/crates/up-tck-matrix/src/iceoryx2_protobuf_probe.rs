@@ -29,14 +29,12 @@
 //!    (`RefusalCause::InvalidE2eIntegrity`) and zero deliveries.
 
 use std::collections::BTreeMap;
-use std::env;
 use std::fmt;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::{self, JoinHandle};
+use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use up_core::attributes::EncodingClass;
@@ -54,10 +52,15 @@ use up_wire_e2e::{
 };
 use up_wire_protobuf_core::{OwnedStatus, ProtobufAttributesCodec, ProtobufStatusCodec};
 
-use crate::ipc_smoke::{ExclusiveTempDir, MAX_CHILD_OUTPUT_BYTES, validate_executable_binary};
 use crate::model::{
     AbortScrubEvidence, DeliveryObservation, FaultCheckEvidence, FaultInjectionKind, HopCopyCount,
     MatrixRowSpec, ProbeEvidence, ProbeOutcome, RefusalCause, SubcaseObservation, VerificationTool,
+};
+use crate::process_harness::{
+    ChildKillGuard, PrivateTempDir, decode_hex, encode_hex, next_fresh_nonce, parse_flag_value,
+    parse_kv_line, parse_opt_flag_value, parse_opt_u8_dec_flag, parse_opt_u16_hex_flag,
+    parse_opt_u32_hex_flag, parse_u64_dec_flag, parse_u64_hex_flag, require_kv,
+    resolve_self_matrix_binary, wait_for_ready_file, wait_pair_bounded, write_ready_file_atomic,
 };
 
 const PROBE_AUTHORITY: &[u8] = b"veh.tck";
@@ -100,143 +103,6 @@ const ABORT_CANARY_LEN: usize = ABORT_META_LEN + ABORT_PAYLOAD_LEN;
 
 const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_TIMEOUT_MS: u64 = 8_000;
-const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(5);
-
-static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Debug)]
-struct BoundedPipeRead {
-    bytes: Vec<u8>,
-    truncated: bool,
-}
-
-fn spawn_bounded_reader<R: Read + Send + 'static>(pipe: R) -> JoinHandle<BoundedPipeRead> {
-    thread::spawn(move || {
-        let cap_plus_one = (MAX_CHILD_OUTPUT_BYTES + 1) as u64;
-        let mut buf = Vec::new();
-        let _ = pipe.take(cap_plus_one).read_to_end(&mut buf);
-        let truncated = buf.len() > MAX_CHILD_OUTPUT_BYTES;
-        if truncated {
-            buf.truncate(MAX_CHILD_OUTPUT_BYTES);
-        }
-        BoundedPipeRead {
-            bytes: buf,
-            truncated,
-        }
-    })
-}
-
-fn format_bounded_pipe(read: BoundedPipeRead) -> String {
-    let mut text = String::from_utf8_lossy(&read.bytes).trim().to_owned();
-    if read.truncated {
-        text.push_str(" [truncated at 64 KiB]");
-    }
-    text
-}
-
-#[derive(Debug)]
-struct BoundedWorkerOutput {
-    pid: u32,
-    status: ExitStatus,
-    stdout: String,
-    stderr: String,
-}
-
-/// RAII guard for spawned shm-protobuf worker processes guaranteeing kill + reap on
-/// timeout, error, or early drop with bounded stdout/stderr capture.
-struct ChildKillGuard {
-    child: Option<Child>,
-    pid: u32,
-    stdout_reader: Option<JoinHandle<BoundedPipeRead>>,
-    stderr_reader: Option<JoinHandle<BoundedPipeRead>>,
-}
-
-impl ChildKillGuard {
-    fn new(mut child: Child) -> Self {
-        let pid = child.id();
-        let stdout_reader = child.stdout.take().map(spawn_bounded_reader);
-        let stderr_reader = child.stderr.take().map(spawn_bounded_reader);
-        Self {
-            child: Some(child),
-            pid,
-            stdout_reader,
-            stderr_reader,
-        }
-    }
-
-    const fn pid(&self) -> u32 {
-        self.pid
-    }
-
-    fn kill_and_reap(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-
-    fn join_readers(&mut self) -> (String, String) {
-        let stdout = self
-            .stdout_reader
-            .take()
-            .and_then(|h| h.join().ok())
-            .map(format_bounded_pipe)
-            .unwrap_or_default();
-        let stderr = self
-            .stderr_reader
-            .take()
-            .and_then(|h| h.join().ok())
-            .map(format_bounded_pipe)
-            .unwrap_or_default();
-        (stdout, stderr)
-    }
-
-    fn wait_bounded(&mut self, timeout: Duration) -> Result<BoundedWorkerOutput, String> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let Some(child) = self.child.as_mut() else {
-                return Err(format!("worker pid={} already reaped", self.pid));
-            };
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    self.child = None;
-                    let (stdout, stderr) = self.join_readers();
-                    return Ok(BoundedWorkerOutput {
-                        pid: self.pid,
-                        status,
-                        stdout,
-                        stderr,
-                    });
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        self.kill_and_reap();
-                        let (_stdout, stderr) = self.join_readers();
-                        return Err(format!(
-                            "worker pid={} exceeded timeout ({} ms) and was killed (stderr='{}')",
-                            self.pid,
-                            timeout.as_millis(),
-                            stderr.trim()
-                        ));
-                    }
-                    thread::sleep(CHILD_POLL_INTERVAL);
-                }
-                Err(err) => {
-                    self.kill_and_reap();
-                    let _ = self.join_readers();
-                    return Err(format!("worker pid={} try_wait failed: {err}", self.pid));
-                }
-            }
-        }
-    }
-}
-
-impl Drop for ChildKillGuard {
-    fn drop(&mut self) {
-        self.kill_and_reap();
-        let _ = self.join_readers();
-    }
-}
 
 fn spawn_worker(worker_bin: &Path, mode: &str, args: &[String]) -> Result<ChildKillGuard, String> {
     let child = Command::new(worker_bin)
@@ -250,46 +116,65 @@ fn spawn_worker(worker_bin: &Path, mode: &str, args: &[String]) -> Result<ChildK
     Ok(ChildKillGuard::new(child))
 }
 
-fn wait_pair_bounded(
-    mut sub: ChildKillGuard,
-    mut pub_child: ChildKillGuard,
-    timeout: Duration,
-) -> Result<(BoundedWorkerOutput, BoundedWorkerOutput), String> {
-    let deadline = Instant::now() + timeout;
-    let sub_pid = sub.pid();
-    let pub_pid = pub_child.pid();
-    let harness_pid = std::process::id();
-    if pub_pid == sub_pid || pub_pid == harness_pid || sub_pid == harness_pid {
-        sub.kill_and_reap();
-        pub_child.kill_and_reap();
+struct WorkerPairSpec<'a> {
+    sub_mode: &'a str,
+    pub_mode: &'a str,
+    sub_prefix: &'a str,
+    pub_prefix: &'a str,
+}
+
+struct WorkerPairKv {
+    sub_pid: u32,
+    pub_kv: BTreeMap<String, String>,
+    sub_kv: BTreeMap<String, String>,
+}
+
+fn run_verified_worker_pair(
+    worker_bin: &Path,
+    spec: &WorkerPairSpec<'_>,
+    sub_args: &[String],
+    pub_args: &[String],
+) -> Result<WorkerPairKv, String> {
+    let sub_guard = spawn_worker(worker_bin, spec.sub_mode, sub_args)?;
+    let pub_guard = spawn_worker(worker_bin, spec.pub_mode, pub_args)?;
+    let (sub_out, pub_out) = wait_pair_bounded(sub_guard, pub_guard, WORKER_TIMEOUT)?;
+
+    if !sub_out.status.success() {
         return Err(format!(
-            "distinct OS PID invariant violated: harness={harness_pid}, pub={pub_pid}, sub={sub_pid}"
+            "{} pid={} failed ({}): {}",
+            spec.sub_mode, sub_out.pid, sub_out.status, sub_out.stderr
+        ));
+    }
+    if !pub_out.status.success() {
+        return Err(format!(
+            "{} pid={} failed ({}): {}",
+            spec.pub_mode, pub_out.pid, pub_out.status, pub_out.stderr
         ));
     }
 
-    let remaining_for_sub = deadline.saturating_duration_since(Instant::now());
-    let sub_out = match sub.wait_bounded(remaining_for_sub) {
-        Ok(out) => out,
-        Err(err) => {
-            pub_child.kill_and_reap();
-            return Err(format!("subscriber wait failed: {err}"));
-        }
-    };
-    let remaining_for_pub = deadline.saturating_duration_since(Instant::now());
-    let pub_out = pub_child
-        .wait_bounded(remaining_for_pub)
-        .map_err(|err| format!("publisher wait failed: {err}"))?;
+    let pub_kv = parse_kv_line(&pub_out.stdout, spec.pub_prefix)?;
+    let sub_kv = parse_kv_line(&sub_out.stdout, spec.sub_prefix)?;
+    let reported_pub_pid: u32 = require_kv(&pub_kv, "pid")?
+        .parse()
+        .map_err(|_| format!("invalid {} pid", spec.pub_mode))?;
+    let reported_sub_pid: u32 = require_kv(&sub_kv, "pid")?
+        .parse()
+        .map_err(|_| format!("invalid {} pid", spec.sub_mode))?;
+    let harness_pid = std::process::id();
+    if reported_pub_pid != pub_out.pid
+        || reported_sub_pid != sub_out.pid
+        || reported_pub_pid == reported_sub_pid
+        || reported_pub_pid == harness_pid
+        || reported_sub_pid == harness_pid
+    {
+        return Err(format!("{} worker PID verification failed", spec.sub_mode));
+    }
 
-    Ok((sub_out, pub_out))
-}
-
-fn next_fresh_nonce() -> u64 {
-    let seq = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
-    let pid = u64::from(std::process::id());
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0_u64, |d| u64::from(d.subsec_nanos()));
-    (pid << 32) ^ (nanos << 8) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    Ok(WorkerPairKv {
+        sub_pid: reported_sub_pid,
+        pub_kv,
+        sub_kv,
+    })
 }
 
 fn fresh_uuid_v7(nonce: u64) -> UUID {
@@ -633,130 +518,6 @@ fn e2e_stamp_for_nonce(nonce: u64) -> Result<SequenceStamp, String> {
     Ok(SequenceStamp::new(counter, incarnation))
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for &b in bytes {
-        let hi = usize::from(b >> 4);
-        let lo = usize::from(b & 0x0F);
-        if let (Some(&c1), Some(&c2)) = (HEX.get(hi), HEX.get(lo)) {
-            out.push(char::from(c1));
-            out.push(char::from(c2));
-        }
-    }
-    out
-}
-
-fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
-    let raw = hex.as_bytes();
-    if !raw.len().is_multiple_of(2) {
-        return Err(format!("odd hex string length {}", raw.len()));
-    }
-    let mut out = Vec::with_capacity(raw.len() / 2);
-    let mut idx = 0usize;
-    while idx < raw.len() {
-        let hi = raw
-            .get(idx)
-            .copied()
-            .and_then(hex_nibble)
-            .ok_or_else(|| format!("invalid hex character at offset {idx}"))?;
-        let lo = raw
-            .get(idx + 1)
-            .copied()
-            .and_then(hex_nibble)
-            .ok_or_else(|| format!("invalid hex character at offset {}", idx + 1))?;
-        out.push((hi << 4) | lo);
-        idx += 2;
-    }
-    Ok(out)
-}
-
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn parse_kv_line(stdout: &str, prefix: &str) -> Result<BTreeMap<String, String>, String> {
-    let line = stdout
-        .lines()
-        .find(|line| line.starts_with(prefix))
-        .ok_or_else(|| format!("missing '{prefix}' line in worker output"))?;
-    let mut map = BTreeMap::new();
-    for token in line.split_whitespace().skip(1) {
-        if let Some((k, v)) = token.split_once('=') {
-            map.insert(k.to_owned(), v.to_owned());
-        }
-    }
-    Ok(map)
-}
-
-fn require_kv<'a>(map: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str, String> {
-    map.get(key)
-        .map(String::as_str)
-        .ok_or_else(|| format!("missing key '{key}' in worker output"))
-}
-
-fn parse_flag<'a>(args: &'a [String], key: &str) -> Result<&'a str, String> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == key {
-            return iter
-                .next()
-                .map(String::as_str)
-                .ok_or_else(|| format!("missing value for {key}"));
-        }
-    }
-    Err(format!("missing required flag {key}"))
-}
-
-fn parse_u64_hex_flag(args: &[String], key: &str) -> Result<u64, String> {
-    let raw = parse_flag(args, key)?;
-    u64::from_str_radix(raw, 16).map_err(|err| format!("invalid hex u64 for {key}: {err}"))
-}
-
-fn parse_opt_flag<'a>(args: &'a [String], key: &str) -> Result<Option<&'a str>, String> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == key {
-            let val = iter
-                .next()
-                .map(String::as_str)
-                .ok_or_else(|| format!("missing value for {key}"))?;
-            return Ok(Some(val));
-        }
-    }
-    Ok(None)
-}
-
-fn parse_opt_u16_hex_flag(args: &[String], key: &str) -> Result<Option<u16>, String> {
-    parse_opt_flag(args, key)?
-        .map(|raw| {
-            u16::from_str_radix(raw, 16).map_err(|err| format!("invalid hex u16 for {key}: {err}"))
-        })
-        .transpose()
-}
-
-fn parse_opt_u32_hex_flag(args: &[String], key: &str) -> Result<Option<u32>, String> {
-    parse_opt_flag(args, key)?
-        .map(|raw| {
-            u32::from_str_radix(raw, 16).map_err(|err| format!("invalid hex u32 for {key}: {err}"))
-        })
-        .transpose()
-}
-
-fn parse_opt_u8_dec_flag(args: &[String], key: &str) -> Result<Option<u8>, String> {
-    parse_opt_flag(args, key)?
-        .map(|raw| {
-            raw.parse::<u8>()
-                .map_err(|err| format!("invalid u8 for {key}: {err}"))
-        })
-        .transpose()
-}
-
 fn push_declared_route_args(args: &mut Vec<String>, route: &ProtectedRouteConfig) {
     let authority = String::from_utf8_lossy(route.declared_source.authority_bytes()).into_owned();
     args.extend([
@@ -779,7 +540,7 @@ fn push_declared_route_args(args: &mut Vec<String>, route: &ProtectedRouteConfig
 
 fn parse_declared_route_config(args: &[String]) -> Result<ProtectedRouteConfig, String> {
     let authority =
-        parse_opt_flag(args, "--declared-authority")?.map_or(PROBE_AUTHORITY, str::as_bytes);
+        parse_opt_flag_value(args, "--declared-authority")?.map_or(PROBE_AUTHORITY, str::as_bytes);
     let type_id = parse_opt_u16_hex_flag(args, "--declared-type-id")?.unwrap_or(PROBE_TYPE_ID);
     let instance_id =
         parse_opt_u16_hex_flag(args, "--declared-instance-id")?.unwrap_or(PROBE_INSTANCE_ID);
@@ -808,7 +569,7 @@ fn parse_pub_source_and_encoding(
     default_encoding: EncodingId,
 ) -> Result<(UUri, EncodingId), String> {
     let authority =
-        parse_opt_flag(args, "--source-authority")?.map_or(PROBE_AUTHORITY, str::as_bytes);
+        parse_opt_flag_value(args, "--source-authority")?.map_or(PROBE_AUTHORITY, str::as_bytes);
     let type_id = parse_opt_u16_hex_flag(args, "--source-type-id")?.unwrap_or(PROBE_TYPE_ID);
     let instance_id =
         parse_opt_u16_hex_flag(args, "--source-instance-id")?.unwrap_or(PROBE_INSTANCE_ID);
@@ -821,45 +582,18 @@ fn parse_pub_source_and_encoding(
     Ok((source, encoding))
 }
 
-fn parse_u64_dec_flag(args: &[String], key: &str, default: u64) -> Result<u64, String> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == key {
-            let val = iter
-                .next()
-                .ok_or_else(|| format!("missing value for {key}"))?;
-            return val
-                .parse::<u64>()
-                .map_err(|err| format!("invalid u64 for {key}: {err}"));
-        }
-    }
-    Ok(default)
+fn parse_uuid_flags(args: &[String]) -> Result<UUID, String> {
+    Ok(UUID::from_words(
+        parse_u64_hex_flag(args, "--uuid-msb")?,
+        parse_u64_hex_flag(args, "--uuid-lsb")?,
+    ))
 }
 
-fn write_marker_atomic(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| format!("create_dir_all failed: {err}"))?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, content).map_err(|err| format!("write marker failed: {err}"))?;
-    fs::rename(&tmp, path).map_err(|err| format!("rename marker failed: {err}"))?;
-    Ok(())
-}
-
-fn wait_for_marker(path: &Path, timeout_ms: u64) -> Result<String, String> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    loop {
-        if let Ok(content) = fs::read_to_string(path) {
-            return Ok(content);
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "timed out waiting for marker file '{}'",
-                path.display()
-            ));
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
+fn default_shm_config<'a>(service: &'a str, root: &'a str) -> ShmServiceConfig<'a> {
+    ShmServiceConfig::new(service, PROBE_MAX_META, PROBE_MAX_PAYLOAD)
+        .with_root_path(root)
+        .with_max_publishers(1)
+        .with_max_subscribers(1)
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -912,35 +646,7 @@ fn make_nonzero_abort_canary(
     (meta, payload, combined)
 }
 
-fn resolve_matrix_worker_binary() -> Result<PathBuf, String> {
-    for env_key in ["UP_TCK_MATRIX_BIN", "CARGO_BIN_EXE_up-tck-matrix"] {
-        if let Some(override_path) = env::var_os(env_key).filter(|v| !v.is_empty()) {
-            return validate_executable_binary(Path::new(&override_path))
-                .map_err(|err| err.to_string());
-        }
-    }
-    let current = env::current_exe()
-        .map_err(|err| format!("unable to resolve current executable path: {err}"))?;
-    if current
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|stem| stem == "up-tck-matrix")
-    {
-        return validate_executable_binary(&current).map_err(|err| err.to_string());
-    }
-    for ancestor in current.ancestors().skip(1).take(6) {
-        let candidate = ancestor.join("up-tck-matrix");
-        if candidate.is_file() {
-            return validate_executable_binary(&candidate).map_err(|err| err.to_string());
-        }
-    }
-    Err(format!(
-        "could not locate up-tck-matrix executable near '{}' for two-process shm-protobuf workers",
-        current.display()
-    ))
-}
-
-fn prepare_shm_subdir(tmp: &ExclusiveTempDir, name: &str) -> Result<(String, PathBuf), String> {
+fn prepare_shm_subdir(tmp: &PrivateTempDir, name: &str) -> Result<(String, PathBuf), String> {
     let shm_dir = tmp.path().join("shm").join(name);
     let sync_dir = tmp.path().join("sync").join(name);
     fs::create_dir_all(&shm_dir).map_err(|err| format!("create shm dir failed: {err}"))?;
@@ -952,98 +658,89 @@ fn prepare_shm_subdir(tmp: &ExclusiveTempDir, name: &str) -> Result<(String, Pat
     Ok((shm_str, sync_dir))
 }
 
+fn build_standard_pair_args(
+    shm_root: &str,
+    service: &str,
+    sync_dir: &Path,
+    uuid: UUID,
+    pub_nonce: u64,
+) -> (Vec<String>, Vec<String>) {
+    let ready = sync_dir.join("sub.ready").display().to_string();
+    let done = sync_dir.join("sub.done").display().to_string();
+    let uuid_msb = format!("{:016x}", uuid.msb());
+    let uuid_lsb = format!("{:016x}", uuid.lsb());
+    let timeout = WORKER_TIMEOUT_MS.to_string();
+
+    let sub_args = vec![
+        "--root".to_owned(),
+        shm_root.to_owned(),
+        "--service".to_owned(),
+        service.to_owned(),
+        "--ready-file".to_owned(),
+        ready.clone(),
+        "--done-file".to_owned(),
+        done.clone(),
+        "--uuid-msb".to_owned(),
+        uuid_msb.clone(),
+        "--uuid-lsb".to_owned(),
+        uuid_lsb.clone(),
+        "--timeout-ms".to_owned(),
+        timeout.clone(),
+    ];
+    let pub_args = vec![
+        "--root".to_owned(),
+        shm_root.to_owned(),
+        "--service".to_owned(),
+        service.to_owned(),
+        "--wait-ready".to_owned(),
+        ready,
+        "--wait-done".to_owned(),
+        done,
+        "--nonce".to_owned(),
+        format!("{pub_nonce:016x}"),
+        "--uuid-msb".to_owned(),
+        uuid_msb,
+        "--uuid-lsb".to_owned(),
+        uuid_lsb,
+        "--timeout-ms".to_owned(),
+        timeout,
+    ];
+    (sub_args, pub_args)
+}
+
 fn run_plain_subcase(
     worker_bin: &Path,
-    tmp: &ExclusiveTempDir,
+    tmp: &PrivateTempDir,
 ) -> Result<SubcaseObservation, String> {
     let (shm_root, sync_dir) = prepare_shm_subdir(tmp, "plain")?;
-    let ready = sync_dir.join("sub.ready");
-    let done = sync_dir.join("sub.done");
     let service = "uprotocol/v0/tck/iceoryx2_protobuf/plain";
     let nonce = next_fresh_nonce();
     let uuid = fresh_uuid_v7(nonce);
     let expected_payload_bytes = encode_plain_status_wire("up-tck-iceoryx2-protobuf-plain", nonce)?;
+    let (sub_args, pub_args) = build_standard_pair_args(&shm_root, service, &sync_dir, uuid, nonce);
 
-    let sub_args = vec![
-        "--root".to_owned(),
-        shm_root.clone(),
-        "--service".to_owned(),
-        service.to_owned(),
-        "--ready-file".to_owned(),
-        ready.display().to_string(),
-        "--done-file".to_owned(),
-        done.display().to_string(),
-        "--uuid-msb".to_owned(),
-        format!("{:016x}", uuid.msb()),
-        "--uuid-lsb".to_owned(),
-        format!("{:016x}", uuid.lsb()),
-        "--timeout-ms".to_owned(),
-        WORKER_TIMEOUT_MS.to_string(),
-    ];
-    let pub_args = vec![
-        "--root".to_owned(),
-        shm_root,
-        "--service".to_owned(),
-        service.to_owned(),
-        "--wait-ready".to_owned(),
-        ready.display().to_string(),
-        "--wait-done".to_owned(),
-        done.display().to_string(),
-        "--nonce".to_owned(),
-        format!("{nonce:016x}"),
-        "--uuid-msb".to_owned(),
-        format!("{:016x}", uuid.msb()),
-        "--uuid-lsb".to_owned(),
-        format!("{:016x}", uuid.lsb()),
-        "--timeout-ms".to_owned(),
-        WORKER_TIMEOUT_MS.to_string(),
-    ];
-
-    let sub_guard = spawn_worker(worker_bin, "plain-sub", &sub_args)?;
-    let pub_guard = spawn_worker(worker_bin, "plain-pub", &pub_args)?;
-    let (sub_out, pub_out) = wait_pair_bounded(sub_guard, pub_guard, WORKER_TIMEOUT)?;
-
-    if !sub_out.status.success() {
-        return Err(format!(
-            "plain-sub pid={} failed ({}): {}",
-            sub_out.pid, sub_out.status, sub_out.stderr
-        ));
-    }
-    if !pub_out.status.success() {
-        return Err(format!(
-            "plain-pub pid={} failed ({}): {}",
-            pub_out.pid, pub_out.status, pub_out.stderr
-        ));
-    }
-
-    let pub_kv = parse_kv_line(&pub_out.stdout, "SHM_PROTOBUF_PLAIN_PUB ")?;
-    let sub_kv = parse_kv_line(&sub_out.stdout, "SHM_PROTOBUF_PLAIN_SUB ")?;
-    let reported_pub_pid: u32 = require_kv(&pub_kv, "pid")?
-        .parse()
-        .map_err(|_| "invalid plain-pub pid".to_owned())?;
-    let reported_sub_pid: u32 = require_kv(&sub_kv, "pid")?
-        .parse()
-        .map_err(|_| "invalid plain-sub pid".to_owned())?;
-    let harness_pid = std::process::id();
-    if reported_pub_pid != pub_out.pid
-        || reported_sub_pid != sub_out.pid
-        || reported_pub_pid == reported_sub_pid
-        || reported_pub_pid == harness_pid
-        || reported_sub_pid == harness_pid
-    {
-        return Err("plain worker PID verification failed".to_owned());
-    }
-    if require_kv(&pub_kv, "delivered")? != "1" {
+    let pair = run_verified_worker_pair(
+        worker_bin,
+        &WorkerPairSpec {
+            sub_mode: "plain-sub",
+            pub_mode: "plain-pub",
+            sub_prefix: "SHM_PROTOBUF_PLAIN_SUB ",
+            pub_prefix: "SHM_PROTOBUF_PLAIN_PUB ",
+        },
+        &sub_args,
+        &pub_args,
+    )?;
+    if require_kv(&pair.pub_kv, "delivered")? != "1" {
         return Err("plain-pub did not deliver to 1 subscriber".to_owned());
     }
 
-    let observed_payload_bytes = decode_hex(require_kv(&sub_kv, "payload_hex")?)?;
+    let observed_payload_bytes = decode_hex(require_kv(&pair.sub_kv, "payload_hex")?)?;
     Ok(SubcaseObservation {
         subcase_id: "iceoryx2_protobuf_plain".to_owned(),
         observed_sent: 1,
         expected_payload_bytes: expected_payload_bytes.clone(),
         deliveries: vec![DeliveryObservation {
-            recipient_id: format!("sub-pid-{reported_sub_pid}"),
+            recipient_id: format!("sub-pid-{}", pair.sub_pid),
             observed_payload_bytes,
         }],
         declared_hop_copies: vec![HopCopyCount {
@@ -1057,113 +754,51 @@ fn run_plain_subcase(
     })
 }
 
-fn run_e2e_subcase(
-    worker_bin: &Path,
-    tmp: &ExclusiveTempDir,
-) -> Result<SubcaseObservation, String> {
+fn run_e2e_subcase(worker_bin: &Path, tmp: &PrivateTempDir) -> Result<SubcaseObservation, String> {
     let (shm_root, sync_dir) = prepare_shm_subdir(tmp, "e2e")?;
-    let ready = sync_dir.join("sub.ready");
-    let done = sync_dir.join("sub.done");
     let service = "uprotocol/v0/tck/iceoryx2_protobuf/e2e";
     let route = probe_protected_route()?;
     let nonce = next_fresh_nonce();
     let uuid = fresh_uuid_v7(nonce);
     let expected_inner_bytes = encode_plain_status_wire("up-tck-iceoryx2-protobuf-e2e", nonce)?;
-
-    let mut sub_args = vec![
-        "--root".to_owned(),
-        shm_root.clone(),
-        "--service".to_owned(),
-        service.to_owned(),
-        "--ready-file".to_owned(),
-        ready.display().to_string(),
-        "--done-file".to_owned(),
-        done.display().to_string(),
-        "--nonce".to_owned(),
-        format!("{nonce:016x}"),
-        "--uuid-msb".to_owned(),
-        format!("{:016x}", uuid.msb()),
-        "--uuid-lsb".to_owned(),
-        format!("{:016x}", uuid.lsb()),
-        "--timeout-ms".to_owned(),
-        WORKER_TIMEOUT_MS.to_string(),
-    ];
+    let (mut sub_args, pub_args) =
+        build_standard_pair_args(&shm_root, service, &sync_dir, uuid, nonce);
+    sub_args.extend(["--nonce".to_owned(), format!("{nonce:016x}")]);
     push_declared_route_args(&mut sub_args, &route);
-    let pub_args = vec![
-        "--root".to_owned(),
-        shm_root,
-        "--service".to_owned(),
-        service.to_owned(),
-        "--wait-ready".to_owned(),
-        ready.display().to_string(),
-        "--wait-done".to_owned(),
-        done.display().to_string(),
-        "--nonce".to_owned(),
-        format!("{nonce:016x}"),
-        "--uuid-msb".to_owned(),
-        format!("{:016x}", uuid.msb()),
-        "--uuid-lsb".to_owned(),
-        format!("{:016x}", uuid.lsb()),
-        "--timeout-ms".to_owned(),
-        WORKER_TIMEOUT_MS.to_string(),
-    ];
 
-    let sub_guard = spawn_worker(worker_bin, "e2e-sub", &sub_args)?;
-    let pub_guard = spawn_worker(worker_bin, "e2e-pub", &pub_args)?;
-    let (sub_out, pub_out) = wait_pair_bounded(sub_guard, pub_guard, WORKER_TIMEOUT)?;
-
-    if !sub_out.status.success() {
-        return Err(format!(
-            "e2e-sub pid={} failed ({}): {}",
-            sub_out.pid, sub_out.status, sub_out.stderr
-        ));
-    }
-    if !pub_out.status.success() {
-        return Err(format!(
-            "e2e-pub pid={} failed ({}): {}",
-            pub_out.pid, pub_out.status, pub_out.stderr
-        ));
-    }
-
-    let pub_kv = parse_kv_line(&pub_out.stdout, "SHM_PROTOBUF_E2E_PUB ")?;
-    let sub_kv = parse_kv_line(&sub_out.stdout, "SHM_PROTOBUF_E2E_SUB ")?;
-    let reported_pub_pid: u32 = require_kv(&pub_kv, "pid")?
-        .parse()
-        .map_err(|_| "invalid e2e-pub pid".to_owned())?;
-    let reported_sub_pid: u32 = require_kv(&sub_kv, "pid")?
-        .parse()
-        .map_err(|_| "invalid e2e-sub pid".to_owned())?;
-    let harness_pid = std::process::id();
-    if reported_pub_pid != pub_out.pid
-        || reported_sub_pid != sub_out.pid
-        || reported_pub_pid == reported_sub_pid
-        || reported_pub_pid == harness_pid
-        || reported_sub_pid == harness_pid
-    {
-        return Err("e2e worker PID verification failed".to_owned());
-    }
-    if require_kv(&pub_kv, "delivered")? != "1" {
+    let pair = run_verified_worker_pair(
+        worker_bin,
+        &WorkerPairSpec {
+            sub_mode: "e2e-sub",
+            pub_mode: "e2e-pub",
+            sub_prefix: "SHM_PROTOBUF_E2E_SUB ",
+            pub_prefix: "SHM_PROTOBUF_E2E_PUB ",
+        },
+        &sub_args,
+        &pub_args,
+    )?;
+    if require_kv(&pair.pub_kv, "delivered")? != "1" {
         return Err("e2e-pub did not deliver to 1 subscriber".to_owned());
     }
     let expected_encoding_hex = format!("{:04x}", route.protected_encoding.0);
     let expected_data_id_hex = format!("{:08x}", route.declared_data_id.raw);
-    if require_kv(&pub_kv, "encoding")? != expected_encoding_hex
-        || require_kv(&sub_kv, "encoding")? != expected_encoding_hex
-        || require_kv(&pub_kv, "data_id")? != expected_data_id_hex
-        || require_kv(&sub_kv, "data_id")? != expected_data_id_hex
+    if require_kv(&pair.pub_kv, "encoding")? != expected_encoding_hex
+        || require_kv(&pair.sub_kv, "encoding")? != expected_encoding_hex
+        || require_kv(&pair.pub_kv, "data_id")? != expected_data_id_hex
+        || require_kv(&pair.sub_kv, "data_id")? != expected_data_id_hex
     {
         return Err(
             "e2e worker protected encoding or declared DataId verification failed".to_owned(),
         );
     }
 
-    let observed_inner_bytes = decode_hex(require_kv(&sub_kv, "inner_hex")?)?;
+    let observed_inner_bytes = decode_hex(require_kv(&pair.sub_kv, "inner_hex")?)?;
     Ok(SubcaseObservation {
         subcase_id: "iceoryx2_protobuf_e2e".to_owned(),
         observed_sent: 1,
         expected_payload_bytes: expected_inner_bytes.clone(),
         deliveries: vec![DeliveryObservation {
-            recipient_id: format!("sub-pid-{reported_sub_pid}"),
+            recipient_id: format!("sub-pid-{}", pair.sub_pid),
             observed_payload_bytes: observed_inner_bytes,
         }],
         declared_hop_copies: vec![HopCopyCount {
@@ -1179,13 +814,13 @@ fn run_e2e_subcase(
 
 fn run_abort_scrub_fault(
     worker_bin: &Path,
-    tmp: &ExclusiveTempDir,
+    tmp: &PrivateTempDir,
 ) -> Result<FaultCheckEvidence, String> {
     let (shm_root, sync_dir) = prepare_shm_subdir(tmp, "abort")?;
-    let sub_ready = sync_dir.join("sub.ready");
-    let cal_done = sync_dir.join("cal.done");
-    let abort_done = sync_dir.join("abort.done");
-    let sub_done = sync_dir.join("sub.done");
+    let sub_ready = sync_dir.join("sub.ready").display().to_string();
+    let cal_done = sync_dir.join("cal.done").display().to_string();
+    let abort_done = sync_dir.join("abort.done").display().to_string();
+    let sub_done = sync_dir.join("sub.done").display().to_string();
     let service = "uprotocol/v0/tck/iceoryx2_protobuf/abort";
     let nonce = next_fresh_nonce();
 
@@ -1195,13 +830,13 @@ fn run_abort_scrub_fault(
         "--service".to_owned(),
         service.to_owned(),
         "--ready-file".to_owned(),
-        sub_ready.display().to_string(),
+        sub_ready.clone(),
         "--cal-done-file".to_owned(),
-        cal_done.display().to_string(),
+        cal_done.clone(),
         "--abort-done-file".to_owned(),
-        abort_done.display().to_string(),
+        abort_done.clone(),
         "--done-file".to_owned(),
-        sub_done.display().to_string(),
+        sub_done.clone(),
         "--timeout-ms".to_owned(),
         WORKER_TIMEOUT_MS.to_string(),
     ];
@@ -1211,65 +846,42 @@ fn run_abort_scrub_fault(
         "--service".to_owned(),
         service.to_owned(),
         "--wait-ready".to_owned(),
-        sub_ready.display().to_string(),
+        sub_ready,
         "--wait-cal-done".to_owned(),
-        cal_done.display().to_string(),
+        cal_done,
         "--abort-done-file".to_owned(),
-        abort_done.display().to_string(),
+        abort_done,
         "--wait-done".to_owned(),
-        sub_done.display().to_string(),
+        sub_done,
         "--nonce".to_owned(),
         format!("{nonce:016x}"),
         "--timeout-ms".to_owned(),
         WORKER_TIMEOUT_MS.to_string(),
     ];
 
-    let sub_guard = spawn_worker(worker_bin, "abort-sub", &sub_args)?;
-    let pub_guard = spawn_worker(worker_bin, "abort-pub", &pub_args)?;
-    let (sub_out, pub_out) = wait_pair_bounded(sub_guard, pub_guard, WORKER_TIMEOUT)?;
+    let pair = run_verified_worker_pair(
+        worker_bin,
+        &WorkerPairSpec {
+            sub_mode: "abort-sub",
+            pub_mode: "abort-pub",
+            sub_prefix: "SHM_PROTOBUF_ABORT_SUB ",
+            pub_prefix: "SHM_PROTOBUF_ABORT_PUB ",
+        },
+        &sub_args,
+        &pub_args,
+    )?;
 
-    if !sub_out.status.success() {
-        return Err(format!(
-            "abort-sub pid={} failed ({}): {}",
-            sub_out.pid, sub_out.status, sub_out.stderr
-        ));
-    }
-    if !pub_out.status.success() {
-        return Err(format!(
-            "abort-pub pid={} failed ({}): {}",
-            pub_out.pid, pub_out.status, pub_out.stderr
-        ));
-    }
-
-    let pub_kv = parse_kv_line(&pub_out.stdout, "SHM_PROTOBUF_ABORT_PUB ")?;
-    let sub_kv = parse_kv_line(&sub_out.stdout, "SHM_PROTOBUF_ABORT_SUB ")?;
-    let reported_pub_pid: u32 = require_kv(&pub_kv, "pid")?
-        .parse()
-        .map_err(|_| "invalid abort-pub pid".to_owned())?;
-    let reported_sub_pid: u32 = require_kv(&sub_kv, "pid")?
-        .parse()
-        .map_err(|_| "invalid abort-sub pid".to_owned())?;
-    let harness_pid = std::process::id();
-    if reported_pub_pid != pub_out.pid
-        || reported_sub_pid != sub_out.pid
-        || reported_pub_pid == reported_sub_pid
-        || reported_pub_pid == harness_pid
-        || reported_sub_pid == harness_pid
-    {
-        return Err("abort worker PID verification failed".to_owned());
-    }
-
-    let sender_counter_before: u64 = require_kv(&pub_kv, "counter_before")?
+    let sender_counter_before: u64 = require_kv(&pair.pub_kv, "counter_before")?
         .parse()
         .map_err(|_| "invalid counter_before".to_owned())?;
-    let sender_counter_after: u64 = require_kv(&pub_kv, "counter_after")?
+    let sender_counter_after: u64 = require_kv(&pair.pub_kv, "counter_after")?
         .parse()
         .map_err(|_| "invalid counter_after".to_owned())?;
-    let slot_bytes_readback = decode_hex(require_kv(&pub_kv, "readback_hex")?)?;
-    let observed_deliveries: u32 = require_kv(&sub_kv, "unexpected_deliveries")?
+    let slot_bytes_readback = decode_hex(require_kv(&pair.pub_kv, "readback_hex")?)?;
+    let observed_deliveries: u32 = require_kv(&pair.sub_kv, "unexpected_deliveries")?
         .parse()
         .map_err(|_| "invalid unexpected_deliveries".to_owned())?;
-    let observed_egress_bytes: usize = require_kv(&sub_kv, "unexpected_egress_bytes")?
+    let observed_egress_bytes: usize = require_kv(&pair.sub_kv, "unexpected_egress_bytes")?
         .parse()
         .map_err(|_| "invalid unexpected_egress_bytes".to_owned())?;
 
@@ -1297,101 +909,42 @@ fn run_abort_scrub_fault(
 
 fn run_bitflip_fault(
     worker_bin: &Path,
-    tmp: &ExclusiveTempDir,
+    tmp: &PrivateTempDir,
 ) -> Result<FaultCheckEvidence, String> {
     let (shm_root, sync_dir) = prepare_shm_subdir(tmp, "bitflip")?;
-    let ready = sync_dir.join("sub.ready");
-    let done = sync_dir.join("sub.done");
     let service = "uprotocol/v0/tck/iceoryx2_protobuf/bitflip";
     let route = probe_protected_route()?;
     let nonce = next_fresh_nonce();
     let uuid = fresh_uuid_v7(nonce);
-
-    let mut sub_args = vec![
-        "--root".to_owned(),
-        shm_root.clone(),
-        "--service".to_owned(),
-        service.to_owned(),
-        "--ready-file".to_owned(),
-        ready.display().to_string(),
-        "--done-file".to_owned(),
-        done.display().to_string(),
-        "--nonce".to_owned(),
-        format!("{nonce:016x}"),
-        "--uuid-msb".to_owned(),
-        format!("{:016x}", uuid.msb()),
-        "--uuid-lsb".to_owned(),
-        format!("{:016x}", uuid.lsb()),
-        "--timeout-ms".to_owned(),
-        WORKER_TIMEOUT_MS.to_string(),
-    ];
+    let (mut sub_args, pub_args) =
+        build_standard_pair_args(&shm_root, service, &sync_dir, uuid, nonce);
+    sub_args.extend(["--nonce".to_owned(), format!("{nonce:016x}")]);
     push_declared_route_args(&mut sub_args, &route);
-    let pub_args = vec![
-        "--root".to_owned(),
-        shm_root,
-        "--service".to_owned(),
-        service.to_owned(),
-        "--wait-ready".to_owned(),
-        ready.display().to_string(),
-        "--wait-done".to_owned(),
-        done.display().to_string(),
-        "--nonce".to_owned(),
-        format!("{nonce:016x}"),
-        "--uuid-msb".to_owned(),
-        format!("{:016x}", uuid.msb()),
-        "--uuid-lsb".to_owned(),
-        format!("{:016x}", uuid.lsb()),
-        "--timeout-ms".to_owned(),
-        WORKER_TIMEOUT_MS.to_string(),
-    ];
 
-    let sub_guard = spawn_worker(worker_bin, "bitflip-sub", &sub_args)?;
-    let pub_guard = spawn_worker(worker_bin, "bitflip-pub", &pub_args)?;
-    let (sub_out, pub_out) = wait_pair_bounded(sub_guard, pub_guard, WORKER_TIMEOUT)?;
-
-    if !sub_out.status.success() {
-        return Err(format!(
-            "bitflip-sub pid={} failed ({}): {}",
-            sub_out.pid, sub_out.status, sub_out.stderr
-        ));
-    }
-    if !pub_out.status.success() {
-        return Err(format!(
-            "bitflip-pub pid={} failed ({}): {}",
-            pub_out.pid, pub_out.status, pub_out.stderr
-        ));
-    }
-
-    let pub_kv = parse_kv_line(&pub_out.stdout, "SHM_PROTOBUF_BITFLIP_PUB ")?;
-    let sub_kv = parse_kv_line(&sub_out.stdout, "SHM_PROTOBUF_BITFLIP_SUB ")?;
-    let reported_pub_pid: u32 = require_kv(&pub_kv, "pid")?
-        .parse()
-        .map_err(|_| "invalid bitflip-pub pid".to_owned())?;
-    let reported_sub_pid: u32 = require_kv(&sub_kv, "pid")?
-        .parse()
-        .map_err(|_| "invalid bitflip-sub pid".to_owned())?;
-    let harness_pid = std::process::id();
-    if reported_pub_pid != pub_out.pid
-        || reported_sub_pid != sub_out.pid
-        || reported_pub_pid == reported_sub_pid
-        || reported_pub_pid == harness_pid
-        || reported_sub_pid == harness_pid
-    {
-        return Err("bitflip worker PID verification failed".to_owned());
-    }
+    let pair = run_verified_worker_pair(
+        worker_bin,
+        &WorkerPairSpec {
+            sub_mode: "bitflip-sub",
+            pub_mode: "bitflip-pub",
+            sub_prefix: "SHM_PROTOBUF_BITFLIP_SUB ",
+            pub_prefix: "SHM_PROTOBUF_BITFLIP_PUB ",
+        },
+        &sub_args,
+        &pub_args,
+    )?;
 
     let expected_encoding_hex = format!("{:04x}", route.protected_encoding.0);
-    if require_kv(&pub_kv, "encoding")? != expected_encoding_hex {
+    if require_kv(&pair.pub_kv, "encoding")? != expected_encoding_hex {
         return Err("bitflip-pub protected encoding verification failed".to_owned());
     }
 
-    let observed_deliveries: u32 = require_kv(&sub_kv, "delivered")?
+    let observed_deliveries: u32 = require_kv(&pair.sub_kv, "delivered")?
         .parse()
         .map_err(|_| "invalid bitflip delivered count".to_owned())?;
-    let observed_egress_bytes: usize = require_kv(&sub_kv, "rx_bytes")?
+    let observed_egress_bytes: usize = require_kv(&pair.sub_kv, "rx_bytes")?
         .parse()
         .map_err(|_| "invalid bitflip rx_bytes".to_owned())?;
-    let refusal = require_kv(&sub_kv, "refusal")?;
+    let refusal = require_kv(&pair.sub_kv, "refusal")?;
     let observed_refusal_cause = if observed_deliveries == 0 && refusal == "invalid_e2e_integrity" {
         Some(RefusalCause::InvalidE2eIntegrity)
     } else {
@@ -1443,7 +996,7 @@ fn failed_fault(fault: FaultInjectionKind, err: String) -> FaultCheckEvidence {
 /// observed failure evidence so the evaluator scores `M03` fail-closed.
 #[must_use]
 pub fn run_iceoryx2_protobuf_probe(spec: &MatrixRowSpec) -> ProbeOutcome {
-    match resolve_matrix_worker_binary() {
+    match resolve_self_matrix_binary() {
         Ok(worker_bin) => run_iceoryx2_protobuf_probe_with_worker_bin(spec, &worker_bin),
         Err(_err) => ProbeOutcome::Executed(ProbeEvidence {
             subcases: Vec::new(),
@@ -1466,7 +1019,7 @@ pub fn run_iceoryx2_protobuf_probe_with_worker_bin(
         };
     }
 
-    let tmp = match ExclusiveTempDir::new("iceoryx2-protobuf") {
+    let tmp = match PrivateTempDir::new("iceoryx2-protobuf") {
         Ok(dir) => dir,
         Err(_err) => {
             return ProbeOutcome::Executed(ProbeEvidence {
@@ -1514,93 +1067,29 @@ pub fn run_internal_shm_protobuf_worker(mode: &str, args: &[String]) -> Result<(
     }
 }
 
-fn worker_plain_pub(args: &[String]) -> Result<(), String> {
-    let root = parse_flag(args, "--root")?;
-    let service = parse_flag(args, "--service")?;
-    let wait_ready = Path::new(parse_flag(args, "--wait-ready")?);
-    let wait_done = Path::new(parse_flag(args, "--wait-done")?);
-    let nonce = parse_u64_hex_flag(args, "--nonce")?;
-    let uuid = UUID::from_words(
-        parse_u64_hex_flag(args, "--uuid-msb")?,
-        parse_u64_hex_flag(args, "--uuid-lsb")?,
-    );
-    let timeout_ms = parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?;
-
-    let _ = wait_for_marker(wait_ready, timeout_ms)?;
-
-    let cfg = ShmServiceConfig::new(service, PROBE_MAX_META, PROBE_MAX_PAYLOAD)
-        .with_root_path(root)
-        .with_max_publishers(1)
-        .with_max_subscribers(1);
-    let mut publisher =
-        Iceoryx2ShmPublisher::open_or_create(&cfg).map_err(|err| format!("pub open: {err}"))?;
-    publisher
-        .update_connections()
-        .map_err(|err| format!("pub update_connections: {err}"))?;
-
-    let topic = probe_topic_uri()?;
-    let attrs = build_publish_attributes(uuid, &topic, PROTOBUF_ENCODING)?;
-    let meta_bytes = encode_attributes_wire(&attrs)?;
-    let payload_bytes = encode_plain_status_wire("up-tck-iceoryx2-protobuf-plain", nonce)?;
-
-    let mut loan = publisher
-        .loan_frame(meta_bytes.len(), payload_bytes.len())
-        .map_err(|err| format!("pub loan_frame: {err}"))?;
-    loan.metadata_mut().copy_from_slice(&meta_bytes);
-    loan.payload_mut().copy_from_slice(&payload_bytes);
-    let receipt = loan.send().map_err(|err| format!("pub send: {err}"))?;
-
-    if receipt.header.alignment != 1 || receipt.header.version != 0 {
-        return Err(format!("unexpected v0 header: {:?}", receipt.header));
-    }
-
-    println!(
-        "SHM_PROTOBUF_PLAIN_PUB pid={} delivered={} seq={} meta_len={} payload_len={}",
-        std::process::id(),
-        receipt.delivered_subscribers,
-        receipt.frame_seq,
-        meta_bytes.len(),
-        payload_bytes.len(),
-    );
-    let _ = std::io::stdout().flush();
-
-    let _ = wait_for_marker(wait_done, timeout_ms)?;
-    Ok(())
+struct ReceivedV0Frame {
+    metadata_len: u64,
+    metadata: Vec<u8>,
+    payload: Vec<u8>,
 }
 
-fn worker_plain_sub(args: &[String]) -> Result<(), String> {
-    let root = parse_flag(args, "--root")?;
-    let service = parse_flag(args, "--service")?;
-    let ready_file = Path::new(parse_flag(args, "--ready-file")?);
-    let done_file = Path::new(parse_flag(args, "--done-file")?);
-    let expected_uuid = UUID::from_words(
-        parse_u64_hex_flag(args, "--uuid-msb")?,
-        parse_u64_hex_flag(args, "--uuid-lsb")?,
-    );
-    let timeout_ms = parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?;
-
-    let cfg = ShmServiceConfig::new(service, PROBE_MAX_META, PROBE_MAX_PAYLOAD)
-        .with_root_path(root)
-        .with_max_publishers(1)
-        .with_max_subscribers(1);
-    let subscriber =
-        Iceoryx2ShmSubscriber::open_or_create(&cfg).map_err(|err| format!("sub open: {err}"))?;
-
-    let pid = std::process::id();
-    write_marker_atomic(ready_file, &format!("pid={pid}\n"))?;
-
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+fn receive_v0_sample(
+    subscriber: &Iceoryx2ShmSubscriber,
+    timeout: Duration,
+    label: &str,
+) -> Result<ReceivedV0Frame, String> {
+    let deadline = Instant::now() + timeout;
     let sample = loop {
         let _ = subscriber.update_connections();
         match subscriber.receive() {
             Ok(Some(sample)) => break sample,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    return Err("plain-sub timed out waiting for SHM sample".to_owned());
+                    return Err(format!("{label} timed out waiting for SHM sample"));
                 }
                 thread::sleep(Duration::from_millis(2));
             }
-            Err(err) => return Err(format!("plain-sub receive failed: {err}")),
+            Err(err) => return Err(format!("{label} receive failed: {err}")),
         }
     };
 
@@ -1610,12 +1099,141 @@ fn worker_plain_sub(args: &[String]) -> Result<(), String> {
         || header.alignment != 1
         || header.payload_offset != header.metadata_len
     {
-        return Err(format!("plain-sub invalid v0 header: {header:?}"));
+        return Err(format!("{label} invalid v0 header: {header:?}"));
     }
+
+    Ok(ReceivedV0Frame {
+        metadata_len: header.metadata_len,
+        metadata: sample.metadata().to_vec(),
+        payload: sample.payload().to_vec(),
+    })
+}
+
+fn publish_loaned_v0_frame(
+    cfg: &ShmServiceConfig<'_>,
+    meta_bytes: &[u8],
+    payload_bytes: &[u8],
+    label: &str,
+) -> Result<(Iceoryx2ShmPublisher, usize, u64), String> {
+    let mut publisher =
+        Iceoryx2ShmPublisher::open_or_create(cfg).map_err(|err| format!("{label} open: {err}"))?;
+    publisher
+        .update_connections()
+        .map_err(|err| format!("{label} update_connections: {err}"))?;
+
+    let mut loan = publisher
+        .loan_frame(meta_bytes.len(), payload_bytes.len())
+        .map_err(|err| format!("{label} loan_frame: {err}"))?;
+    loan.metadata_mut().copy_from_slice(meta_bytes);
+    loan.payload_mut().copy_from_slice(payload_bytes);
+    let receipt = loan.send().map_err(|err| format!("{label} send: {err}"))?;
+
+    if receipt.header.alignment != 1 || receipt.header.version != 0 {
+        return Err(format!(
+            "{label} unexpected v0 header: {:?}",
+            receipt.header
+        ));
+    }
+
+    Ok((publisher, receipt.delivered_subscribers, receipt.frame_seq))
+}
+
+struct SealedE2eWireFrame {
+    meta_bytes: Vec<u8>,
+    framed_payload: Vec<u8>,
+    data_id: DataId,
+    encoding: EncodingId,
+    stamp: SequenceStamp,
+}
+
+fn build_e2e_wire_frame(
+    args: &[String],
+    uuid: UUID,
+    nonce: u64,
+    status_prefix: &str,
+    label: &str,
+) -> Result<SealedE2eWireFrame, String> {
+    let (source_topic, encoding) =
+        parse_pub_source_and_encoding(args, PROTOBUF_E2E_PROFILE1_ENCODING)?;
+    let attrs = build_publish_attributes(uuid, &source_topic, encoding)?;
+    let meta_bytes = encode_attributes_wire(&attrs)?;
+    let data_id = derive_publish_data_id(&source_topic, source_topic.resource_id())?;
+    let declared = [data_id];
+    let stamp = e2e_stamp_for_nonce(nonce)?;
+    let envelope = E2eEnvelope::origin(OriginKind::Topic, data_id, &declared, stamp);
+    let status = build_status_payload(status_prefix, nonce)?;
+
+    let mut framed = [0_u8; PROBE_MAX_PAYLOAD];
+    let framed_len = encode_framed(&ProtobufStatusCodec::<64>, &envelope, &status, &mut framed)
+        .map_err(|code| format!("{label} encode_framed failed: {code:?}"))?;
+    let framed_payload = framed
+        .get(..framed_len)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| format!("{label} framed slice bounds"))?;
+
+    Ok(SealedE2eWireFrame {
+        meta_bytes,
+        framed_payload,
+        data_id,
+        encoding,
+        stamp,
+    })
+}
+
+fn worker_plain_pub(args: &[String]) -> Result<(), String> {
+    let root = parse_flag_value(args, "--root")?;
+    let service = parse_flag_value(args, "--service")?;
+    let wait_ready = Path::new(parse_flag_value(args, "--wait-ready")?);
+    let wait_done = Path::new(parse_flag_value(args, "--wait-done")?);
+    let nonce = parse_u64_hex_flag(args, "--nonce")?;
+    let uuid = parse_uuid_flags(args)?;
+    let timeout =
+        Duration::from_millis(parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?);
+
+    let _ = wait_for_ready_file(wait_ready, timeout)?;
+
+    let cfg = default_shm_config(service, root);
+    let topic = probe_topic_uri()?;
+    let attrs = build_publish_attributes(uuid, &topic, PROTOBUF_ENCODING)?;
+    let meta_bytes = encode_attributes_wire(&attrs)?;
+    let payload_bytes = encode_plain_status_wire("up-tck-iceoryx2-protobuf-plain", nonce)?;
+    let (publisher, delivered, seq) =
+        publish_loaned_v0_frame(&cfg, &meta_bytes, &payload_bytes, "plain-pub")?;
+
+    println!(
+        "SHM_PROTOBUF_PLAIN_PUB pid={} delivered={delivered} seq={seq} meta_len={} payload_len={}",
+        std::process::id(),
+        meta_bytes.len(),
+        payload_bytes.len(),
+    );
+    let _ = std::io::stdout().flush();
+
+    let _ = wait_for_ready_file(wait_done, timeout)?;
+    drop(publisher);
+    Ok(())
+}
+
+fn worker_plain_sub(args: &[String]) -> Result<(), String> {
+    let root = parse_flag_value(args, "--root")?;
+    let service = parse_flag_value(args, "--service")?;
+    let ready_file = Path::new(parse_flag_value(args, "--ready-file")?);
+    let done_file = Path::new(parse_flag_value(args, "--done-file")?);
+    let expected_uuid = parse_uuid_flags(args)?;
+    let timeout =
+        Duration::from_millis(parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?);
+
+    let cfg = default_shm_config(service, root);
+    let subscriber =
+        Iceoryx2ShmSubscriber::open_or_create(&cfg).map_err(|err| format!("sub open: {err}"))?;
+
+    let pid = std::process::id();
+    write_ready_file_atomic(ready_file, &format!("pid={pid}\n"))?;
+
+    let frame = receive_v0_sample(&subscriber, timeout, "plain-sub")?;
 
     let mut decoded_attrs = UAttributes::<0, 0>::EMPTY;
     ProtobufAttributesCodec::<0, 0>::CURRENT
-        .decode_into(sample.metadata(), &mut decoded_attrs)
+        .decode_into(&frame.metadata, &mut decoded_attrs)
         .map_err(|code| format!("plain-sub ProtobufAttributesCodec decode failed: {code:?}"))?;
     let attrs_ref = decoded_attrs.as_attributes_ref();
     attrs_ref
@@ -1634,7 +1252,7 @@ fn worker_plain_sub(args: &[String]) -> Result<(), String> {
     decode_framed(
         &ProtobufStatusCodec::<64>,
         &NoEnvelope,
-        sample.payload(),
+        &frame.payload,
         &mut decoded_status,
     )
     .map_err(|code| format!("plain-sub ProtobufStatusCodec decode failed: {code:?}"))?;
@@ -1642,147 +1260,88 @@ fn worker_plain_sub(args: &[String]) -> Result<(), String> {
         return Err("plain-sub decoded OwnedStatus unexpected".to_owned());
     }
 
-    let observed_payload = sample.payload().to_vec();
-    drop(sample);
-
     println!(
         "SHM_PROTOBUF_PLAIN_SUB pid={pid} meta_len={} payload_len={} payload_hex={}",
-        header.metadata_len,
-        observed_payload.len(),
-        encode_hex(&observed_payload),
+        frame.metadata_len,
+        frame.payload.len(),
+        encode_hex(&frame.payload),
     );
     let _ = std::io::stdout().flush();
 
-    write_marker_atomic(done_file, &format!("pid={pid}\n"))?;
+    write_ready_file_atomic(done_file, &format!("pid={pid}\n"))?;
     Ok(())
 }
 
 fn worker_e2e_pub(args: &[String]) -> Result<(), String> {
-    let root = parse_flag(args, "--root")?;
-    let service = parse_flag(args, "--service")?;
-    let wait_ready = Path::new(parse_flag(args, "--wait-ready")?);
-    let wait_done = Path::new(parse_flag(args, "--wait-done")?);
+    let root = parse_flag_value(args, "--root")?;
+    let service = parse_flag_value(args, "--service")?;
+    let wait_ready = Path::new(parse_flag_value(args, "--wait-ready")?);
+    let wait_done = Path::new(parse_flag_value(args, "--wait-done")?);
     let nonce = parse_u64_hex_flag(args, "--nonce")?;
-    let uuid = UUID::from_words(
-        parse_u64_hex_flag(args, "--uuid-msb")?,
-        parse_u64_hex_flag(args, "--uuid-lsb")?,
-    );
-    let timeout_ms = parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?;
+    let uuid = parse_uuid_flags(args)?;
+    let timeout =
+        Duration::from_millis(parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?);
 
-    let _ = wait_for_marker(wait_ready, timeout_ms)?;
+    let _ = wait_for_ready_file(wait_ready, timeout)?;
 
-    let cfg = ShmServiceConfig::new(service, PROBE_MAX_META, PROBE_MAX_PAYLOAD)
-        .with_root_path(root)
-        .with_max_publishers(1)
-        .with_max_subscribers(1);
-    let mut publisher =
-        Iceoryx2ShmPublisher::open_or_create(&cfg).map_err(|err| format!("e2e-pub open: {err}"))?;
-    publisher
-        .update_connections()
-        .map_err(|err| format!("e2e-pub update_connections: {err}"))?;
-
-    let (source_topic, encoding) =
-        parse_pub_source_and_encoding(args, PROTOBUF_E2E_PROFILE1_ENCODING)?;
-    let attrs = build_publish_attributes(uuid, &source_topic, encoding)?;
-    let meta_bytes = encode_attributes_wire(&attrs)?;
-    let data_id = derive_publish_data_id(&source_topic, source_topic.resource_id())?;
-    let declared = [data_id];
-    let stamp = e2e_stamp_for_nonce(nonce)?;
-    let envelope = E2eEnvelope::origin(OriginKind::Topic, data_id, &declared, stamp);
-    let status = build_status_payload("up-tck-iceoryx2-protobuf-e2e", nonce)?;
-
-    let mut framed = [0_u8; PROBE_MAX_PAYLOAD];
-    let framed_len = encode_framed(&ProtobufStatusCodec::<64>, &envelope, &status, &mut framed)
-        .map_err(|code| format!("e2e-pub encode_framed failed: {code:?}"))?;
-    let framed_slice = framed
-        .get(..framed_len)
-        .ok_or_else(|| "e2e-pub framed slice bounds".to_owned())?;
-
-    let mut loan = publisher
-        .loan_frame(meta_bytes.len(), framed_slice.len())
-        .map_err(|err| format!("e2e-pub loan_frame: {err}"))?;
-    loan.metadata_mut().copy_from_slice(&meta_bytes);
-    loan.payload_mut().copy_from_slice(framed_slice);
-    let receipt = loan.send().map_err(|err| format!("e2e-pub send: {err}"))?;
+    let cfg = default_shm_config(service, root);
+    let sealed =
+        build_e2e_wire_frame(args, uuid, nonce, "up-tck-iceoryx2-protobuf-e2e", "e2e-pub")?;
+    let (publisher, delivered, _seq) =
+        publish_loaned_v0_frame(&cfg, &sealed.meta_bytes, &sealed.framed_payload, "e2e-pub")?;
 
     println!(
-        "SHM_PROTOBUF_E2E_PUB pid={} delivered={} data_id={:08x} encoding={:04x} seq={} meta_len={} e2e_len={}",
+        "SHM_PROTOBUF_E2E_PUB pid={} delivered={delivered} data_id={:08x} encoding={:04x} seq={} meta_len={} e2e_len={}",
         std::process::id(),
-        receipt.delivered_subscribers,
-        data_id.raw,
-        encoding.0,
-        stamp.counter.get(),
-        meta_bytes.len(),
-        framed_slice.len(),
+        sealed.data_id.raw,
+        sealed.encoding.0,
+        sealed.stamp.counter.get(),
+        sealed.meta_bytes.len(),
+        sealed.framed_payload.len(),
     );
     let _ = std::io::stdout().flush();
 
-    let _ = wait_for_marker(wait_done, timeout_ms)?;
+    let _ = wait_for_ready_file(wait_done, timeout)?;
+    drop(publisher);
     Ok(())
 }
 
 fn worker_e2e_sub(args: &[String]) -> Result<(), String> {
-    let root = parse_flag(args, "--root")?;
-    let service = parse_flag(args, "--service")?;
-    let ready_file = Path::new(parse_flag(args, "--ready-file")?);
-    let done_file = Path::new(parse_flag(args, "--done-file")?);
+    let root = parse_flag_value(args, "--root")?;
+    let service = parse_flag_value(args, "--service")?;
+    let ready_file = Path::new(parse_flag_value(args, "--ready-file")?);
+    let done_file = Path::new(parse_flag_value(args, "--done-file")?);
     let nonce = parse_u64_hex_flag(args, "--nonce")?;
-    let expected_uuid = UUID::from_words(
-        parse_u64_hex_flag(args, "--uuid-msb")?,
-        parse_u64_hex_flag(args, "--uuid-lsb")?,
-    );
-    let timeout_ms = parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?;
+    let expected_uuid = parse_uuid_flags(args)?;
+    let timeout =
+        Duration::from_millis(parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?);
     // Bind route identity strictly from independently configured route parameters
     // before receiving any untrusted SHM sample.
     let route = parse_declared_route_config(args)?;
 
-    let cfg = ShmServiceConfig::new(service, PROBE_MAX_META, PROBE_MAX_PAYLOAD)
-        .with_root_path(root)
-        .with_max_publishers(1)
-        .with_max_subscribers(1);
+    let cfg = default_shm_config(service, root);
     let subscriber = Iceoryx2ShmSubscriber::open_or_create(&cfg)
         .map_err(|err| format!("e2e-sub open: {err}"))?;
 
     let pid = std::process::id();
-    write_marker_atomic(ready_file, &format!("pid={pid}\n"))?;
+    write_ready_file_atomic(ready_file, &format!("pid={pid}\n"))?;
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let sample = loop {
-        let _ = subscriber.update_connections();
-        match subscriber.receive() {
-            Ok(Some(sample)) => break sample,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    return Err("e2e-sub timed out waiting for SHM sample".to_owned());
-                }
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(err) => return Err(format!("e2e-sub receive failed: {err}")),
+    let frame = match receive_v0_sample(&subscriber, timeout, "e2e-sub") {
+        Ok(frame) => frame,
+        Err(err) => {
+            let _ = write_ready_file_atomic(done_file, &format!("pid={pid}\n"));
+            return Err(err);
         }
     };
 
-    let header = *sample.header();
-    if header.version != 0
-        || header.reserved != [0_u8; 7]
-        || header.alignment != 1
-        || header.payload_offset != header.metadata_len
-    {
-        drop(sample);
-        let _ = write_marker_atomic(done_file, &format!("pid={pid}\n"));
-        return Err(format!("e2e-sub invalid v0 header: {header:?}"));
-    }
-
     let expected_stamp = e2e_stamp_for_nonce(nonce)?;
-    let admission = admit_protected_publish_frame(
+    match admit_protected_publish_frame(
         &route,
         expected_uuid,
         expected_stamp,
-        sample.metadata(),
-        sample.payload(),
-    );
-    drop(sample);
-
-    match admission {
+        &frame.metadata,
+        &frame.payload,
+    ) {
         Ok(admitted) => {
             println!(
                 "SHM_PROTOBUF_E2E_SUB pid={pid} data_id={:08x} encoding={:04x} seq={} inner_len={} inner_hex={}",
@@ -1793,32 +1352,30 @@ fn worker_e2e_sub(args: &[String]) -> Result<(), String> {
                 encode_hex(&admitted.inner_bytes),
             );
             let _ = std::io::stdout().flush();
-            write_marker_atomic(done_file, &format!("pid={pid}\n"))?;
+            write_ready_file_atomic(done_file, &format!("pid={pid}\n"))?;
             Ok(())
         }
         Err(err) => {
-            let _ = write_marker_atomic(done_file, &format!("pid={pid}\n"));
+            let _ = write_ready_file_atomic(done_file, &format!("pid={pid}\n"));
             Err(format!("e2e-sub admission refused ({}): {err}", err.tag()))
         }
     }
 }
 
 fn worker_abort_pub(args: &[String]) -> Result<(), String> {
-    let root = parse_flag(args, "--root")?;
-    let service = parse_flag(args, "--service")?;
-    let wait_ready = Path::new(parse_flag(args, "--wait-ready")?);
-    let wait_cal_done = Path::new(parse_flag(args, "--wait-cal-done")?);
-    let abort_done_file = Path::new(parse_flag(args, "--abort-done-file")?);
-    let wait_done = Path::new(parse_flag(args, "--wait-done")?);
+    let root = parse_flag_value(args, "--root")?;
+    let service = parse_flag_value(args, "--service")?;
+    let wait_ready = Path::new(parse_flag_value(args, "--wait-ready")?);
+    let wait_cal_done = Path::new(parse_flag_value(args, "--wait-cal-done")?);
+    let abort_done_file = Path::new(parse_flag_value(args, "--abort-done-file")?);
+    let wait_done = Path::new(parse_flag_value(args, "--wait-done")?);
     let nonce = parse_u64_hex_flag(args, "--nonce")?;
-    let timeout_ms = parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?;
+    let timeout =
+        Duration::from_millis(parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?);
 
-    let _ = wait_for_marker(wait_ready, timeout_ms)?;
+    let _ = wait_for_ready_file(wait_ready, timeout)?;
 
-    let cfg = ShmServiceConfig::new(service, PROBE_MAX_META, PROBE_MAX_PAYLOAD)
-        .with_root_path(root)
-        .with_max_publishers(1)
-        .with_max_subscribers(1)
+    let cfg = default_shm_config(service, root)
         .with_max_loaned_samples(1)
         .with_subscriber_max_buffer_size(1)
         .with_subscriber_max_borrowed_samples(1);
@@ -1842,7 +1399,7 @@ fn worker_abort_pub(args: &[String]) -> Result<(), String> {
         return Err("abort-pub calibration did not deliver to 1 subscriber".to_owned());
     }
 
-    let cal_marker = wait_for_marker(wait_cal_done, timeout_ms)?;
+    let cal_marker = wait_for_ready_file(wait_cal_done, timeout)?;
     let pub_id: u128 = cal_marker
         .lines()
         .find_map(|line| line.strip_prefix("pub_id="))
@@ -1857,7 +1414,7 @@ fn worker_abort_pub(args: &[String]) -> Result<(), String> {
     let sender_counter_before = publisher.next_frame_seq();
     let canary_offset: usize;
     {
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline = Instant::now() + timeout;
         let mut unsent = loop {
             let _ = publisher.update_connections();
             match publisher.loan_frame(ABORT_META_LEN, ABORT_PAYLOAD_LEN) {
@@ -1898,8 +1455,8 @@ fn worker_abort_pub(args: &[String]) -> Result<(), String> {
         .to_vec();
 
     let pid = std::process::id();
-    write_marker_atomic(abort_done_file, &format!("pid={pid}\n"))?;
-    let _ = wait_for_marker(wait_done, timeout_ms)?;
+    write_ready_file_atomic(abort_done_file, &format!("pid={pid}\n"))?;
+    let _ = wait_for_ready_file(wait_done, timeout)?;
 
     println!(
         "SHM_PROTOBUF_ABORT_PUB pid={pid} pub_id={pub_id} counter_before={sender_counter_before} counter_after={sender_counter_after} readback_hex={}",
@@ -1910,18 +1467,16 @@ fn worker_abort_pub(args: &[String]) -> Result<(), String> {
 }
 
 fn worker_abort_sub(args: &[String]) -> Result<(), String> {
-    let root = parse_flag(args, "--root")?;
-    let service = parse_flag(args, "--service")?;
-    let ready_file = Path::new(parse_flag(args, "--ready-file")?);
-    let cal_done_file = Path::new(parse_flag(args, "--cal-done-file")?);
-    let abort_done_file = Path::new(parse_flag(args, "--abort-done-file")?);
-    let done_file = Path::new(parse_flag(args, "--done-file")?);
-    let timeout_ms = parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?;
+    let root = parse_flag_value(args, "--root")?;
+    let service = parse_flag_value(args, "--service")?;
+    let ready_file = Path::new(parse_flag_value(args, "--ready-file")?);
+    let cal_done_file = Path::new(parse_flag_value(args, "--cal-done-file")?);
+    let abort_done_file = Path::new(parse_flag_value(args, "--abort-done-file")?);
+    let done_file = Path::new(parse_flag_value(args, "--done-file")?);
+    let timeout =
+        Duration::from_millis(parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?);
 
-    let cfg = ShmServiceConfig::new(service, PROBE_MAX_META, PROBE_MAX_PAYLOAD)
-        .with_root_path(root)
-        .with_max_publishers(1)
-        .with_max_subscribers(1)
+    let cfg = default_shm_config(service, root)
         .with_max_loaned_samples(1)
         .with_subscriber_max_buffer_size(1)
         .with_subscriber_max_borrowed_samples(1);
@@ -1929,10 +1484,10 @@ fn worker_abort_sub(args: &[String]) -> Result<(), String> {
         .map_err(|err| format!("abort-sub open: {err}"))?;
 
     let pid = std::process::id();
-    write_marker_atomic(ready_file, &format!("pid={pid}\n"))?;
+    write_ready_file_atomic(ready_file, &format!("pid={pid}\n"))?;
 
     // Receive and drop the calibration frame so the 1-slot pool returns to idle.
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = Instant::now() + timeout;
     let pub_id = loop {
         let _ = subscriber.update_connections();
         match subscriber.receive() {
@@ -1951,8 +1506,8 @@ fn worker_abort_sub(args: &[String]) -> Result<(), String> {
         }
     };
 
-    write_marker_atomic(cal_done_file, &format!("pub_id={pub_id}\n"))?;
-    let _ = wait_for_marker(abort_done_file, timeout_ms)?;
+    write_ready_file_atomic(cal_done_file, &format!("pub_id={pub_id}\n"))?;
+    let _ = wait_for_ready_file(abort_done_file, timeout)?;
 
     let mut unexpected_deliveries = 0_u32;
     let mut unexpected_egress_bytes = 0_usize;
@@ -1974,143 +1529,96 @@ fn worker_abort_sub(args: &[String]) -> Result<(), String> {
     );
     let _ = std::io::stdout().flush();
 
-    write_marker_atomic(done_file, &format!("pid={pid}\n"))?;
+    write_ready_file_atomic(done_file, &format!("pid={pid}\n"))?;
     Ok(())
 }
 
 fn worker_bitflip_pub(args: &[String]) -> Result<(), String> {
-    let root = parse_flag(args, "--root")?;
-    let service = parse_flag(args, "--service")?;
-    let wait_ready = Path::new(parse_flag(args, "--wait-ready")?);
-    let wait_done = Path::new(parse_flag(args, "--wait-done")?);
+    let root = parse_flag_value(args, "--root")?;
+    let service = parse_flag_value(args, "--service")?;
+    let wait_ready = Path::new(parse_flag_value(args, "--wait-ready")?);
+    let wait_done = Path::new(parse_flag_value(args, "--wait-done")?);
     let nonce = parse_u64_hex_flag(args, "--nonce")?;
-    let uuid = UUID::from_words(
-        parse_u64_hex_flag(args, "--uuid-msb")?,
-        parse_u64_hex_flag(args, "--uuid-lsb")?,
-    );
-    let timeout_ms = parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?;
+    let uuid = parse_uuid_flags(args)?;
+    let timeout =
+        Duration::from_millis(parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?);
 
-    let _ = wait_for_marker(wait_ready, timeout_ms)?;
+    let _ = wait_for_ready_file(wait_ready, timeout)?;
 
-    let cfg = ShmServiceConfig::new(service, PROBE_MAX_META, PROBE_MAX_PAYLOAD)
-        .with_root_path(root)
-        .with_max_publishers(1)
-        .with_max_subscribers(1);
-    let mut publisher = Iceoryx2ShmPublisher::open_or_create(&cfg)
-        .map_err(|err| format!("bitflip-pub open: {err}"))?;
-    publisher
-        .update_connections()
-        .map_err(|err| format!("bitflip-pub update_connections: {err}"))?;
-
-    let (source_topic, encoding) =
-        parse_pub_source_and_encoding(args, PROTOBUF_E2E_PROFILE1_ENCODING)?;
-    let attrs = build_publish_attributes(uuid, &source_topic, encoding)?;
-    let meta_bytes = encode_attributes_wire(&attrs)?;
-    let data_id = derive_publish_data_id(&source_topic, source_topic.resource_id())?;
-    let declared = [data_id];
-    let stamp = e2e_stamp_for_nonce(nonce)?;
-    let envelope = E2eEnvelope::origin(OriginKind::Topic, data_id, &declared, stamp);
-    let status = build_status_payload("up-tck-iceoryx2-protobuf-flip", nonce)?;
-
-    let mut framed = [0_u8; PROBE_MAX_PAYLOAD];
-    let framed_len = encode_framed(&ProtobufStatusCodec::<64>, &envelope, &status, &mut framed)
-        .map_err(|code| format!("bitflip-pub encode_framed failed: {code:?}"))?;
+    let cfg = default_shm_config(service, root);
+    let mut sealed = build_e2e_wire_frame(
+        args,
+        uuid,
+        nonce,
+        "up-tck-iceoryx2-protobuf-flip",
+        "bitflip-pub",
+    )?;
 
     // Planted 1-bit flip inside the E2E-covered Protobuf payload bytes.
     let flip_offset = FrameKind::Topic.header_size();
-    let target = framed
+    let target = sealed
+        .framed_payload
         .get_mut(flip_offset)
         .ok_or_else(|| "bitflip offset out of bounds".to_owned())?;
     *target ^= 0x01;
 
-    let framed_slice = framed
-        .get(..framed_len)
-        .ok_or_else(|| "bitflip framed slice out of bounds".to_owned())?;
-
-    let mut loan = publisher
-        .loan_frame(meta_bytes.len(), framed_slice.len())
-        .map_err(|err| format!("bitflip-pub loan_frame: {err}"))?;
-    loan.metadata_mut().copy_from_slice(&meta_bytes);
-    loan.payload_mut().copy_from_slice(framed_slice);
-    let receipt = loan
-        .send()
-        .map_err(|err| format!("bitflip-pub send: {err}"))?;
+    let (publisher, delivered, _seq) = publish_loaned_v0_frame(
+        &cfg,
+        &sealed.meta_bytes,
+        &sealed.framed_payload,
+        "bitflip-pub",
+    )?;
 
     println!(
-        "SHM_PROTOBUF_BITFLIP_PUB pid={} delivered={} encoding={:04x} flipped_offset={} frame_len={}",
+        "SHM_PROTOBUF_BITFLIP_PUB pid={} delivered={delivered} encoding={:04x} flipped_offset={flip_offset} frame_len={}",
         std::process::id(),
-        receipt.delivered_subscribers,
-        encoding.0,
-        flip_offset,
-        framed_slice.len(),
+        sealed.encoding.0,
+        sealed.framed_payload.len(),
     );
     let _ = std::io::stdout().flush();
 
-    let _ = wait_for_marker(wait_done, timeout_ms)?;
+    let _ = wait_for_ready_file(wait_done, timeout)?;
+    drop(publisher);
     Ok(())
 }
 
 fn worker_bitflip_sub(args: &[String]) -> Result<(), String> {
-    let root = parse_flag(args, "--root")?;
-    let service = parse_flag(args, "--service")?;
-    let ready_file = Path::new(parse_flag(args, "--ready-file")?);
-    let done_file = Path::new(parse_flag(args, "--done-file")?);
+    let root = parse_flag_value(args, "--root")?;
+    let service = parse_flag_value(args, "--service")?;
+    let ready_file = Path::new(parse_flag_value(args, "--ready-file")?);
+    let done_file = Path::new(parse_flag_value(args, "--done-file")?);
     let nonce = parse_u64_hex_flag(args, "--nonce")?;
-    let expected_uuid = UUID::from_words(
-        parse_u64_hex_flag(args, "--uuid-msb")?,
-        parse_u64_hex_flag(args, "--uuid-lsb")?,
-    );
-    let timeout_ms = parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?;
+    let expected_uuid = parse_uuid_flags(args)?;
+    let timeout =
+        Duration::from_millis(parse_u64_dec_flag(args, "--timeout-ms", WORKER_TIMEOUT_MS)?);
     // Bind route identity strictly from independently configured route parameters
     // before receiving any untrusted SHM sample.
     let route = parse_declared_route_config(args)?;
 
-    let cfg = ShmServiceConfig::new(service, PROBE_MAX_META, PROBE_MAX_PAYLOAD)
-        .with_root_path(root)
-        .with_max_publishers(1)
-        .with_max_subscribers(1);
+    let cfg = default_shm_config(service, root);
     let subscriber = Iceoryx2ShmSubscriber::open_or_create(&cfg)
         .map_err(|err| format!("bitflip-sub open: {err}"))?;
 
     let pid = std::process::id();
-    write_marker_atomic(ready_file, &format!("pid={pid}\n"))?;
+    write_ready_file_atomic(ready_file, &format!("pid={pid}\n"))?;
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let sample = loop {
-        let _ = subscriber.update_connections();
-        match subscriber.receive() {
-            Ok(Some(sample)) => break sample,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    return Err("bitflip-sub timed out waiting for SHM sample".to_owned());
-                }
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(err) => return Err(format!("bitflip-sub receive failed: {err}")),
+    let frame = match receive_v0_sample(&subscriber, timeout, "bitflip-sub") {
+        Ok(frame) => frame,
+        Err(err) => {
+            let _ = write_ready_file_atomic(done_file, &format!("pid={pid}\n"));
+            return Err(err);
         }
     };
 
-    let header = *sample.header();
-    if header.version != 0
-        || header.reserved != [0_u8; 7]
-        || header.alignment != 1
-        || header.payload_offset != header.metadata_len
-    {
-        drop(sample);
-        let _ = write_marker_atomic(done_file, &format!("pid={pid}\n"));
-        return Err(format!("bitflip-sub invalid v0 header: {header:?}"));
-    }
-
     let expected_stamp = e2e_stamp_for_nonce(nonce)?;
-    let rx_bytes = sample.payload().len();
+    let rx_bytes = frame.payload.len();
     let admission = admit_protected_publish_frame(
         &route,
         expected_uuid,
         expected_stamp,
-        sample.metadata(),
-        sample.payload(),
+        &frame.metadata,
+        &frame.payload,
     );
-    drop(sample);
 
     let (delivered, refusal) = match admission {
         Err(ProtectedAdmissionError::E2eVerify(code)) if code == UStatusCode::DATA_LOSS => {
@@ -2128,7 +1636,7 @@ fn worker_bitflip_sub(args: &[String]) -> Result<(), String> {
     );
     let _ = std::io::stdout().flush();
 
-    write_marker_atomic(done_file, &format!("pid={pid}\n"))?;
+    write_ready_file_atomic(done_file, &format!("pid={pid}\n"))?;
     Ok(())
 }
 

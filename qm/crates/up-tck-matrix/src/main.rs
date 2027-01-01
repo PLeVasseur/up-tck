@@ -192,6 +192,9 @@ fn main() -> ExitCode {
             "{}",
             board.render_with_ipc_smoke(format, ipc_report.as_ref())
         );
+        if !unwired_board && board.summary().fail > 0 {
+            return ExitCode::FAILURE;
+        }
     } else if let Some(report) = ipc_report.as_ref() {
         print!("{}", render_ipc_smoke_only(report, format));
     }
