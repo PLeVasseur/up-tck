@@ -6,18 +6,20 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use up_tck_matrix::black_channel_iceoryx2_zenoh_probe::run_internal_black_channel_worker;
 use up_tck_matrix::evaluator::{CapabilityBoard, LiveMatrixAdapter, UnwiredAdapter};
-use up_tck_matrix::iceoryx2_protobuf_probe::run_internal_shm_protobuf_worker;
 use up_tck_matrix::ipc_smoke::{run_internal_ipc_fixture, run_live_streamer_ipc_smoke};
-use up_tck_matrix::render::{BoardFormat, render_ipc_smoke_only};
+use up_tck_matrix::model::RowStatus;
+use up_tck_matrix::render::{BoardFormat, render_ipc_smoke_only, render_scenario_result};
+use up_tck_matrix::roles::run_internal_scenario_worker;
+use up_tck_matrix::runner::run_scenario_file;
 
 fn usage() -> &'static str {
-    "Usage: up-tck-matrix [--board] [--unwired] [--ipc-smoke [PATH] | ipc-smoke] [--streamer-bin <PATH>] [--format <markdown|json> | --json]\n\
+    "Usage: up-tck-matrix [--board] [--unwired] [--scenario <PATH>] [--ipc-smoke [PATH] | ipc-smoke] [--streamer-bin <PATH>] [--format <markdown|json> | --json]\n\
      \n\
      Options:\n\
-       --board                   Evaluate wired matrix rows (live M03 and M08 multi-process probes; remaining rows NOT_RUN) and print the 16-row board\n\
-       --unwired                 With --board, skip live probes and print the 0/16 PASS unwired board (zero child spawns)\n\
+       --board                   Evaluate built-in declarative scenarios and print the 16-row board\n\
+       --unwired                 With --board, skip live scenarios and print the 0/16 PASS unwired board (zero child spawns)\n\
+       --scenario <PATH>         Run a single declarative scenario JSON file against its matching catalog row\n\
        --ipc-smoke [PATH]        Run live spawned up-streamer Unix IPC smoke + spawned-child break-test (LOCAL_IPC_ONLY)\n\
        ipc-smoke                 Subcommand alias for --ipc-smoke\n\
        --streamer-bin <PATH>     Explicit path to compiled up-streamer binary (overrides UP_STREAMER_BIN)\n\
@@ -55,34 +57,17 @@ fn main() -> ExitCode {
         };
     }
 
-    // Hidden internal child-process worker mode used by `iceoryx2_protobuf_probe` so publisher
-    // and subscriber run in distinct OS processes across POSIX shared memory.
-    if raw_args.first().map(String::as_str) == Some("--internal-shm-protobuf-worker") {
-        let Some(mode) = raw_args.get(1) else {
-            eprintln!("up-tck-matrix: missing mode for --internal-shm-protobuf-worker");
+    // Hidden internal child-process worker mode used by the scenario runner so
+    // safety endpoints and untrusted QM relays execute in distinct OS processes.
+    if raw_args.first().map(String::as_str) == Some("--internal-scenario-worker") {
+        let Some(role) = raw_args.get(1) else {
+            eprintln!("up-tck-matrix: missing role for --internal-scenario-worker");
             return ExitCode::from(2);
         };
-        return match run_internal_shm_protobuf_worker(mode, &raw_args[2..]) {
+        return match run_internal_scenario_worker(role, &raw_args[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("up-tck-matrix shm-protobuf worker error: {err}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-
-    // Hidden internal child-process worker mode used by `black_channel_iceoryx2_zenoh_probe`
-    // so safety-sender, qm-relay-a, qm-relay-b, and safety-receiver run as four distinct OS
-    // processes across iceoryx2 SHM and Zenoh TCP.
-    if raw_args.first().map(String::as_str) == Some("--internal-black-channel-worker") {
-        let Some(mode) = raw_args.get(1) else {
-            eprintln!("up-tck-matrix: missing mode for --internal-black-channel-worker");
-            return ExitCode::from(2);
-        };
-        return match run_internal_black_channel_worker(mode, &raw_args[2..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("up-tck-matrix black-channel worker error: {err}");
+                eprintln!("up-tck-matrix scenario worker error: {err}");
                 ExitCode::FAILURE
             }
         };
@@ -90,6 +75,7 @@ fn main() -> ExitCode {
 
     let mut show_board = false;
     let mut unwired_board = false;
+    let mut scenario_path: Option<PathBuf> = None;
     let mut run_ipc_smoke = false;
     let mut streamer_bin: Option<PathBuf> = None;
     let mut format = BoardFormat::Markdown;
@@ -107,6 +93,13 @@ fn main() -> ExitCode {
             "--unwired" => {
                 unwired_board = true;
             }
+            "--scenario" => match args.next() {
+                Some(path) => scenario_path = Some(PathBuf::from(path)),
+                None => {
+                    eprintln!("up-tck-matrix: missing value for --scenario");
+                    return ExitCode::from(2);
+                }
+            },
             "--ipc-smoke" | "ipc-smoke" => {
                 run_ipc_smoke = true;
                 if args
@@ -149,6 +142,8 @@ fn main() -> ExitCode {
                             return ExitCode::from(2);
                         }
                     }
+                } else if let Some(val) = other.strip_prefix("--scenario=") {
+                    scenario_path = Some(PathBuf::from(val));
                 } else if let Some(val) = other.strip_prefix("--ipc-smoke=") {
                     run_ipc_smoke = true;
                     streamer_bin = Some(PathBuf::from(val));
@@ -162,8 +157,33 @@ fn main() -> ExitCode {
         }
     }
 
+    if let Some(path) = scenario_path {
+        if show_board || unwired_board || run_ipc_smoke || streamer_bin.is_some() {
+            eprintln!(
+                "up-tck-matrix: --scenario cannot be combined with --board, --unwired, --ipc-smoke, or --streamer-bin"
+            );
+            return ExitCode::from(2);
+        }
+        return match run_scenario_file(&path) {
+            Ok((scenario, result)) => {
+                print!("{}", render_scenario_result(&scenario, &result, format));
+                if matches!(result.status, RowStatus::Pass { .. }) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("up-tck-matrix: scenario error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if !show_board && !run_ipc_smoke {
-        eprintln!("up-tck-matrix: specify --board and/or --ipc-smoke (use --help for usage)");
+        eprintln!(
+            "up-tck-matrix: specify --board, --scenario <PATH>, and/or --ipc-smoke (use --help for usage)"
+        );
         return ExitCode::from(2);
     }
 

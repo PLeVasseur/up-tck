@@ -1,0 +1,45 @@
+{
+  "name": "black-channel-iceoryx2-zenoh",
+  "row_id": "M08",
+  "topology": "black_channel_four_process",
+  "wire": "protobuf",
+  "ingress_transport": "iceoryx2",
+  "bridge_transport": "zenoh",
+  "egress_transport": "iceoryx2",
+  "relay_a_authority": "qm.relay.a",
+  "relay_b_authority": "qm.relay.b",
+  "verify_outer_metadata_equality": true,
+  "route": {
+    "authority": "veh.tck",
+    "type_id": "0x10AB",
+    "instance_id": 1,
+    "major_version": 1,
+    "resource_id": "0x8001",
+    "ttl_ms": 30000,
+    "protected_encoding_id": "0xF102"
+  },
+  "subcases": [
+    {
+      "id": "black_channel_iceoryx2_zenoh_roundtrip",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-black-channel-e2e",
+      "declared_hops": [
+        {
+          "hop_id": "safety_sender_to_ingress_shm",
+          "declared_copies": 1
+        },
+        {
+          "hop_id": "qm_relay_b_to_egress_shm",
+          "declared_copies": 1
+        }
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "kind": "bit_flip",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-black-channel-e2e"
+    }
+  ]
+}

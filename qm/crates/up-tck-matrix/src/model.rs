@@ -422,14 +422,19 @@ pub struct HopCopyCount {
     pub declared_copies: u32,
 }
 
-/// Observed protected frame bytes captured at the first SHM egress and the
-/// last SHM ingress across a cross-domain Black-Channel path (`M08..M10`).
+/// Observed protected frame bytes and outer `UAttributes` metadata captured at
+/// the first SHM egress and the last SHM ingress across a cross-domain
+/// Black-Channel path (`M08..M10`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlackChannelFrameEvidence {
     /// Observed protected frame bytes leaving the first safety SHM leg.
     pub first_shm_egress_bytes: Vec<u8>,
     /// Observed protected frame bytes entering the last safety SHM leg.
     pub last_shm_ingress_bytes: Vec<u8>,
+    /// Observed outer `UAttributes` metadata bytes leaving the first safety SHM leg.
+    pub first_outer_metadata_bytes: Vec<u8>,
+    /// Observed outer `UAttributes` metadata bytes entering the last safety SHM leg.
+    pub last_outer_metadata_bytes: Vec<u8>,
 }
 
 /// Observed post-abort SHM slot readback and sender counter progression for

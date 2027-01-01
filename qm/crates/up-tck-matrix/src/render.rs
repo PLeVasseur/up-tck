@@ -20,6 +20,7 @@ use crate::model::{
     BoardSummary, CopyExpectation, MatrixRowResult, RowStatus, STANDING_DISCLOSURE_ITEMS,
     STANDING_DISCLOSURES, VerificationStatus,
 };
+use crate::scenario::ScenarioConfig;
 
 /// Output format for the `up-tck-matrix` CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +114,22 @@ struct IpcSmokeOnlyJson<'a> {
     ipc_smoke_runtime: IpcSmokeRuntimeJson<'a>,
 }
 
+#[derive(Serialize)]
+struct ScenarioMetaJson<'a> {
+    name: &'a str,
+    row_id: &'a str,
+    topology: &'a str,
+    wire: &'a str,
+    verify_outer_metadata_equality: bool,
+}
+
+#[derive(Serialize)]
+struct ScenarioResultJson<'a> {
+    standing_disclosures: &'static [&'static str; 5],
+    scenario: ScenarioMetaJson<'a>,
+    row: RowJson<'a>,
+}
+
 impl CapabilityBoard {
     /// Renders the capability board in Markdown or JSON.
     #[must_use]
@@ -175,34 +192,7 @@ impl CapabilityBoard {
         let _ = writeln!(out, "|---|---|---|---|---|---|---|---|---|---|");
 
         for row in &self.rows {
-            let planned: Vec<&str> = row.spec.planned_tools.iter().map(|t| t.as_str()).collect();
-            let executed: Vec<&str> = row
-                .status
-                .executed_tools()
-                .iter()
-                .map(|t| t.as_str())
-                .collect();
-            let executed_cell = if executed.is_empty() {
-                "none".to_owned()
-            } else {
-                executed.join(", ")
-            };
-            let verification = verification_cell(row);
-            let detail = status_detail(&row.status);
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
-                row.spec.id,
-                escape_md_cell(row.spec.path),
-                escape_md_cell(row.spec.wire_and_safety_mode),
-                escape_md_cell(row.spec.copy_assertion_summary),
-                escape_md_cell(row.spec.planted_fault_summary),
-                escape_md_cell(&planned.join(", ")),
-                escape_md_cell(&executed_cell),
-                row.status.label(),
-                escape_md_cell(&verification),
-                escape_md_cell(&detail),
-            );
+            write_markdown_row(&mut out, row);
         }
         out
     }
@@ -235,6 +225,92 @@ impl CapabilityBoard {
         rendered.push('\n');
         rendered
     }
+}
+
+/// Renders a single evaluated declarative scenario result (for `--scenario <PATH>`)
+/// in Markdown or deterministic RFC 8259 JSON.
+#[must_use]
+pub fn render_scenario_result(
+    scenario: &ScenarioConfig,
+    row: &MatrixRowResult,
+    format: BoardFormat,
+) -> String {
+    match format {
+        BoardFormat::Markdown => {
+            let mut out = String::new();
+            let _ = writeln!(out, "> {STANDING_DISCLOSURES}");
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "# up-tck Scenario Result: {} ({})",
+                scenario.name, row.spec.id
+            );
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "Topology: `{}` · Wire: `{}` · Outer Metadata Equality: `{}`",
+                scenario.topology.as_str(),
+                scenario.wire.as_str(),
+                scenario.verify_outer_metadata_equality,
+            );
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "| Row | Path | Wire + Safety Mode | Copy Assertion (Probe-Declared) | Planted-Fault Break-Test | Planned Tools | Executed Tools | Compatibility | Verification | Detail |"
+            );
+            let _ = writeln!(out, "|---|---|---|---|---|---|---|---|---|---|");
+            write_markdown_row(&mut out, row);
+            out
+        }
+        BoardFormat::Json => {
+            let payload = ScenarioResultJson {
+                standing_disclosures: &STANDING_DISCLOSURE_ITEMS,
+                scenario: ScenarioMetaJson {
+                    name: &scenario.name,
+                    row_id: &scenario.row_id,
+                    topology: scenario.topology.as_str(),
+                    wire: scenario.wire.as_str(),
+                    verify_outer_metadata_equality: scenario.verify_outer_metadata_equality,
+                },
+                row: row_to_json(row),
+            };
+            let mut rendered =
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned());
+            rendered.push('\n');
+            rendered
+        }
+    }
+}
+
+fn write_markdown_row(out: &mut String, row: &MatrixRowResult) {
+    let planned: Vec<&str> = row.spec.planned_tools.iter().map(|t| t.as_str()).collect();
+    let executed: Vec<&str> = row
+        .status
+        .executed_tools()
+        .iter()
+        .map(|t| t.as_str())
+        .collect();
+    let executed_cell = if executed.is_empty() {
+        "none".to_owned()
+    } else {
+        executed.join(", ")
+    };
+    let verification = verification_cell(row);
+    let detail = status_detail(&row.status);
+    let _ = writeln!(
+        out,
+        "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+        row.spec.id,
+        escape_md_cell(row.spec.path),
+        escape_md_cell(row.spec.wire_and_safety_mode),
+        escape_md_cell(row.spec.copy_assertion_summary),
+        escape_md_cell(row.spec.planted_fault_summary),
+        escape_md_cell(&planned.join(", ")),
+        escape_md_cell(&executed_cell),
+        row.status.label(),
+        escape_md_cell(&verification),
+        escape_md_cell(&detail),
+    );
 }
 
 /// Renders a standalone `LOCAL_IPC_ONLY` live streamer IPC smoke report

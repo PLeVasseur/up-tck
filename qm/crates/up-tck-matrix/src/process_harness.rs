@@ -9,7 +9,7 @@
 //! executable binary resolution (`resolve_self_matrix_binary`), atomic
 //! ready-file synchronization, and CLI flag/hex parsing helpers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::env;
 use std::fmt;
 use std::fs::{self, DirBuilder};
@@ -268,39 +268,6 @@ impl Drop for ChildKillGuard {
         self.kill_and_reap();
         let _ = self.join_readers();
     }
-}
-
-/// Waits for a pair of distinct spawned child processes under one shared
-/// deadline, killing the peer immediately if the first child fails or times out.
-pub(crate) fn wait_pair_bounded(
-    mut first: ChildKillGuard,
-    mut second: ChildKillGuard,
-    timeout: Duration,
-) -> Result<(BoundedChildOutput, BoundedChildOutput), String> {
-    let deadline = Instant::now() + timeout;
-    let first_pid = first.pid();
-    let second_pid = second.pid();
-    let harness_pid = std::process::id();
-    if first_pid == second_pid || first_pid == harness_pid || second_pid == harness_pid {
-        first.kill_and_reap();
-        second.kill_and_reap();
-        return Err(format!(
-            "distinct OS PID invariant violated: harness={harness_pid}, first={first_pid}, second={second_pid}"
-        ));
-    }
-
-    let first_out = match first.wait_bounded(deadline.saturating_duration_since(Instant::now())) {
-        Ok(out) => out,
-        Err(err) => {
-            second.kill_and_reap();
-            return Err(format!("first worker wait failed: {err}"));
-        }
-    };
-    let second_out = second
-        .wait_bounded(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|err| format!("second worker wait failed: {err}"))?;
-
-    Ok((first_out, second_out))
 }
 
 /// Waits for a cohort of distinct spawned child processes under one shared
@@ -606,34 +573,6 @@ const fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-/// Parses a `PREFIX k1=v1 k2=v2 ...` worker stdout line into a deterministic key-value map.
-pub(crate) fn parse_kv_line(
-    stdout: &str,
-    prefix: &str,
-) -> Result<BTreeMap<String, String>, String> {
-    let line = stdout
-        .lines()
-        .find(|line| line.starts_with(prefix))
-        .ok_or_else(|| format!("missing '{prefix}' line in worker output"))?;
-    let mut map = BTreeMap::new();
-    for token in line.split_whitespace().skip(1) {
-        if let Some((k, v)) = token.split_once('=') {
-            map.insert(k.to_owned(), v.to_owned());
-        }
-    }
-    Ok(map)
-}
-
-/// Fetches a required key from a parsed worker key-value map.
-pub(crate) fn require_kv<'a>(
-    map: &'a BTreeMap<String, String>,
-    key: &str,
-) -> Result<&'a str, String> {
-    map.get(key)
-        .map(String::as_str)
-        .ok_or_else(|| format!("missing key '{key}' in worker output"))
-}
-
 /// Looks up an optional `--flag <value>` pair in `args`, failing if `--flag` has no value.
 pub(crate) fn parse_opt_flag_value<'a>(
     args: &'a [String],
@@ -655,55 +594,6 @@ pub(crate) fn parse_opt_flag_value<'a>(
 /// Looks up a required `--flag <value>` pair in `args`.
 pub(crate) fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Result<&'a str, String> {
     parse_opt_flag_value(args, flag)?.ok_or_else(|| format!("missing required flag {flag}"))
-}
-
-/// Returns `true` if `flag` appears as a standalone CLI token in `args`.
-pub(crate) fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|arg| arg == flag)
-}
-
-pub(crate) fn parse_u64_hex_flag(args: &[String], flag: &str) -> Result<u64, String> {
-    let raw = parse_flag_value(args, flag)?;
-    u64::from_str_radix(raw, 16).map_err(|err| format!("invalid hex u64 for {flag}: {err}"))
-}
-
-pub(crate) fn parse_u16_hex_flag(args: &[String], flag: &str) -> Result<u16, String> {
-    let raw = parse_flag_value(args, flag)?;
-    u16::from_str_radix(raw, 16).map_err(|err| format!("invalid hex u16 for {flag}: {err}"))
-}
-
-pub(crate) fn parse_opt_u16_hex_flag(args: &[String], flag: &str) -> Result<Option<u16>, String> {
-    parse_opt_flag_value(args, flag)?
-        .map(|raw| {
-            u16::from_str_radix(raw, 16).map_err(|err| format!("invalid hex u16 for {flag}: {err}"))
-        })
-        .transpose()
-}
-
-pub(crate) fn parse_opt_u32_hex_flag(args: &[String], flag: &str) -> Result<Option<u32>, String> {
-    parse_opt_flag_value(args, flag)?
-        .map(|raw| {
-            u32::from_str_radix(raw, 16).map_err(|err| format!("invalid hex u32 for {flag}: {err}"))
-        })
-        .transpose()
-}
-
-pub(crate) fn parse_opt_u8_dec_flag(args: &[String], flag: &str) -> Result<Option<u8>, String> {
-    parse_opt_flag_value(args, flag)?
-        .map(|raw| {
-            raw.parse::<u8>()
-                .map_err(|err| format!("invalid u8 for {flag}: {err}"))
-        })
-        .transpose()
-}
-
-pub(crate) fn parse_u64_dec_flag(args: &[String], flag: &str, default: u64) -> Result<u64, String> {
-    match parse_opt_flag_value(args, flag)? {
-        Some(raw) => raw
-            .parse::<u64>()
-            .map_err(|err| format!("invalid u64 for {flag}: {err}")),
-        None => Ok(default),
-    }
 }
 
 #[cfg(test)]
@@ -746,18 +636,9 @@ mod tests {
         let args = vec![
             "--alpha".to_owned(),
             "hello".to_owned(),
-            "--hex".to_owned(),
-            "1a2b".to_owned(),
             "--dangling".to_owned(),
         ];
         assert_eq!(parse_flag_value(&args, "--alpha").expect("alpha"), "hello");
-        assert_eq!(
-            parse_opt_u16_hex_flag(&args, "--hex").expect("hex"),
-            Some(0x1a2b)
-        );
-        assert_eq!(parse_u16_hex_flag(&args, "--hex").expect("u16 hex"), 0x1a2b);
-        assert!(has_flag(&args, "--dangling"));
-        assert!(!has_flag(&args, "--absent"));
         assert!(parse_flag_value(&args, "--missing").is_err());
         assert!(parse_opt_flag_value(&args, "--dangling").is_err());
     }

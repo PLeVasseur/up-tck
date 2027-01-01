@@ -35,24 +35,23 @@ impl ProbeAdapter for UnwiredAdapter {
     }
 }
 
-/// Live matrix adapter executing wired rows (`M03` via two-process `iceoryx2`
-/// Protobuf Plain/E2E probe and `M08` via four-process cross-domain
-/// `iceoryx2 -> QM Streamer -> zenoh -> QM Streamer -> iceoryx2` Black-Channel
-/// probe) and honestly reporting `NotRun` for all unwired rows
-/// (`M01..M02`, `M04..M07`, `M09..M16`).
+/// Live matrix adapter dispatching wired rows declaratively through the
+/// built-in scenario registry (`scenario::builtin_scenario_for_row` ->
+/// `runner::run_scenario`) and honestly reporting `NotRun` for all unwired
+/// rows.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LiveMatrixAdapter;
 
 impl ProbeAdapter for LiveMatrixAdapter {
     fn run_row(&self, spec: &MatrixRowSpec) -> ProbeOutcome {
-        match spec.id {
-            "M03" => crate::iceoryx2_protobuf_probe::run_iceoryx2_protobuf_probe(spec),
-            "M08" => {
-                crate::black_channel_iceoryx2_zenoh_probe::run_black_channel_iceoryx2_zenoh_probe(
-                    spec,
-                )
-            }
-            _ => ProbeOutcome::NotRun {
+        match crate::scenario::builtin_scenario_for_row(spec.id) {
+            Some(Ok(scenario)) => crate::runner::run_scenario(spec, &scenario),
+            Some(Err(_)) => ProbeOutcome::Executed(ProbeEvidence {
+                subcases: Vec::new(),
+                planted_fault_checks: Vec::new(),
+                executed_tools: Vec::new(),
+            }),
+            None => ProbeOutcome::NotRun {
                 reason: spec.unwired_not_run_reason.to_owned(),
             },
         }
@@ -553,7 +552,8 @@ fn score_positive_subcase(
         &obs.declared_hop_copies,
     )?;
 
-    // Require cross-domain Black-Channel first SHM egress vs last SHM ingress frame comparison.
+    // Require cross-domain Black-Channel first SHM egress vs last SHM ingress
+    // payload AND outer UAttributes metadata byte equality.
     if require_black_channel_frame_match {
         let Some(bc) = obs.black_channel_frames.as_ref() else {
             return Err(FailReason::BlackChannelFrameMissingOrMismatch {
@@ -578,6 +578,26 @@ fn score_positive_subcase(
                     "first SHM egress ({} bytes) does not match last SHM ingress ({} bytes)",
                     bc.first_shm_egress_bytes.len(),
                     bc.last_shm_ingress_bytes.len()
+                ),
+            });
+        }
+        if bc.first_outer_metadata_bytes.is_empty() || bc.last_outer_metadata_bytes.is_empty() {
+            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                detail: format!(
+                    "black_channel_frames outer metadata slices must be non-empty (first_outer_metadata_len={}, last_outer_metadata_len={})",
+                    bc.first_outer_metadata_bytes.len(),
+                    bc.last_outer_metadata_bytes.len()
+                ),
+            });
+        }
+        if bc.first_outer_metadata_bytes != bc.last_outer_metadata_bytes {
+            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                detail: format!(
+                    "first outer metadata ({} bytes) does not match last outer metadata ({} bytes)",
+                    bc.first_outer_metadata_bytes.len(),
+                    bc.last_outer_metadata_bytes.len()
                 ),
             });
         }
@@ -795,9 +815,12 @@ mod tests {
                     .collect();
                 let black_channel_frames = if require_black_channel_frame_match {
                     let frame = format!("e2e-protected-frame-for-{}", spec.id).into_bytes();
+                    let meta = format!("outer-attributes-meta-for-{}", spec.id).into_bytes();
                     Some(BlackChannelFrameEvidence {
                         first_shm_egress_bytes: frame.clone(),
                         last_shm_ingress_bytes: frame,
+                        first_outer_metadata_bytes: meta.clone(),
+                        last_outer_metadata_bytes: meta,
                     })
                 } else {
                     None
@@ -1491,6 +1514,8 @@ mod tests {
             empty.subcases[0].black_channel_frames = Some(BlackChannelFrameEvidence {
                 first_shm_egress_bytes: Vec::new(),
                 last_shm_ingress_bytes: Vec::new(),
+                first_outer_metadata_bytes: Vec::new(),
+                last_outer_metadata_bytes: Vec::new(),
             });
             let res_empty = evaluate_row(spec.clone(), ProbeOutcome::Executed(empty));
             assert!(
@@ -1504,7 +1529,7 @@ mod tests {
                 "{bc_id} must fail when black_channel_frames slices are empty"
             );
 
-            // 3. Mutated frame across QM/network hop fails.
+            // 3. Mutated payload frame across QM/network hop fails.
             let mut mutated = passing_evidence_for(&spec);
             let bc = mutated.subcases[0]
                 .black_channel_frames
@@ -1521,6 +1546,44 @@ mod tests {
                     }
                 ),
                 "{bc_id} must fail when first SHM egress differs from last SHM ingress"
+            );
+
+            // 4. Empty or mutated outer UAttributes metadata across QM/network hop fails.
+            let mut mutated_meta = passing_evidence_for(&spec);
+            let bc_meta = mutated_meta.subcases[0]
+                .black_channel_frames
+                .as_mut()
+                .expect("black_channel_frames");
+            bc_meta.last_outer_metadata_bytes[0] ^= 0x01;
+            let res_mutated_meta = evaluate_row(spec.clone(), ProbeOutcome::Executed(mutated_meta));
+            assert!(
+                matches!(
+                    res_mutated_meta.status,
+                    RowStatus::Fail {
+                        reason: FailReason::BlackChannelFrameMissingOrMismatch { .. },
+                        ..
+                    }
+                ),
+                "{bc_id} must fail when first outer metadata differs from last outer metadata"
+            );
+
+            let mut empty_meta = passing_evidence_for(&spec);
+            let bc_empty_meta = empty_meta.subcases[0]
+                .black_channel_frames
+                .as_mut()
+                .expect("black_channel_frames");
+            bc_empty_meta.first_outer_metadata_bytes.clear();
+            bc_empty_meta.last_outer_metadata_bytes.clear();
+            let res_empty_meta = evaluate_row(spec.clone(), ProbeOutcome::Executed(empty_meta));
+            assert!(
+                matches!(
+                    res_empty_meta.status,
+                    RowStatus::Fail {
+                        reason: FailReason::BlackChannelFrameMissingOrMismatch { .. },
+                        ..
+                    }
+                ),
+                "{bc_id} must fail when outer metadata slices are empty"
             );
         }
     }
