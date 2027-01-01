@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Standalone Edition 2024 QM workspace for up-tck (zero external deps in Day-1 bootstrap).
+[workspace]
+members = ["crates/up-tck-agent", "crates/up-tck-matrix"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+
+[profile.release]
+overflow-checks = true
+panic = "abort"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+dead_code = "deny"
+unreachable_pub = "deny"
+missing_debug_implementations = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+ignore_without_reason = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"

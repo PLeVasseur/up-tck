@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Workspace-wide Clippy configuration for Edition 2024 `qm/` crates in `up-tck`.
+# Keep a single workspace clippy.toml here (no shadow configs inside member crates).
+
+avoid-breaking-exported-api = false
+pass-by-value-size-limit = 128
+too-many-arguments-threshold = 6
+max-fn-params-bools = 1
+max-struct-bools = 2
+large-error-threshold = 128
+enum-variant-size-threshold = 128
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+disallowed-types = [
+  { path = "std::collections::HashMap", reason = "use std::collections::BTreeMap for deterministic JSON and matrix ordering", replacement = "std::collections::BTreeMap" },
+  { path = "std::collections::HashSet", reason = "use std::collections::BTreeSet for deterministic ordering", replacement = "std::collections::BTreeSet" },
+]
