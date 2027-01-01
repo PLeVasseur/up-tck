@@ -46,12 +46,12 @@ impl RowCategory {
     }
 }
 
-/// Verification tool backing a matrix row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Verification tool backing a matrix row (`ORC-07` / `ORC-10` accurate mapping).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VerificationTool {
-    /// Lean 4 single attested `up-spec-oracle` DRT.
-    Oracle,
-    /// Stateright bounded protocol model checking.
+    /// Static offline wire and protocol golden vectors (spec-exported and upstream/OASIS).
+    StaticVectors,
+    /// Stateright bounded model checking for distributed, replay, retry, and subscription protocols.
     Stateright,
     /// Miri borrow and provenance checking.
     Miri,
@@ -59,10 +59,12 @@ pub enum VerificationTool {
     Loom,
     /// Kani bounded model checking.
     Kani,
-    /// Charon/Aeneas Speed-2 functional verification.
+    /// Charon/Aeneas Speed-2 functional verification of frozen leaf safety kernels.
     Aeneas,
     /// 5-ISA bare-metal ELF static scan and QEMU emulation.
     ElfQemu,
+    /// Independent multi-process (`2-Proc`) live execution across OS PID boundaries.
+    TwoProc,
 }
 
 impl VerificationTool {
@@ -70,13 +72,14 @@ impl VerificationTool {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Oracle => "Oracle",
+            Self::StaticVectors => "StaticVectors",
             Self::Stateright => "Stateright",
             Self::Miri => "Miri",
             Self::Loom => "Loom",
             Self::Kani => "Kani",
             Self::Aeneas => "Aeneas",
-            Self::ElfQemu => "ELF/QEMU",
+            Self::ElfQemu => "ELF-QEMU",
+            Self::TwoProc => "2-Proc",
         }
     }
 }
@@ -84,13 +87,15 @@ impl VerificationTool {
 /// Explicit copy-count or negative-refusal budget enforced by the evaluator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyExpectation {
-    /// Strictly zero payload copies permitted (`observed_copies == 0`).
+    /// Positive delivery row: strictly zero payload copies permitted (`observed_copies == 0`).
     ZeroCopy,
-    /// At most `max_copies` copies permitted (e.g. 1-write bounded slot or 1 opaque SHM copy).
+    /// Positive delivery row: exact copy count required (e.g. `M06` 1 opaque copy on `iceoryx2 0.11`).
+    ExactCopies { expected_copies: u32 },
+    /// Positive delivery row: at most `max_copies` copies permitted.
     MaxCopies { max_copies: u32 },
-    /// Negative refusal: zero egress bytes and zero copies permitted.
+    /// Negative refusal row: zero egress bytes, zero deliveries, and zero copies permitted.
     ZeroEgressBytes,
-    /// Negative refusal: zero deliveries permitted.
+    /// Negative refusal row: zero deliveries permitted.
     ZeroDelivery,
 }
 
@@ -100,15 +105,27 @@ impl CopyExpectation {
     pub const fn rule_kind(self) -> &'static str {
         match self {
             Self::ZeroCopy => "zero_copy",
+            Self::ExactCopies { .. } => "exact_copies",
             Self::MaxCopies { .. } => "max_copies",
             Self::ZeroEgressBytes => "zero_egress_bytes",
             Self::ZeroDelivery => "zero_delivery",
         }
     }
+
+    /// Returns `true` when this expectation belongs to a positive delivery row
+    /// requiring `observed_deliveries >= 1`, `observed_sent == observed_deliveries`,
+    /// and non-zero observed bytes.
+    #[must_use]
+    pub const fn requires_positive_delivery(self) -> bool {
+        matches!(
+            self,
+            Self::ZeroCopy | Self::ExactCopies { .. } | Self::MaxCopies { .. }
+        )
+    }
 }
 
 /// Typed planted-fault injection hooks required to prevent self-deception.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FaultInjectionKind {
     /// Truncate native extent or mismatch ABI fingerprint/alignment.
     ExtentOrAbiMismatch,
@@ -212,13 +229,15 @@ pub struct ProbeEvidence {
     pub positive_passed: bool,
     /// Positive check diagnostic detail.
     pub positive_detail: String,
-    /// Planted-fault break-test observations (must cover `spec.required_faults`).
+    /// Planted-fault break-test observations (must cover `spec.required_faults` with no duplicates).
     pub planted_fault_checks: Vec<FaultCheckEvidence>,
     /// Observed payload copy count across the asserted hop/leg.
     pub observed_copies: u32,
-    /// Observed bytes sent on an egress leg (used by negative refusal rows like `M12`).
+    /// Observed bytes transferred/delivered on the asserted leg (`>= 1` on positive rows, `0` on `M12`).
     pub observed_egress_bytes: usize,
-    /// Observed message deliveries (used by negative drop rows like `M13`).
+    /// Number of input frames sent during the probe (`>= 1` on every executed row).
+    pub observed_sent: u32,
+    /// Observed message deliveries (`>= 1` and equal to `observed_sent` on positive rows; `0` on negative rows).
     pub observed_deliveries: u32,
 }
 
@@ -227,7 +246,7 @@ pub struct ProbeEvidence {
 pub enum ProbeOutcome {
     /// Probe did not execute (e.g. backend crate not wired yet). Never becomes `Pass`.
     NotRun { reason: String },
-    /// Probe executed and produced concrete positive, fault-break, and copy evidence.
+    /// Probe executed and produced concrete positive, fault-break, delivery, and copy evidence.
     Executed(ProbeEvidence),
 }
 
@@ -236,6 +255,16 @@ pub enum ProbeOutcome {
 pub enum FailReason {
     /// Positive execution check failed.
     PositiveCheckFailed { detail: String },
+    /// Executed probe reported zero sent frames.
+    ZeroSentAttempted,
+    /// Positive delivery row reported zero deliveries (AST-03 fail-closed guard).
+    ZeroDeliveriesOnPositiveRow,
+    /// Positive delivery row reported `sent != delivered`.
+    DeliveryCountMismatch { sent: u32, delivered: u32 },
+    /// Positive delivery row reported zero transferred/delivered bytes.
+    ZeroBytesOnPositiveRow,
+    /// Probe reported duplicate planted-fault records for the same fault hook.
+    DuplicateFaultHookRecord { fault: FaultInjectionKind },
     /// Planted-fault break-test silently passed instead of failing (automatic demotion).
     FalseGreenDetected {
         fault: FaultInjectionKind,
@@ -243,11 +272,13 @@ pub enum FailReason {
     },
     /// Observed copy count exceeded the row's copy/zero-copy budget.
     CopyBudgetExceeded { max_allowed: u32, observed: u32 },
+    /// Observed copy count did not match an exact-copy requirement (e.g. `M06` with 0 copies).
+    CopyCountMismatch { expected: u32, observed: u32 },
     /// One or more required planted-fault hooks were omitted from probe evidence.
     MissingFaultHookCoverage { missing: Vec<FaultInjectionKind> },
     /// Negative refusal row leaked nonzero egress bytes.
     EgressBytesNotZero { observed_bytes: usize },
-    /// Negative drop row delivered one or more messages.
+    /// Negative drop/refusal row delivered one or more messages.
     UnexpectedDelivery { delivered_count: u32 },
 }
 
@@ -255,6 +286,24 @@ impl fmt::Display for FailReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PositiveCheckFailed { detail } => write!(f, "positive check failed: {detail}"),
+            Self::ZeroSentAttempted => {
+                f.write_str("no input frames sent: observed_sent must be >= 1")
+            }
+            Self::ZeroDeliveriesOnPositiveRow => f.write_str(
+                "positive delivery row observed 0 deliveries (expected >= 1 verified delivery)",
+            ),
+            Self::DeliveryCountMismatch { sent, delivered } => write!(
+                f,
+                "delivery conservation mismatch: observed sent={sent}, delivered={delivered}"
+            ),
+            Self::ZeroBytesOnPositiveRow => {
+                f.write_str("positive delivery row observed 0 bytes (expected > 0 bytes)")
+            }
+            Self::DuplicateFaultHookRecord { fault } => write!(
+                f,
+                "duplicate planted-fault record for hook '{}'",
+                fault.as_str()
+            ),
             Self::FalseGreenDetected { fault, detail } => write!(
                 f,
                 "FalseGreenDetected: planted fault '{}' was not rejected ({detail})",
@@ -266,6 +315,10 @@ impl fmt::Display for FailReason {
             } => write!(
                 f,
                 "copy budget exceeded: observed {observed} copies, max allowed {max_allowed}"
+            ),
+            Self::CopyCountMismatch { expected, observed } => write!(
+                f,
+                "copy count mismatch: observed {observed} copies, expected exactly {expected}"
             ),
             Self::MissingFaultHookCoverage { missing } => {
                 let names: Vec<&str> = missing.iter().map(|m| m.as_str()).collect();
@@ -290,9 +343,12 @@ impl fmt::Display for FailReason {
 /// Final scored status of a matrix row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowStatus {
-    /// Positive check, all required planted-fault break-tests, and copy/refusal budgets passed.
+    /// Positive check, delivery conservation, all required planted-fault break-tests,
+    /// and copy/refusal budgets passed.
     Pass {
         observed_copies: u32,
+        observed_deliveries: u32,
+        observed_bytes: usize,
         verified_fault_hooks: usize,
     },
     /// Probe failed or was automatically demoted due to `FalseGreenDetected` or budget violation.

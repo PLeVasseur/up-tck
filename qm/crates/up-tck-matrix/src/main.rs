@@ -2,25 +2,43 @@
 
 //! CLI entrypoint for `up-tck-matrix`.
 
+use std::env;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use up_tck_matrix::evaluator::{CapabilityBoard, DayOneUnwiredAdapter};
-use up_tck_matrix::render::BoardFormat;
+use up_tck_matrix::ipc_smoke::run_live_streamer_ipc_smoke;
+use up_tck_matrix::render::{BoardFormat, render_ipc_smoke_only};
 
 fn usage() -> &'static str {
-    "Usage: up-tck-matrix --board [--format <markdown|json> | --json]\n\
+    "Usage: up-tck-matrix [--board] [--ipc-smoke [PATH] | ipc-smoke] [--streamer-bin <PATH>] [--format <markdown|json> | --json]\n\
      \n\
      Options:\n\
-       --board                   Print the 16-row (M01..M16) capability board\n\
+       --board                   Print the 16-row (M01..M16) capability board (0/16 PASS, 16 NOT_RUN)\n\
+       --ipc-smoke [PATH]        Run live spawned up-streamer Unix IPC smoke + planted-bug break-test (LOCAL_IPC_ONLY)\n\
+       ipc-smoke                 Subcommand alias for --ipc-smoke\n\
+       --streamer-bin <PATH>     Explicit path to compiled up-streamer binary (overrides UP_STREAMER_BIN)\n\
        --format <markdown|json>  Output format (default: markdown)\n\
        --json                    Shorthand for --format json\n\
        -h, --help                Print this usage message"
 }
 
+fn parse_format(val: &str) -> Result<BoardFormat, String> {
+    match val {
+        "markdown" => Ok(BoardFormat::Markdown),
+        "json" => Ok(BoardFormat::Json),
+        other => Err(format!(
+            "unknown --format '{other}' (expected markdown or json)"
+        )),
+    }
+}
+
 fn main() -> ExitCode {
     let mut show_board = false;
+    let mut run_ipc_smoke = false;
+    let mut streamer_bin: Option<PathBuf> = None;
     let mut format = BoardFormat::Markdown;
-    let mut args = std::env::args().skip(1);
+    let mut args = env::args().skip(1).peekable();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -31,18 +49,34 @@ fn main() -> ExitCode {
             "--board" => {
                 show_board = true;
             }
+            "--ipc-smoke" | "ipc-smoke" => {
+                run_ipc_smoke = true;
+                if args
+                    .peek()
+                    .is_some_and(|next| !next.starts_with('-') && next != "ipc-smoke")
+                    && let Some(path) = args.next()
+                {
+                    streamer_bin = Some(PathBuf::from(path));
+                }
+            }
+            "--streamer-bin" => match args.next() {
+                Some(path) => streamer_bin = Some(PathBuf::from(path)),
+                None => {
+                    eprintln!("up-tck-matrix: missing value for --streamer-bin");
+                    return ExitCode::from(2);
+                }
+            },
             "--json" => {
                 format = BoardFormat::Json;
             }
-            "--format" => match args.next().as_deref() {
-                Some("markdown") => format = BoardFormat::Markdown,
-                Some("json") => format = BoardFormat::Json,
-                Some(other) => {
-                    eprintln!(
-                        "up-tck-matrix: unknown --format '{other}' (expected markdown or json)"
-                    );
-                    return ExitCode::from(2);
-                }
+            "--format" => match args.next() {
+                Some(val) => match parse_format(&val) {
+                    Ok(parsed) => format = parsed,
+                    Err(msg) => {
+                        eprintln!("up-tck-matrix: {msg}");
+                        return ExitCode::from(2);
+                    }
+                },
                 None => {
                     eprintln!("up-tck-matrix: missing value for --format");
                     return ExitCode::from(2);
@@ -50,16 +84,18 @@ fn main() -> ExitCode {
             },
             other => {
                 if let Some(val) = other.strip_prefix("--format=") {
-                    match val {
-                        "markdown" => format = BoardFormat::Markdown,
-                        "json" => format = BoardFormat::Json,
-                        _ => {
-                            eprintln!(
-                                "up-tck-matrix: unknown --format '{val}' (expected markdown or json)"
-                            );
+                    match parse_format(val) {
+                        Ok(parsed) => format = parsed,
+                        Err(msg) => {
+                            eprintln!("up-tck-matrix: {msg}");
                             return ExitCode::from(2);
                         }
                     }
+                } else if let Some(val) = other.strip_prefix("--ipc-smoke=") {
+                    run_ipc_smoke = true;
+                    streamer_bin = Some(PathBuf::from(val));
+                } else if let Some(val) = other.strip_prefix("--streamer-bin=") {
+                    streamer_bin = Some(PathBuf::from(val));
                 } else {
                     eprintln!("up-tck-matrix: unknown argument '{other}'");
                     return ExitCode::from(2);
@@ -68,12 +104,47 @@ fn main() -> ExitCode {
         }
     }
 
-    if !show_board {
-        eprintln!("up-tck-matrix: specify --board (use --help for usage)");
+    if !show_board && !run_ipc_smoke {
+        eprintln!("up-tck-matrix: specify --board and/or --ipc-smoke (use --help for usage)");
         return ExitCode::from(2);
     }
 
-    let board = CapabilityBoard::evaluate(&DayOneUnwiredAdapter);
-    print!("{}", board.render(format));
+    if streamer_bin.is_some() && !run_ipc_smoke {
+        eprintln!("up-tck-matrix: --streamer-bin requires --ipc-smoke");
+        return ExitCode::from(2);
+    }
+
+    let ipc_report = if run_ipc_smoke {
+        let resolved_path = streamer_bin.or_else(|| {
+            env::var_os("UP_STREAMER_BIN")
+                .filter(|raw| !raw.is_empty())
+                .map(PathBuf::from)
+        });
+        let Some(bin_path) = resolved_path else {
+            eprintln!(
+                "up-tck-matrix: --ipc-smoke requires a compiled up-streamer binary via --ipc-smoke <PATH>, --streamer-bin <PATH>, or UP_STREAMER_BIN"
+            );
+            return ExitCode::from(2);
+        };
+        match run_live_streamer_ipc_smoke(&bin_path) {
+            Ok(report) => Some(report),
+            Err(err) => {
+                eprintln!("up-tck-matrix: IPC_SMOKE FAIL: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    if show_board {
+        let board = CapabilityBoard::evaluate(&DayOneUnwiredAdapter);
+        print!(
+            "{}",
+            board.render_with_ipc_smoke(format, ipc_report.as_ref())
+        );
+    } else if let Some(report) = ipc_report.as_ref() {
+        print!("{}", render_ipc_smoke_only(report, format));
+    }
     ExitCode::SUCCESS
 }

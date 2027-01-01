@@ -7,7 +7,7 @@ use std::process::Command;
 use up_tck_matrix::model::STANDING_DISCLOSURES;
 
 #[test]
-fn cli_board_prints_honest_0_of_16_markdown() {
+fn cli_board_prints_honest_0_of_16_markdown_without_oracle_tags() {
     let bin = env!("CARGO_BIN_EXE_up-tck-matrix");
     let output = Command::new(bin)
         .arg("--board")
@@ -19,6 +19,12 @@ fn cli_board_prints_honest_0_of_16_markdown() {
     assert!(stdout.contains("**0/16 PASS** (0 FAIL, 16 NOT_RUN)"));
     assert_eq!(stdout.matches("| NOT_RUN |").count(), 16);
     assert_eq!(stdout.matches("| PASS |").count(), 0);
+    assert!(
+        !stdout.contains("Oracle"),
+        "bogus Oracle tag must be pruned"
+    );
+    assert!(stdout.contains("StaticVectors"));
+    assert!(stdout.contains("2-Proc"));
     assert!(!stdout.contains('!'));
 }
 
@@ -34,6 +40,9 @@ fn cli_board_json_and_unknown_flag_fail_closed() {
     assert!(stdout.contains("\"pass\": 0, \"fail\": 0, \"not_run\": 16, \"total\": 16"));
     assert!(stdout.contains("\"id\": \"M01\""));
     assert!(stdout.contains("\"id\": \"M16\""));
+    assert!(!stdout.contains("\"Oracle\""));
+    assert!(stdout.contains("\"StaticVectors\""));
+    assert!(stdout.contains("\"2-Proc\""));
 
     let bad = Command::new(bin)
         .arg("--bogus")
