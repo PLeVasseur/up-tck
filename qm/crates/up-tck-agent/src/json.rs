@@ -564,7 +564,7 @@ mod tests {
 
     #[test]
     fn decoder_separates_exact_1mib_object_followed_immediately_by_second_object() {
-        // AST-09 regression: 1,048,575 bytes pending + "}{}" MUST yield both valid frames!
+        // Regression: 1,048,575 bytes pending + "}{}" must yield both valid frames.
         let prefix = b"{\"k\":\"";
         let suffix = b"\"}";
         let filler_len = MAX_FRAME_BYTES - prefix.len() - suffix.len();

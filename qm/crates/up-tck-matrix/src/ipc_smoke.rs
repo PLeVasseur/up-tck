@@ -6,7 +6,7 @@
 //!
 //! Scope disclosure: this runner verifies `LOCAL_IPC_ONLY` opaque frame
 //! forwarding across Unix domain sockets. It makes zero safety, zero-copy,
-//! or SHM claims and leaves `M01..M16` untouched at `0/16 PASS` (`16 NOT_RUN`).
+//! or SHM claims and does not alter `M01..M16` matrix scoring.
 
 use std::env;
 use std::error::Error;
@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Standing scope badge for live Unix-socket IPC smoke receipts (`AST-02`).
+/// Standing scope badge for live Unix-socket IPC smoke receipts.
 pub const IPC_SMOKE_SCOPE: &str = "LOCAL_IPC_ONLY";
 
 /// 4-byte framing magic and version 1 tag matching `up-streamer`'s `wire_frame.rs`.
@@ -47,7 +47,6 @@ const DEFAULT_SOURCE_KEY: u64 = 0x5443_4b01;
 const ALLOWED_ENCODING_ID: u16 = 0x0002;
 const DISALLOWED_ENCODING_ID: u16 = 0x00ff;
 const DEFAULT_MAX_PAYLOAD: usize = 4096;
-const DISALLOWED_SILENCE_WINDOW: Duration = Duration::from_millis(150);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
@@ -121,6 +120,32 @@ pub struct StreamerTelemetry {
     pub refused: u64,
 }
 
+/// Distinct execution phase that exceeded its bounded deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutPhase {
+    /// Timed out waiting for the child to publish its atomic ready file.
+    ReadyFile,
+    /// Timed out waiting for the child to connect to the receiver egress socket.
+    EgressAccept,
+    /// Timed out waiting for the child to exit after ingress shutdown.
+    ChildExit,
+    /// Timed out waiting for EOF on the receiver egress socket.
+    EgressEof,
+}
+
+impl TimeoutPhase {
+    /// Stable lowercase phase identifier for diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadyFile => "ready_file",
+            Self::EgressAccept => "egress_accept",
+            Self::ChildExit => "child_exit",
+            Self::EgressEof => "egress_eof",
+        }
+    }
+}
+
 /// Failure modes for the live `up-streamer` IPC smoke runner and break-test.
 #[derive(Debug)]
 pub enum IpcSmokeError {
@@ -132,8 +157,8 @@ pub enum IpcSmokeError {
     Io(String),
     /// Child process exited early or returned a non-zero exit status.
     ChildProcessFailed { status: String, stderr: String },
-    /// Timed out waiting for child readiness, socket acceptance, or child exit.
-    Timeout(String),
+    /// Timed out waiting for child readiness, socket acceptance, child exit, or egress EOF.
+    Timeout { phase: TimeoutPhase, detail: String },
     /// Receiver observed unexpected bytes after sending a disallowed-encoding frame.
     DisallowedFrameLeaked { observed_bytes: usize },
     /// Receiver observed zero frames when one valid frame was expected.
@@ -167,7 +192,9 @@ impl fmt::Display for IpcSmokeError {
             Self::ChildProcessFailed { status, stderr } => {
                 write!(f, "up-streamer child failed ({status}): {stderr}")
             }
-            Self::Timeout(msg) => write!(f, "IPC timeout: {msg}"),
+            Self::Timeout { phase, detail } => {
+                write!(f, "IPC timeout ({}): {detail}", phase.as_str())
+            }
             Self::DisallowedFrameLeaked { observed_bytes } => write!(
                 f,
                 "disallowed-encoding frame leaked {observed_bytes} bytes on egress (expected 0)"
@@ -405,12 +432,15 @@ impl ChildKillGuard {
                     if Instant::now() >= deadline {
                         self.kill_and_reap();
                         let (_stdout, stderr) = self.join_readers();
-                        return Err(IpcSmokeError::Timeout(format!(
-                            "child pid={} exceeded exit deadline ({} ms) and was killed and reaped (stderr='{}')",
-                            self.pid,
-                            timeout.as_millis(),
-                            stderr.trim()
-                        )));
+                        return Err(IpcSmokeError::Timeout {
+                            phase: TimeoutPhase::ChildExit,
+                            detail: format!(
+                                "child pid={} exceeded exit deadline ({} ms) and was killed and reaped (stderr='{}')",
+                                self.pid,
+                                timeout.as_millis(),
+                                stderr.trim()
+                            ),
+                        });
                     }
                     thread::sleep(CHILD_WAIT_POLL_INTERVAL);
                 }
@@ -630,52 +660,19 @@ fn read_exact_checked<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<(), Ipc
     }
 }
 
-/// Verifies that zero bytes arrive on `egress_stream` within `silence_window`
-/// after sending a disallowed-encoding frame (catching echo servers).
+/// Independent receiver-side observation check: reads the ordered egress
+/// stream up to a strict byte cap through EOF and classifies any leaked
+/// disallowed frame, missing delivery, duplicate delivery, or frame mismatch
+/// from the complete stream without any fixed silence sleep window.
 ///
 /// # Errors
 ///
-/// Returns [`IpcSmokeError::DisallowedFrameLeaked`] if any bytes arrive, or
-/// [`IpcSmokeError::Io`] on unexpected early EOF or socket error.
-pub fn verify_zero_egress_on_disallowed(
-    egress_stream: &mut UnixStream,
-    silence_window: Duration,
-) -> Result<(), IpcSmokeError> {
-    egress_stream
-        .set_read_timeout(Some(silence_window))
-        .map_err(|err| IpcSmokeError::Io(format!("set_read_timeout failed: {err}")))?;
-    let mut probe = [0_u8; 4096];
-    loop {
-        match egress_stream.read(&mut probe) {
-            Ok(0) => {
-                return Err(IpcSmokeError::Io(
-                    "egress socket closed unexpectedly before valid frame".to_owned(),
-                ));
-            }
-            Ok(n) => return Err(IpcSmokeError::DisallowedFrameLeaked { observed_bytes: n }),
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                return Ok(());
-            }
-            Err(err) => {
-                return Err(IpcSmokeError::Io(format!(
-                    "disallowed-frame silence check failed: {err}"
-                )));
-            }
-        }
-    }
-}
-
-/// Independent receiver-side observation check: reads up to a strict byte cap
-/// until EOF on `egress_stream` and requires exact 1 delivered frame with
-/// byte-for-byte header, metadata, and payload equality against `expected`.
-///
-/// # Errors
-///
-/// Returns [`IpcSmokeError::MissingDelivery`], [`IpcSmokeError::DuplicateDelivery`],
-/// [`IpcSmokeError::FrameMismatch`], [`IpcSmokeError::Framing`], or [`IpcSmokeError::Io`].
-pub fn observe_single_frame(
+/// Returns [`IpcSmokeError::DisallowedFrameLeaked`], [`IpcSmokeError::MissingDelivery`],
+/// [`IpcSmokeError::DuplicateDelivery`], [`IpcSmokeError::FrameMismatch`],
+/// [`IpcSmokeError::Framing`], [`IpcSmokeError::Timeout`], or [`IpcSmokeError::Io`].
+pub fn observe_egress_stream(
     egress_stream: UnixStream,
+    disallowed: &IpcFrame,
     expected: &IpcFrame,
     timeout: Duration,
 ) -> Result<usize, IpcSmokeError> {
@@ -683,10 +680,20 @@ pub fn observe_single_frame(
         .set_read_timeout(Some(timeout))
         .map_err(|err| IpcSmokeError::Io(format!("set_read_timeout failed: {err}")))?;
     let mut raw = Vec::new();
-    egress_stream
+    if let Err(err) = egress_stream
         .take(MAX_SMOKE_EGRESS_READ_BYTES)
         .read_to_end(&mut raw)
-        .map_err(|err| IpcSmokeError::Io(format!("egress bounded read failed: {err}")))?;
+    {
+        if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+            return Err(IpcSmokeError::Timeout {
+                phase: TimeoutPhase::EgressEof,
+                detail: format!("timed out waiting for egress EOF ({err})"),
+            });
+        }
+        return Err(IpcSmokeError::Io(format!(
+            "egress bounded read failed: {err}"
+        )));
+    }
 
     let expected_wire_bytes = expected
         .encoded_len()
@@ -697,6 +704,17 @@ pub fn observe_single_frame(
     let mut frames = Vec::new();
     while let Some(frame) = read_frame(&mut cursor)? {
         frames.push(frame);
+    }
+
+    let leaked_disallowed_bytes: usize = frames
+        .iter()
+        .filter(|frame| *frame == disallowed || frame.encoding_id == disallowed.encoding_id)
+        .filter_map(IpcFrame::encoded_len)
+        .sum();
+    if leaked_disallowed_bytes > 0 {
+        return Err(IpcSmokeError::DisallowedFrameLeaked {
+            observed_bytes: leaked_disallowed_bytes,
+        });
     }
 
     if frames.is_empty() {
@@ -836,7 +854,7 @@ pub fn execute_child_session(
         ));
     }
 
-    let mut egress_stream = accept_with_timeout(&receiver_listener, &mut child_guard, timeout)
+    let egress_stream = accept_with_timeout(&receiver_listener, &mut child_guard, timeout)
         .map_err(|e| (Some(child_pid), e))?;
     let mut ingress_stream = UnixStream::connect(&ingress_sock).map_err(|err| {
         (
@@ -848,17 +866,25 @@ pub fn execute_child_session(
         )
     })?;
 
-    // 4. Send disallowed-encoding frame first and verify 0 egress bytes arrive.
-    write_frame(&mut ingress_stream, disallowed_frame).map_err(|e| (Some(child_pid), e))?;
-    verify_zero_egress_on_disallowed(&mut egress_stream, DISALLOWED_SILENCE_WINDOW)
-        .map_err(|e| (Some(child_pid), e))?;
-
-    // 5. Send valid opaque frame and observe exact 1 matching frame through EOF.
+    // 4. Spawn receiver to read the complete ordered egress stream to EOF, then
+    //    send disallowed-encoding frame followed by valid opaque frame and shut
+    //    down ingress write side so leaks and deliveries are classified from the
+    //    complete stream without any fixed silence sleep window.
+    let disallowed_clone = disallowed_frame.clone();
     let expected_clone = valid_frame.clone();
-    let receiver_handle =
-        thread::spawn(move || observe_single_frame(egress_stream, &expected_clone, timeout));
+    let egress_timeout = timeout.saturating_add(Duration::from_millis(500));
+    let receiver_handle = thread::spawn(move || {
+        observe_egress_stream(
+            egress_stream,
+            &disallowed_clone,
+            &expected_clone,
+            egress_timeout,
+        )
+    });
 
-    if let Err(err) = write_frame(&mut ingress_stream, valid_frame) {
+    if let Err(err) = write_frame(&mut ingress_stream, disallowed_frame)
+        .and_then(|_| write_frame(&mut ingress_stream, valid_frame))
+    {
         child_guard.kill_and_reap();
         let _ = receiver_handle.join();
         return Err((Some(child_pid), err));
@@ -873,7 +899,7 @@ pub fn execute_child_session(
     }
     drop(ingress_stream);
 
-    // 6. Bounded wait for child exit (kills and reaps on timeout), ALWAYS joining receiver_handle.
+    // 5. Bounded wait for child exit (kills and reaps on timeout), ALWAYS joining receiver_handle.
     let child_wait_res = child_guard.wait_bounded(timeout);
     let receiver_res = receiver_handle
         .join()
@@ -894,7 +920,7 @@ pub fn execute_child_session(
         .and_then(|inner| inner)
         .map_err(|e| (Some(child_pid), e))?;
 
-    // 7. Explicitly verify child refusal telemetry in the smoke path itself.
+    // 6. Explicitly verify child refusal telemetry in the smoke path itself.
     let telemetry =
         parse_streamer_telemetry(&output.stderr_text).map_err(|e| (Some(child_pid), e))?;
     if telemetry.forwarded != 1 || telemetry.refused != 1 {
@@ -1033,10 +1059,13 @@ fn await_ready_pid(
             });
         }
         if Instant::now() >= deadline {
-            return Err(IpcSmokeError::Timeout(format!(
-                "timed out waiting for ready file '{}'",
-                ready_file.display()
-            )));
+            return Err(IpcSmokeError::Timeout {
+                phase: TimeoutPhase::ReadyFile,
+                detail: format!(
+                    "timed out waiting for ready file '{}'",
+                    ready_file.display()
+                ),
+            });
         }
         thread::sleep(Duration::from_millis(2));
     }
@@ -1077,9 +1106,10 @@ fn accept_with_timeout(
                     });
                 }
                 if Instant::now() >= deadline {
-                    return Err(IpcSmokeError::Timeout(
-                        "timed out waiting for child egress connection".to_owned(),
-                    ));
+                    return Err(IpcSmokeError::Timeout {
+                        phase: TimeoutPhase::EgressAccept,
+                        detail: "timed out waiting for child egress connection".to_owned(),
+                    });
                 }
                 thread::sleep(Duration::from_millis(2));
             }
@@ -1757,5 +1787,64 @@ mod tests {
         assert_eq!(read.bytes.len(), MAX_CHILD_OUTPUT_BYTES);
         let formatted = format_bounded_pipe(read);
         assert!(formatted.ends_with("[truncated at 64 KiB]"));
+    }
+
+    #[test]
+    fn observe_egress_stream_classifies_complete_stream_without_silence_window() {
+        let disallowed = fresh_disallowed_frame();
+        let valid = fresh_valid_frame();
+
+        // 1. Valid single frame passes.
+        let (mut tx, rx) = UnixStream::pair().expect("socketpair");
+        let expected_len = write_frame(&mut tx, &valid).expect("write valid");
+        drop(tx);
+        let observed = observe_egress_stream(rx, &disallowed, &valid, IO_TIMEOUT)
+            .expect("single valid frame must pass");
+        assert_eq!(observed, expected_len);
+
+        // 2. Empty stream fails with MissingDelivery.
+        let (tx, rx) = UnixStream::pair().expect("socketpair");
+        drop(tx);
+        assert!(matches!(
+            observe_egress_stream(rx, &disallowed, &valid, IO_TIMEOUT),
+            Err(IpcSmokeError::MissingDelivery {
+                observed_bytes: 0,
+                ..
+            })
+        ));
+
+        // 3. Disallowed frame leaked before valid frame fails with DisallowedFrameLeaked.
+        let (mut tx, rx) = UnixStream::pair().expect("socketpair");
+        let leaked_len = write_frame(&mut tx, &disallowed).expect("write disallowed");
+        write_frame(&mut tx, &valid).expect("write valid");
+        drop(tx);
+        assert!(matches!(
+            observe_egress_stream(rx, &disallowed, &valid, IO_TIMEOUT),
+            Err(IpcSmokeError::DisallowedFrameLeaked { observed_bytes }) if observed_bytes == leaked_len
+        ));
+
+        // 4. Duplicate valid frame fails with DuplicateDelivery.
+        let (mut tx, rx) = UnixStream::pair().expect("socketpair");
+        write_frame(&mut tx, &valid).expect("write valid 1");
+        write_frame(&mut tx, &valid).expect("write valid 2");
+        drop(tx);
+        assert!(matches!(
+            observe_egress_stream(rx, &disallowed, &valid, IO_TIMEOUT),
+            Err(IpcSmokeError::DuplicateDelivery {
+                observed_frames: 2,
+                ..
+            })
+        ));
+
+        // 5. Corrupted valid frame fails with FrameMismatch.
+        let mut mutated = valid.clone();
+        mutated.payload[0] ^= 0xff;
+        let (mut tx, rx) = UnixStream::pair().expect("socketpair");
+        write_frame(&mut tx, &mutated).expect("write mutated");
+        drop(tx);
+        assert!(matches!(
+            observe_egress_stream(rx, &disallowed, &valid, IO_TIMEOUT),
+            Err(IpcSmokeError::FrameMismatch { .. })
+        ));
     }
 }

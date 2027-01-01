@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use up_tck_matrix::ipc_smoke::{
-    ChildCommandSpec, ExclusiveTempDir, IPC_SMOKE_SCOPE, IpcSmokeError, execute_child_session,
-    fresh_disallowed_frame, fresh_valid_frame, run_live_streamer_ipc_smoke_with_fixture,
-    run_planted_bug_break_test_with_fixture_bin,
+    ChildCommandSpec, ExclusiveTempDir, IPC_SMOKE_SCOPE, IpcSmokeError, TimeoutPhase,
+    execute_child_session, fresh_disallowed_frame, fresh_valid_frame,
+    run_live_streamer_ipc_smoke_with_fixture, run_planted_bug_break_test_with_fixture_bin,
 };
 use up_tck_matrix::model::STANDING_DISCLOSURES;
 
@@ -67,8 +67,14 @@ fn spawned_stuck_child_is_killed_and_reaped_within_bounded_deadline() {
 
     assert!(err.0.is_some(), "stuck child must have spawned");
     assert!(
-        matches!(err.1, IpcSmokeError::Timeout(_)),
-        "expected Timeout error, got: {}",
+        matches!(
+            err.1,
+            IpcSmokeError::Timeout {
+                phase: TimeoutPhase::ChildExit,
+                ..
+            }
+        ),
+        "expected ChildExit Timeout error, got: {}",
         err.1
     );
     assert!(
@@ -108,7 +114,8 @@ fn self_contained_cli_ipc_smoke_and_board_json_parse_cleanly_without_external_bi
     perms.set_mode(0o700);
     fs::set_permissions(&wrapper_path, perms).expect("chmod 0700");
 
-    // 1. Markdown `--ipc-smoke <wrapper> --board` keeps M01..M16 at 0/16 PASS.
+    // 1. Markdown `--ipc-smoke <wrapper> --board` evaluates wired M03 live (1/16 PASS)
+    //    and leaves the remaining 15 rows untouched by `LOCAL_IPC_ONLY`.
     let md_out = Command::new(matrix_bin())
         .arg("--ipc-smoke")
         .arg(&wrapper_path)
@@ -122,7 +129,9 @@ fn self_contained_cli_ipc_smoke_and_board_json_parse_cleanly_without_external_bi
     );
     let md = String::from_utf8(md_out.stdout).expect("valid UTF-8 markdown");
     assert!(md.contains(STANDING_DISCLOSURES));
-    assert!(md.contains("**0/16 PASS** (0 FAIL, 16 NOT_RUN)"));
+    assert!(md.contains(
+        "Compatibility: **1/16 PASS** (0 FAIL, 15 NOT_RUN) · Verification: **0/16 COMPLETE** (1 PARTIAL, 15 NOT_RUN)"
+    ));
     assert!(md.contains("## Live Streamer IPC Smoke (LOCAL_IPC_ONLY)"));
     assert!(md.contains("forwarded=1"));
     assert!(md.contains("refused=1"));
@@ -131,27 +140,45 @@ fn self_contained_cli_ipc_smoke_and_board_json_parse_cleanly_without_external_bi
     assert!(!md.contains("iceoryx2(QM)"));
     assert!(!md.contains('!'));
 
-    // 2. JSON `ipc-smoke --streamer-bin <wrapper> --board --json` parsed structurally with serde_json.
-    let json_out = Command::new(matrix_bin())
-        .arg("ipc-smoke")
-        .arg("--streamer-bin")
-        .arg(&wrapper_path)
-        .arg("--board")
-        .arg("--json")
-        .output()
-        .expect("run ipc-smoke --streamer-bin <wrapper> --board --json");
-    assert!(
-        json_out.status.success(),
-        "expected exit 0, stderr: {}",
-        String::from_utf8_lossy(&json_out.stderr)
+    // 2. JSON `ipc-smoke --streamer-bin <wrapper> --board --json` parsed structurally with serde_json,
+    //    and run twice to confirm deterministic canonical `rows` + `ipc_smoke` vs volatile `ipc_smoke_runtime`.
+    let run_json = || {
+        let out = Command::new(matrix_bin())
+            .arg("ipc-smoke")
+            .arg("--streamer-bin")
+            .arg(&wrapper_path)
+            .arg("--board")
+            .arg("--json")
+            .output()
+            .expect("run ipc-smoke --streamer-bin <wrapper> --board --json");
+        assert!(
+            out.status.success(),
+            "expected exit 0, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).expect("valid UTF-8 json");
+        assert!(!text.contains('!'));
+        serde_json::from_str::<Value>(&text).expect("valid JSON report")
+    };
+    let doc = run_json();
+    let doc2 = run_json();
+
+    assert_eq!(doc["standing_disclosures"], doc2["standing_disclosures"]);
+    assert_eq!(doc["summary"], doc2["summary"]);
+    assert_eq!(doc["rows"], doc2["rows"]);
+    assert_eq!(doc["ipc_smoke"], doc2["ipc_smoke"]);
+    assert_ne!(
+        doc["ipc_smoke_runtime"]["tck_pid"],
+        doc2["ipc_smoke_runtime"]["tck_pid"]
     );
-    let json_text = String::from_utf8(json_out.stdout).expect("valid UTF-8 json");
-    assert!(!json_text.contains('!'));
-    let doc: Value = serde_json::from_str(&json_text).expect("valid JSON report");
-    assert_eq!(doc["summary"]["pass"], 0);
+
+    assert_eq!(doc["summary"]["pass"], 1);
     assert_eq!(doc["summary"]["fail"], 0);
-    assert_eq!(doc["summary"]["not_run"], 16);
+    assert_eq!(doc["summary"]["not_run"], 15);
     assert_eq!(doc["summary"]["total"], 16);
+    assert_eq!(doc["summary"]["verification_complete"], 0);
+    assert_eq!(doc["summary"]["verification_partial"], 1);
+    assert_eq!(doc["summary"]["verification_not_run"], 15);
 
     let smoke = &doc["ipc_smoke"];
     assert_eq!(smoke["status"], "PASS");
@@ -168,9 +195,36 @@ fn self_contained_cli_ipc_smoke_and_board_json_parse_cleanly_without_external_bi
             .len(),
         64
     );
-    assert_ne!(smoke["tck_pid"], smoke["streamer_pid"]);
-    assert_ne!(smoke["tck_pid"], smoke["planted_bug_silent_drop_child_pid"]);
-    assert_ne!(smoke["tck_pid"], smoke["planted_bug_echo_leak_child_pid"]);
+    for volatile_key in [
+        "tck_pid",
+        "streamer_pid",
+        "planted_bug_silent_drop_child_pid",
+        "planted_bug_echo_leak_child_pid",
+        "streamer_stderr",
+        "streamer_bin",
+    ] {
+        assert!(
+            smoke.get(volatile_key).is_none(),
+            "volatile key '{volatile_key}' must be separated into ipc_smoke_runtime"
+        );
+    }
+
+    let runtime = &doc["ipc_smoke_runtime"];
+    assert_ne!(runtime["tck_pid"], runtime["streamer_pid"]);
+    assert_ne!(
+        runtime["tck_pid"],
+        runtime["planted_bug_silent_drop_child_pid"]
+    );
+    assert_ne!(
+        runtime["tck_pid"],
+        runtime["planted_bug_echo_leak_child_pid"]
+    );
+    assert!(
+        runtime["streamer_bin"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(runtime["streamer_stderr"].as_str().is_some());
 }
 
 #[test]

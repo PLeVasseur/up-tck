@@ -6,15 +6,17 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use up_tck_matrix::evaluator::{CapabilityBoard, DayOneUnwiredAdapter};
+use up_tck_matrix::evaluator::{CapabilityBoard, LiveMatrixAdapter, UnwiredAdapter};
+use up_tck_matrix::iceoryx2_protobuf_probe::run_internal_shm_protobuf_worker;
 use up_tck_matrix::ipc_smoke::{run_internal_ipc_fixture, run_live_streamer_ipc_smoke};
 use up_tck_matrix::render::{BoardFormat, render_ipc_smoke_only};
 
 fn usage() -> &'static str {
-    "Usage: up-tck-matrix [--board] [--ipc-smoke [PATH] | ipc-smoke] [--streamer-bin <PATH>] [--format <markdown|json> | --json]\n\
+    "Usage: up-tck-matrix [--board] [--unwired] [--ipc-smoke [PATH] | ipc-smoke] [--streamer-bin <PATH>] [--format <markdown|json> | --json]\n\
      \n\
      Options:\n\
-       --board                   Print the 16-row (M01..M16) capability board (0/16 PASS, 16 NOT_RUN)\n\
+       --board                   Evaluate wired matrix rows (live M03 TwoProc; remaining rows NOT_RUN) and print the 16-row board\n\
+       --unwired                 With --board, skip live probes and print the 0/16 PASS unwired board (zero child spawns)\n\
        --ipc-smoke [PATH]        Run live spawned up-streamer Unix IPC smoke + spawned-child break-test (LOCAL_IPC_ONLY)\n\
        ipc-smoke                 Subcommand alias for --ipc-smoke\n\
        --streamer-bin <PATH>     Explicit path to compiled up-streamer binary (overrides UP_STREAMER_BIN)\n\
@@ -52,7 +54,24 @@ fn main() -> ExitCode {
         };
     }
 
+    // Hidden internal child-process worker mode used by `iceoryx2_protobuf_probe` so publisher
+    // and subscriber run in distinct OS processes across POSIX shared memory.
+    if raw_args.first().map(String::as_str) == Some("--internal-shm-protobuf-worker") {
+        let Some(mode) = raw_args.get(1) else {
+            eprintln!("up-tck-matrix: missing mode for --internal-shm-protobuf-worker");
+            return ExitCode::from(2);
+        };
+        return match run_internal_shm_protobuf_worker(mode, &raw_args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("up-tck-matrix shm-protobuf worker error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let mut show_board = false;
+    let mut unwired_board = false;
     let mut run_ipc_smoke = false;
     let mut streamer_bin: Option<PathBuf> = None;
     let mut format = BoardFormat::Markdown;
@@ -66,6 +85,9 @@ fn main() -> ExitCode {
             }
             "--board" => {
                 show_board = true;
+            }
+            "--unwired" => {
+                unwired_board = true;
             }
             "--ipc-smoke" | "ipc-smoke" => {
                 run_ipc_smoke = true;
@@ -127,6 +149,11 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    if unwired_board && !show_board {
+        eprintln!("up-tck-matrix: --unwired requires --board");
+        return ExitCode::from(2);
+    }
+
     if streamer_bin.is_some() && !run_ipc_smoke {
         eprintln!("up-tck-matrix: --streamer-bin requires --ipc-smoke");
         return ExitCode::from(2);
@@ -156,7 +183,11 @@ fn main() -> ExitCode {
     };
 
     if show_board {
-        let board = CapabilityBoard::evaluate(&DayOneUnwiredAdapter);
+        let board = if unwired_board {
+            CapabilityBoard::evaluate(&UnwiredAdapter)
+        } else {
+            CapabilityBoard::evaluate(&LiveMatrixAdapter)
+        };
         print!(
             "{}",
             board.render_with_ipc_smoke(format, ipc_report.as_ref())

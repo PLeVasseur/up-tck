@@ -88,6 +88,8 @@ jobs:
           cargo "+${RUST_TOOLCHAIN}" clippy --manifest-path qm/Cargo.toml \
             --all-targets --locked -- -D warnings
           cargo "+${RUST_TOOLCHAIN}" test --manifest-path qm/Cargo.toml --locked
+          cargo "+${RUST_TOOLCHAIN}" test --manifest-path qm/Cargo.toml --release --locked
+          cargo "+${RUST_TOOLCHAIN}" pkgid --manifest-path qm/Cargo.toml --locked -p up-core
           cargo deny --manifest-path qm/Cargo.toml --locked check
           RUSTDOCFLAGS="-D warnings" cargo "+${RUST_TOOLCHAIN}" doc \
             --manifest-path qm/Cargo.toml --locked --no-deps

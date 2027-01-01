@@ -161,7 +161,7 @@ fn loopback_behave_aligned_handshake_nested_payload_and_listener_guard_lifecycle
     let dup_resp = read_json_line(&mut reader);
     assert_eq!(response_code(&dup_resp), UCode::AlreadyExists.number());
 
-    // 5. Distinct u64 identifiers above i64::MAX must NOT collide as listener keys (AST-09).
+    // 5. Distinct u64 identifiers above i64::MAX must NOT collide as listener keys.
     let reg_u64_a = br#"{"action":"registerlistener","data":{"authority_name":"me_authority","ue_id":9223372036854775808,"resource_id":32769},"test_id":"t-u64-a"}"#;
     conn.write_all(reg_u64_a).expect("write u64 a");
     conn.flush().expect("flush");
@@ -370,7 +370,7 @@ fn binary_rejects_unknown_transport_fail_closed() {
 }
 
 #[test]
-fn binary_loopback_handshake_and_day1_fail_closed_responses() {
+fn binary_loopback_handshake_and_unwired_fail_closed_responses() {
     let bin = env!("CARGO_BIN_EXE_up-tck-agent");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
@@ -400,7 +400,7 @@ fn binary_loopback_handshake_and_day1_fail_closed_responses() {
         Some("rust_1")
     );
 
-    // Day-1 binary must return UNIMPLEMENTED for unknown action and unwired transport action.
+    // Unwired binary must return UNIMPLEMENTED for unknown action and unwired transport action.
     conn.write_all(
         br#"{"action":"bogus_action","data":{},"test_id":"bin-1"}{"action":"initialize_transport","data":"up://ecu/1/1/0","test_id":"bin-2"}"#,
     )

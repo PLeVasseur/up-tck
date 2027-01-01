@@ -6,6 +6,9 @@
 
 pub mod catalog;
 pub mod evaluator;
+pub mod iceoryx2_protobuf_probe;
 pub mod ipc_smoke;
 pub mod model;
 pub mod render;
+
+pub use evaluator::{LiveMatrixAdapter, UnwiredAdapter};

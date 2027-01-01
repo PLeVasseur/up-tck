@@ -11,6 +11,10 @@ publish = false
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+up-core.workspace = true
+up-transport-iceoryx2.workspace = true
+up-wire-e2e.workspace = true
+up-wire-protobuf-core.workspace = true
 
 [lints]
 workspace = true

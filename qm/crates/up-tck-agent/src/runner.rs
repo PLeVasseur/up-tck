@@ -4,7 +4,7 @@
 //!
 //! Current scope: emits the `initialize` handshake and synchronous request/reply
 //! envelopes only. Unsolicited asynchronous `onreceive` push notifications from
-//! live transport listeners are explicitly `UNIMPLEMENTED` until Wave 1-2
+//! live transport listeners are explicitly `UNIMPLEMENTED` until
 //! transport backends are wired into `up-tck`.
 
 use std::fmt;

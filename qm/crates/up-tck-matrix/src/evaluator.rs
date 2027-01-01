@@ -2,16 +2,19 @@
 
 //! Zero self-deception matrix scoring engine derived strictly from observed
 //! subcase deliveries, payload equality, recipient fan-out counts, refusal
-//! causes, replay state snapshots, and planted-fault observations (with zero
+//! causes, replay state snapshots, Black-Channel boundary frame equality,
+//! planted-fault observations (including post-abort SHM slot scrub readback),
+//! executed-tool guards, and per-hop probe-declared copy counts (with zero
 //! adapter-supplied pass booleans).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::catalog::matrix_catalog;
 use crate::model::{
-    BoardSummary, CopyExpectation, FailReason, FaultEgressRule, FaultInjectionKind,
+    BoardSummary, CopyExpectation, FailReason, FaultEgressRule, FaultInjectionKind, HopCopyCount,
     MatrixRowResult, MatrixRowSpec, ProbeEvidence, ProbeOutcome, RefusalEgressRule,
     ReplayWindowRule, RequiredFaultSpec, RowStatus, SubcaseKind, SubcaseObservation, SubcaseSpec,
+    VerificationStatus, VerificationTool,
 };
 
 /// Pluggable probe executor invoked per matrix row.
@@ -20,14 +23,32 @@ pub trait ProbeAdapter {
     fn run_row(&self, spec: &MatrixRowSpec) -> ProbeOutcome;
 }
 
-/// Honest Day-1 adapter reporting `NotRun` for every unwired matrix row.
+/// Unwired adapter reporting `NotRun` for every matrix row without spawning probes.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct DayOneUnwiredAdapter;
+pub struct UnwiredAdapter;
 
-impl ProbeAdapter for DayOneUnwiredAdapter {
+impl ProbeAdapter for UnwiredAdapter {
     fn run_row(&self, spec: &MatrixRowSpec) -> ProbeOutcome {
         ProbeOutcome::NotRun {
-            reason: spec.day_one_not_run_reason.to_owned(),
+            reason: spec.unwired_not_run_reason.to_owned(),
+        }
+    }
+}
+
+/// Live matrix adapter executing wired rows (`M03` via two-process `iceoryx2`
+/// with Protobuf Plain/E2E probe) and honestly reporting `NotRun` for all
+/// unwired rows (`M01..M02`, `M04..M16`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LiveMatrixAdapter;
+
+impl ProbeAdapter for LiveMatrixAdapter {
+    fn run_row(&self, spec: &MatrixRowSpec) -> ProbeOutcome {
+        if spec.id == "M03" {
+            crate::iceoryx2_protobuf_probe::run_iceoryx2_protobuf_probe(spec)
+        } else {
+            ProbeOutcome::NotRun {
+                reason: spec.unwired_not_run_reason.to_owned(),
+            }
         }
     }
 }
@@ -53,17 +74,25 @@ impl CapabilityBoard {
         Self { rows }
     }
 
-    /// Computes exact pass/fail/not-run totals dynamically from row statuses.
+    /// Computes exact compatibility and verification totals dynamically from row results.
     #[must_use]
     pub fn summary(&self) -> BoardSummary {
         let mut pass = 0usize;
         let mut fail = 0usize;
         let mut not_run = 0usize;
+        let mut verification_complete = 0usize;
+        let mut verification_partial = 0usize;
+        let mut verification_not_run = 0usize;
         for row in &self.rows {
             match row.status {
                 RowStatus::Pass { .. } => pass += 1,
                 RowStatus::Fail { .. } => fail += 1,
                 RowStatus::NotRun { .. } => not_run += 1,
+            }
+            match row.verification {
+                VerificationStatus::Complete => verification_complete += 1,
+                VerificationStatus::Partial => verification_partial += 1,
+                VerificationStatus::NotRun => verification_not_run += 1,
             }
         }
         BoardSummary {
@@ -71,32 +100,97 @@ impl CapabilityBoard {
             fail,
             not_run,
             total: self.rows.len(),
+            verification_complete,
+            verification_partial,
+            verification_not_run,
         }
     }
 }
 
-/// Scores a single matrix row strictly fail-closed from observed evidence:
-/// 1. `ProbeOutcome::NotRun` stays `RowStatus::NotRun` (never `Pass`).
-/// 2. Every required subcase in `spec.required_subcases` must be observed once
+/// Derives [`VerificationStatus`] and canonical `unrun_planned_tools` strictly
+/// from `executed_tools` vs `planned_tools`.
+#[must_use]
+pub fn derive_verification(
+    planned_tools: &[VerificationTool],
+    status: &RowStatus,
+) -> (VerificationStatus, Vec<VerificationTool>) {
+    let executed = status.executed_tools();
+    let unrun_planned_tools: Vec<VerificationTool> = planned_tools
+        .iter()
+        .copied()
+        .filter(|tool| !executed.contains(tool))
+        .collect();
+    let verification = if matches!(status, RowStatus::NotRun { .. }) || executed.is_empty() {
+        VerificationStatus::NotRun
+    } else if unrun_planned_tools.is_empty() {
+        VerificationStatus::Complete
+    } else {
+        VerificationStatus::Partial
+    };
+    (verification, unrun_planned_tools)
+}
+
+/// Scores a single matrix row strictly fail-closed from observed evidence and
+/// per-hop probe-declared copy counts:
+/// 1. `ProbeOutcome::NotRun` stays `RowStatus::NotRun` and `VerificationStatus::NotRun`.
+/// 2. `executed_tools` must be non-empty, duplicate-free, a subset of
+///    `spec.planned_tools`, and contain `VerificationTool::TwoProc` whenever
+///    `spec.planned_tools` contains `VerificationTool::TwoProc`.
+/// 3. Every required subcase in `spec.required_subcases` must be observed once
 ///    with no duplicates and no unexpected subcases.
-/// 3. Every positive subcase enforces `sent >= 1`, non-empty byte-equal payloads,
+/// 4. Every positive subcase enforces `sent >= 1`, non-empty byte-equal payloads,
 ///    exact fan-out conservation (`observed_deliveries == sent * expected_recipients`),
 ///    exact distinct recipient count (catching `M16` 1/2 partial fan-out and
-///    duplicate-recipient deliveries), and copy budgets.
-/// 4. Every negative refusal subcase enforces `sent >= 1`, zero deliveries,
+///    duplicate-recipient deliveries), exact per-hop probe-declared copy coverage,
+///    and optional Black-Channel egress/ingress frame equality (`M08..M10`).
+/// 5. Every negative refusal subcase enforces `sent >= 1`, zero deliveries,
 ///    explicit matching refusal cause, optional zero egress bytes / zero copies,
 ///    and optional intact replay window state.
-/// 5. Every required planted fault in `spec.required_faults` must be injected
+/// 6. Every required planted fault in `spec.required_faults` must be injected
 ///    (`injected_events >= 1`) with no duplicates and rejected with zero deliveries,
-///    optional zero egress bytes, and explicit matching refusal cause; otherwise
-///    it is automatically demoted to `FailReason::FalseGreenDetected`.
+///    optional zero egress bytes, explicit matching refusal cause, and (for
+///    `CodecAbortAfterReserve`) non-empty all-zero post-abort slot readback plus
+///    `sender_counter_after == sender_counter_before + 1`; otherwise it is
+///    automatically demoted to `FailReason::FalseGreenDetected`.
 #[must_use]
 pub fn evaluate_row(spec: MatrixRowSpec, outcome: ProbeOutcome) -> MatrixRowResult {
     let status = match outcome {
         ProbeOutcome::NotRun { reason } => RowStatus::NotRun { reason },
         ProbeOutcome::Executed(ev) => score_evidence(&spec, &ev),
     };
-    MatrixRowResult { spec, status }
+    let (verification, unrun_planned_tools) = derive_verification(spec.planned_tools, &status);
+    MatrixRowResult {
+        spec,
+        status,
+        verification,
+        unrun_planned_tools,
+    }
+}
+
+fn validate_executed_tools(
+    spec: &MatrixRowSpec,
+    executed_tools: &[VerificationTool],
+) -> Result<(), FailReason> {
+    if executed_tools.is_empty() {
+        return Err(FailReason::EmptyExecutedTools);
+    }
+    let mut seen: BTreeSet<VerificationTool> = BTreeSet::new();
+    for &tool in executed_tools {
+        if !seen.insert(tool) {
+            return Err(FailReason::DuplicateExecutedTool { tool });
+        }
+        if !spec.planned_tools.contains(&tool) {
+            return Err(FailReason::UnexpectedExecutedTool { tool });
+        }
+    }
+    if spec.planned_tools.contains(&VerificationTool::TwoProc)
+        && !seen.contains(&VerificationTool::TwoProc)
+    {
+        return Err(FailReason::MissingRequiredTool {
+            tool: VerificationTool::TwoProc,
+        });
+    }
+    Ok(())
 }
 
 fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
@@ -106,7 +200,12 @@ fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
         executed_tools: executed_tools.clone(),
     };
 
-    // 1. Validate subcase coverage (no missing, no duplicates, no unexpected IDs).
+    // 1. Validate executed_tools (non-empty, dup-free, subset of planned, TwoProc required).
+    if let Err(reason) = validate_executed_tools(spec, &ev.executed_tools) {
+        return fail(reason);
+    }
+
+    // 2. Validate subcase coverage (no missing, no duplicates, no unexpected IDs).
     let expected_subcases: BTreeMap<&str, SubcaseSpec> =
         spec.required_subcases.iter().map(|s| (s.id, *s)).collect();
     let mut observed_subcases: BTreeMap<&str, &SubcaseObservation> = BTreeMap::new();
@@ -176,9 +275,10 @@ fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
         }
     }
 
-    // 3. Score every required subcase strictly from observed counts, payloads,
-    //    recipients, refusal causes, replay snapshots, and copy budgets.
-    let mut max_observed_copies: u32 = 0;
+    // 4. Score every required subcase strictly from observed counts, payloads,
+    //    recipients, refusal causes, replay snapshots, Black-Channel frame equality,
+    //    and per-hop probe-declared copy budgets.
+    let mut max_declared_hop_copies: u32 = 0;
     let mut total_observed_deliveries: u32 = 0;
     let mut total_observed_bytes: usize = 0;
 
@@ -186,7 +286,7 @@ fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
         let obs = observed_subcases[req.id];
         match score_subcase(*req, obs) {
             Ok((copies, deliveries, bytes)) => {
-                max_observed_copies = max_observed_copies.max(copies);
+                max_declared_hop_copies = max_declared_hop_copies.max(copies);
                 total_observed_deliveries = total_observed_deliveries.saturating_add(deliveries);
                 total_observed_bytes = total_observed_bytes.saturating_add(bytes);
             }
@@ -196,7 +296,7 @@ fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
 
     RowStatus::Pass {
         verified_subcases: spec.required_subcases.len(),
-        max_observed_copies,
+        max_declared_hop_copies,
         total_observed_deliveries,
         total_observed_bytes,
         verified_fault_hooks: ev.planted_fault_checks.len(),
@@ -233,25 +333,78 @@ fn score_fault_check(
         });
     }
     match check.observed_refusal_cause {
-        Some(observed) if observed == req.expected_refusal_cause => Ok(()),
-        Some(observed) => Err(FailReason::FalseGreenDetected {
-            fault: check.fault,
-            detail: format!(
-                "wrong refusal cause observed: expected '{}', observed '{}' ({})",
-                req.expected_refusal_cause.as_str(),
-                observed.as_str(),
-                check.detail
-            ),
-        }),
-        None => Err(FailReason::FalseGreenDetected {
-            fault: check.fault,
-            detail: format!(
-                "no refusal cause observed (expected '{}'; {})",
-                req.expected_refusal_cause.as_str(),
-                check.detail
-            ),
-        }),
+        Some(observed) if observed == req.expected_refusal_cause => {}
+        Some(observed) => {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "wrong refusal cause observed: expected '{}', observed '{}' ({})",
+                    req.expected_refusal_cause.as_str(),
+                    observed.as_str(),
+                    check.detail
+                ),
+            });
+        }
+        None => {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "no refusal cause observed (expected '{}'; {})",
+                    req.expected_refusal_cause.as_str(),
+                    check.detail
+                ),
+            });
+        }
     }
+
+    // CodecAbortAfterReserve requires post-abort zero slot readback
+    // and exact +1 sender counter advance.
+    if req.fault == FaultInjectionKind::CodecAbortAfterReserve {
+        let Some(scrub) = check.abort_scrub.as_ref() else {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "missing abort_scrub readback evidence for CodecAbortAfterReserve ({})",
+                    check.detail
+                ),
+            });
+        };
+        if scrub.slot_bytes_readback.is_empty() {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "empty slot_bytes_readback in abort_scrub evidence ({})",
+                    check.detail
+                ),
+            });
+        }
+        if let Some((offset, byte)) = scrub
+            .slot_bytes_readback
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|&(_, b)| b != 0)
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "aborted slot readback contains nonzero byte 0x{byte:02x} at offset {offset} ({})",
+                    check.detail
+                ),
+            });
+        }
+        if scrub.sender_counter_before.checked_add(1) != Some(scrub.sender_counter_after) {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "sender counter did not advance by exactly 1 on abort: before={}, after={} ({})",
+                    scrub.sender_counter_before, scrub.sender_counter_after, check.detail
+                ),
+            });
+        }
+    }
+
+    Ok(())
 }
 
 fn score_subcase(
@@ -268,7 +421,15 @@ fn score_subcase(
         SubcaseKind::PositiveDelivery {
             expected_recipients,
             copy_expectation,
-        } => score_positive_subcase(obs, expected_recipients, copy_expectation),
+            required_copy_hops,
+            require_black_channel_frame_match,
+        } => score_positive_subcase(
+            obs,
+            expected_recipients,
+            copy_expectation,
+            required_copy_hops,
+            require_black_channel_frame_match,
+        ),
         SubcaseKind::NegativeRefusal {
             expected_cause,
             egress_rule,
@@ -281,6 +442,8 @@ fn score_positive_subcase(
     obs: &SubcaseObservation,
     expected_recipients: u32,
     copy_expectation: CopyExpectation,
+    required_copy_hops: usize,
+    require_black_channel_frame_match: bool,
 ) -> Result<(u32, u32, usize), FailReason> {
     if obs.deliveries.is_empty() {
         return Err(FailReason::ZeroDeliveriesOnPositiveRow {
@@ -362,8 +525,45 @@ fn score_positive_subcase(
         });
     }
 
-    check_copy_expectation(&obs.subcase_id, copy_expectation, obs.observed_copies)?;
-    Ok((obs.observed_copies, observed_deliveries, verified_bytes))
+    // Require exact per-hop probe-declared copy coverage with non-empty unique hop IDs.
+    let max_hop_copies = validate_positive_hop_copies(
+        &obs.subcase_id,
+        required_copy_hops,
+        copy_expectation,
+        &obs.declared_hop_copies,
+    )?;
+
+    // Require cross-domain Black-Channel first SHM egress vs last SHM ingress frame comparison.
+    if require_black_channel_frame_match {
+        let Some(bc) = obs.black_channel_frames.as_ref() else {
+            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                detail: "missing black_channel_frames evidence".to_owned(),
+            });
+        };
+        if bc.first_shm_egress_bytes.is_empty() || bc.last_shm_ingress_bytes.is_empty() {
+            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                detail: format!(
+                    "black_channel_frames slices must be non-empty (first_shm_egress_len={}, last_shm_ingress_len={})",
+                    bc.first_shm_egress_bytes.len(),
+                    bc.last_shm_ingress_bytes.len()
+                ),
+            });
+        }
+        if bc.first_shm_egress_bytes != bc.last_shm_ingress_bytes {
+            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                detail: format!(
+                    "first SHM egress ({} bytes) does not match last SHM ingress ({} bytes)",
+                    bc.first_shm_egress_bytes.len(),
+                    bc.last_shm_ingress_bytes.len()
+                ),
+            });
+        }
+    }
+
+    Ok((max_hop_copies, observed_deliveries, verified_bytes))
 }
 
 fn score_negative_subcase(
@@ -380,20 +580,14 @@ fn score_negative_subcase(
         });
     }
 
-    if egress_rule == RefusalEgressRule::ZeroEgressBytes {
-        if obs.observed_egress_bytes > 0 {
-            return Err(FailReason::EgressBytesNotZero {
-                subcase_id: obs.subcase_id.clone(),
-                observed_bytes: obs.observed_egress_bytes,
-            });
-        }
-        if obs.observed_copies > 0 {
-            return Err(FailReason::CopyBudgetExceeded {
-                subcase_id: obs.subcase_id.clone(),
-                max_allowed: 0,
-                observed: obs.observed_copies,
-            });
-        }
+    let max_hop_copies =
+        validate_negative_hop_copies(&obs.subcase_id, egress_rule, &obs.declared_hop_copies)?;
+
+    if egress_rule == RefusalEgressRule::ZeroEgressBytes && obs.observed_egress_bytes > 0 {
+        return Err(FailReason::EgressBytesNotZero {
+            subcase_id: obs.subcase_id.clone(),
+            observed_bytes: obs.observed_egress_bytes,
+        });
     }
 
     match obs.observed_refusal_cause {
@@ -425,39 +619,108 @@ fn score_negative_subcase(
         }
     }
 
-    Ok((obs.observed_copies, 0, 0))
+    Ok((max_hop_copies, 0, 0))
+}
+
+fn validate_hop_ids<'a>(
+    subcase_id: &str,
+    hops: &'a [HopCopyCount],
+) -> Result<BTreeSet<&'a str>, FailReason> {
+    let mut seen: BTreeSet<&'a str> = BTreeSet::new();
+    for hop in hops {
+        let normalized = hop.hop_id.trim();
+        if normalized.is_empty() {
+            return Err(FailReason::EmptyHopId {
+                subcase_id: subcase_id.to_owned(),
+            });
+        }
+        if !seen.insert(normalized) {
+            return Err(FailReason::DuplicateHopId {
+                subcase_id: subcase_id.to_owned(),
+                hop_id: hop.hop_id.clone(),
+            });
+        }
+    }
+    Ok(seen)
+}
+
+fn validate_positive_hop_copies(
+    subcase_id: &str,
+    required_copy_hops: usize,
+    expectation: CopyExpectation,
+    hops: &[HopCopyCount],
+) -> Result<u32, FailReason> {
+    if hops.len() != required_copy_hops {
+        return Err(FailReason::HopCopyCountMismatch {
+            subcase_id: subcase_id.to_owned(),
+            expected_hops: required_copy_hops,
+            declared_hops: hops.len(),
+        });
+    }
+    let _ = validate_hop_ids(subcase_id, hops)?;
+    let mut max_declared = 0_u32;
+    for hop in hops {
+        check_copy_expectation(subcase_id, &hop.hop_id, expectation, hop.declared_copies)?;
+        max_declared = max_declared.max(hop.declared_copies);
+    }
+    Ok(max_declared)
+}
+
+fn validate_negative_hop_copies(
+    subcase_id: &str,
+    egress_rule: RefusalEgressRule,
+    hops: &[HopCopyCount],
+) -> Result<u32, FailReason> {
+    let _ = validate_hop_ids(subcase_id, hops)?;
+    let mut max_declared = 0_u32;
+    for hop in hops {
+        if egress_rule == RefusalEgressRule::ZeroEgressBytes && hop.declared_copies > 0 {
+            return Err(FailReason::CopyBudgetExceeded {
+                subcase_id: subcase_id.to_owned(),
+                hop_id: hop.hop_id.clone(),
+                max_allowed: 0,
+                declared: hop.declared_copies,
+            });
+        }
+        max_declared = max_declared.max(hop.declared_copies);
+    }
+    Ok(max_declared)
 }
 
 fn check_copy_expectation(
     subcase_id: &str,
+    hop_id: &str,
     expectation: CopyExpectation,
-    observed_copies: u32,
+    declared_copies: u32,
 ) -> Result<(), FailReason> {
     match expectation {
         CopyExpectation::ZeroCopy | CopyExpectation::ZeroEgressBytes => {
-            if observed_copies > 0 {
+            if declared_copies > 0 {
                 return Err(FailReason::CopyBudgetExceeded {
                     subcase_id: subcase_id.to_owned(),
+                    hop_id: hop_id.to_owned(),
                     max_allowed: 0,
-                    observed: observed_copies,
+                    declared: declared_copies,
                 });
             }
         }
         CopyExpectation::ExactCopies { expected_copies } => {
-            if observed_copies != expected_copies {
+            if declared_copies != expected_copies {
                 return Err(FailReason::CopyCountMismatch {
                     subcase_id: subcase_id.to_owned(),
+                    hop_id: hop_id.to_owned(),
                     expected: expected_copies,
-                    observed: observed_copies,
+                    declared: declared_copies,
                 });
             }
         }
         CopyExpectation::MaxCopies { max_copies } => {
-            if observed_copies > max_copies {
+            if declared_copies > max_copies {
                 return Err(FailReason::CopyBudgetExceeded {
                     subcase_id: subcase_id.to_owned(),
+                    hop_id: hop_id.to_owned(),
                     max_allowed: max_copies,
-                    observed: observed_copies,
+                    declared: declared_copies,
                 });
             }
         }
@@ -471,8 +734,9 @@ mod tests {
     use super::*;
     use crate::catalog::MATRIX_ROW_COUNT;
     use crate::model::{
-        DeliveryObservation, FaultCheckEvidence, RefusalCause, ReplayWindowSnapshot, RowCategory,
-        STANDING_DISCLOSURES, VerificationTool,
+        AbortScrubEvidence, BlackChannelFrameEvidence, DeliveryObservation, FaultCheckEvidence,
+        HopCopyCount, RefusalCause, ReplayWindowSnapshot, RowCategory, STANDING_DISCLOSURES,
+        VerificationStatus, VerificationTool,
     };
 
     fn row_by_id(id: &str) -> MatrixRowSpec {
@@ -488,28 +752,46 @@ mod tests {
             SubcaseKind::PositiveDelivery {
                 expected_recipients,
                 copy_expectation,
+                required_copy_hops,
+                require_black_channel_frame_match,
             } => {
-                let observed_copies = match copy_expectation {
+                let declared_copies = match copy_expectation {
                     CopyExpectation::ZeroCopy => 0,
                     CopyExpectation::ExactCopies { expected_copies } => expected_copies,
                     CopyExpectation::MaxCopies { max_copies } => max_copies,
                     CopyExpectation::ZeroEgressBytes | CopyExpectation::ZeroDelivery => 0,
                 };
+                let declared_hop_copies = (1..=required_copy_hops)
+                    .map(|idx| HopCopyCount {
+                        hop_id: format!("hop-{idx}"),
+                        declared_copies,
+                    })
+                    .collect();
                 let deliveries = (1..=expected_recipients)
                     .map(|idx| DeliveryObservation {
                         recipient_id: format!("sub-{idx}"),
                         observed_payload_bytes: payload.clone(),
                     })
                     .collect();
+                let black_channel_frames = if require_black_channel_frame_match {
+                    let frame = format!("e2e-protected-frame-for-{}", spec.id).into_bytes();
+                    Some(BlackChannelFrameEvidence {
+                        first_shm_egress_bytes: frame.clone(),
+                        last_shm_ingress_bytes: frame,
+                    })
+                } else {
+                    None
+                };
                 SubcaseObservation {
                     subcase_id: spec.id.to_owned(),
                     observed_sent: 1,
                     expected_payload_bytes: payload.clone(),
                     deliveries,
-                    observed_copies,
+                    declared_hop_copies,
                     observed_egress_bytes: payload.len() * expected_recipients as usize,
                     observed_refusal_cause: None,
                     replay_window: None,
+                    black_channel_frames,
                 }
             }
             SubcaseKind::NegativeRefusal {
@@ -521,7 +803,7 @@ mod tests {
                 observed_sent: 1,
                 expected_payload_bytes: Vec::new(),
                 deliveries: Vec::new(),
-                observed_copies: 0,
+                declared_hop_copies: Vec::new(),
                 observed_egress_bytes: 0,
                 observed_refusal_cause: Some(expected_cause),
                 replay_window: match replay_rule {
@@ -533,6 +815,7 @@ mod tests {
                         after_bitmap: 0b1011,
                     }),
                 },
+                black_channel_frames: None,
             },
         }
     }
@@ -553,6 +836,15 @@ mod tests {
                     observed_deliveries: 0,
                     observed_egress_bytes: 0,
                     observed_refusal_cause: Some(req.expected_refusal_cause),
+                    abort_scrub: if req.fault == FaultInjectionKind::CodecAbortAfterReserve {
+                        Some(AbortScrubEvidence {
+                            slot_bytes_readback: vec![0_u8; 64],
+                            sender_counter_before: 7,
+                            sender_counter_after: 8,
+                        })
+                    } else {
+                        None
+                    },
                     detail: "injected fault rejected with expected cause".to_owned(),
                 })
                 .collect(),
@@ -607,12 +899,13 @@ mod tests {
             res_pass.status,
             RowStatus::Pass {
                 verified_subcases: 1,
-                max_observed_copies: 0,
+                max_declared_hop_copies: 0,
                 total_observed_deliveries: 2,
                 verified_fault_hooks: 2,
                 ..
             }
         ));
+        assert_eq!(res_pass.verification, VerificationStatus::Partial);
     }
 
     #[test]
@@ -765,15 +1058,16 @@ mod tests {
     fn break_test_m06_exact_copy_and_duplicate_fault_and_zero_copy_enforcement() {
         let m06 = row_by_id("M06");
         let mut zero_copy_m06 = passing_evidence_for(&m06);
-        zero_copy_m06.subcases[0].observed_copies = 0;
+        zero_copy_m06.subcases[0].declared_hop_copies[0].declared_copies = 0;
         let res = evaluate_row(m06.clone(), ProbeOutcome::Executed(zero_copy_m06));
         assert_eq!(
             res.status,
             RowStatus::Fail {
                 reason: FailReason::CopyCountMismatch {
                     subcase_id: "safety_streamer_iceoryx2_native_e2e".to_owned(),
+                    hop_id: "hop-1".to_owned(),
                     expected: 1,
-                    observed: 0,
+                    declared: 0,
                 },
                 executed_tools: vec![VerificationTool::TwoProc],
             }
@@ -797,14 +1091,14 @@ mod tests {
         for zero_copy_id in ["M01", "M02", "M04", "M16"] {
             let spec = row_by_id(zero_copy_id);
             let mut ev = passing_evidence_for(&spec);
-            ev.subcases[0].observed_copies = 1;
+            ev.subcases[0].declared_hop_copies[0].declared_copies = 1;
             let res_zc = evaluate_row(spec, ProbeOutcome::Executed(ev));
             assert!(matches!(
                 res_zc.status,
                 RowStatus::Fail {
                     reason: FailReason::CopyBudgetExceeded {
                         max_allowed: 0,
-                        observed: 1,
+                        declared: 1,
                         ..
                     },
                     ..
@@ -814,15 +1108,367 @@ mod tests {
     }
 
     #[test]
-    fn all_16_rows_pass_when_complete_observed_evidence_is_supplied_and_stay_not_run_on_day_one() {
-        let board_day1 = CapabilityBoard::evaluate(&DayOneUnwiredAdapter);
-        let summary_day1 = board_day1.summary();
-        assert_eq!(summary_day1.total, MATRIX_ROW_COUNT);
-        assert_eq!(summary_day1.pass, 0);
-        assert_eq!(summary_day1.fail, 0);
-        assert_eq!(summary_day1.not_run, MATRIX_ROW_COUNT);
-        for row in &board_day1.rows {
+    fn break_test_executed_tools_guard_and_verification_status_split() {
+        let m03 = row_by_id("M03");
+
+        // 1. Empty executed_tools fails with EmptyExecutedTools and VerificationStatus::NotRun.
+        let mut empty = passing_evidence_for(&m03);
+        empty.executed_tools.clear();
+        let res_empty = evaluate_row(m03.clone(), ProbeOutcome::Executed(empty));
+        assert_eq!(
+            res_empty.status,
+            RowStatus::Fail {
+                reason: FailReason::EmptyExecutedTools,
+                executed_tools: Vec::new(),
+            }
+        );
+        assert_eq!(res_empty.verification, VerificationStatus::NotRun);
+        assert_eq!(res_empty.unrun_planned_tools, m03.planned_tools);
+
+        // 2. Duplicate tool fails with DuplicateExecutedTool.
+        let mut dup = passing_evidence_for(&m03);
+        dup.executed_tools = vec![VerificationTool::TwoProc, VerificationTool::TwoProc];
+        let res_dup = evaluate_row(m03.clone(), ProbeOutcome::Executed(dup));
+        assert_eq!(
+            res_dup.status,
+            RowStatus::Fail {
+                reason: FailReason::DuplicateExecutedTool {
+                    tool: VerificationTool::TwoProc,
+                },
+                executed_tools: vec![VerificationTool::TwoProc, VerificationTool::TwoProc],
+            }
+        );
+
+        // 3. Tool outside spec.planned_tools fails with UnexpectedExecutedTool (Loom not planned on M03).
+        let mut unexpected = passing_evidence_for(&m03);
+        unexpected.executed_tools = vec![VerificationTool::TwoProc, VerificationTool::Loom];
+        let res_unexpected = evaluate_row(m03.clone(), ProbeOutcome::Executed(unexpected));
+        assert_eq!(
+            res_unexpected.status,
+            RowStatus::Fail {
+                reason: FailReason::UnexpectedExecutedTool {
+                    tool: VerificationTool::Loom,
+                },
+                executed_tools: vec![VerificationTool::TwoProc, VerificationTool::Loom],
+            }
+        );
+
+        // 4. Missing required TwoProc fails with MissingRequiredTool.
+        let mut missing_two_proc = passing_evidence_for(&m03);
+        missing_two_proc.executed_tools = vec![VerificationTool::StaticVectors];
+        let res_missing = evaluate_row(m03.clone(), ProbeOutcome::Executed(missing_two_proc));
+        assert_eq!(
+            res_missing.status,
+            RowStatus::Fail {
+                reason: FailReason::MissingRequiredTool {
+                    tool: VerificationTool::TwoProc,
+                },
+                executed_tools: vec![VerificationTool::StaticVectors],
+            }
+        );
+        assert_eq!(res_missing.verification, VerificationStatus::Partial);
+
+        // 5. Partial valid subset ([TwoProc]) yields Compatibility PASS + Verification PARTIAL with canonical unrun list.
+        let partial = passing_evidence_for(&m03);
+        let res_partial = evaluate_row(m03.clone(), ProbeOutcome::Executed(partial));
+        assert!(matches!(res_partial.status, RowStatus::Pass { .. }));
+        assert_eq!(res_partial.verification, VerificationStatus::Partial);
+        assert_eq!(
+            res_partial.unrun_planned_tools,
+            vec![
+                VerificationTool::StaticVectors,
+                VerificationTool::Miri,
+                VerificationTool::Kani,
+                VerificationTool::Aeneas,
+                VerificationTool::ElfQemu,
+            ]
+        );
+
+        // 6. Full planned toolset yields Compatibility PASS + Verification COMPLETE with empty unrun list.
+        let mut complete = passing_evidence_for(&m03);
+        complete.executed_tools = m03.planned_tools.to_vec();
+        let res_complete = evaluate_row(m03, ProbeOutcome::Executed(complete));
+        assert!(matches!(res_complete.status, RowStatus::Pass { .. }));
+        assert_eq!(res_complete.verification, VerificationStatus::Complete);
+        assert!(res_complete.unrun_planned_tools.is_empty());
+    }
+
+    #[test]
+    fn break_test_codec_abort_after_reserve_requires_zero_readback_and_counter_advance() {
+        let m03 = row_by_id("M03");
+
+        // 1. Missing abort_scrub demotes to FalseGreenDetected.
+        let mut missing = passing_evidence_for(&m03);
+        missing.planted_fault_checks[0].abort_scrub = None;
+        let res_missing = evaluate_row(m03.clone(), ProbeOutcome::Executed(missing));
+        assert!(matches!(
+            res_missing.status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::CodecAbortAfterReserve,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 2. Empty slot_bytes_readback demotes to FalseGreenDetected.
+        let mut empty_readback = passing_evidence_for(&m03);
+        empty_readback.planted_fault_checks[0].abort_scrub = Some(AbortScrubEvidence {
+            slot_bytes_readback: Vec::new(),
+            sender_counter_before: 7,
+            sender_counter_after: 8,
+        });
+        let res_empty = evaluate_row(m03.clone(), ProbeOutcome::Executed(empty_readback));
+        assert!(matches!(
+            res_empty.status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::CodecAbortAfterReserve,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 3. Nonzero byte in slot_bytes_readback demotes to FalseGreenDetected.
+        let mut nonzero = passing_evidence_for(&m03);
+        let mut dirty = vec![0_u8; 64];
+        dirty[17] = 0xA5;
+        nonzero.planted_fault_checks[0].abort_scrub = Some(AbortScrubEvidence {
+            slot_bytes_readback: dirty,
+            sender_counter_before: 7,
+            sender_counter_after: 8,
+        });
+        let res_nonzero = evaluate_row(m03.clone(), ProbeOutcome::Executed(nonzero));
+        assert!(matches!(
+            res_nonzero.status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::CodecAbortAfterReserve,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 4. Non-advancing, jumped, or wrapped sender counter demotes to FalseGreenDetected.
+        for (before, after) in [(7, 7), (7, 9), (u64::MAX, 0)] {
+            let mut bad_ctr = passing_evidence_for(&m03);
+            bad_ctr.planted_fault_checks[0].abort_scrub = Some(AbortScrubEvidence {
+                slot_bytes_readback: vec![0_u8; 64],
+                sender_counter_before: before,
+                sender_counter_after: after,
+            });
+            let res_ctr = evaluate_row(m03.clone(), ProbeOutcome::Executed(bad_ctr));
+            assert!(
+                matches!(
+                    res_ctr.status,
+                    RowStatus::Fail {
+                        reason: FailReason::FalseGreenDetected {
+                            fault: FaultInjectionKind::CodecAbortAfterReserve,
+                            ..
+                        },
+                        ..
+                    }
+                ),
+                "counter ({before} -> {after}) must fail as FalseGreenDetected"
+            );
+        }
+
+        // 5. M03 BitFlip fault leaking a delivery demotes to FalseGreenDetected.
+        let mut bitflip_leaked = passing_evidence_for(&m03);
+        let flip_check = bitflip_leaked
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::BitFlip)
+            .expect("M03 must require BitFlip fault check");
+        flip_check.observed_deliveries = 1;
+        flip_check.observed_refusal_cause = None;
+        let res_flip = evaluate_row(m03.clone(), ProbeOutcome::Executed(bitflip_leaked));
+        assert!(matches!(
+            res_flip.status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::BitFlip,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 6. Valid all-zero readback + exact +1 sender counter + rejected BitFlip passes.
+        let ok = passing_evidence_for(&m03);
+        let res_ok = evaluate_row(m03, ProbeOutcome::Executed(ok));
+        assert!(matches!(res_ok.status, RowStatus::Pass { .. }));
+    }
+
+    #[test]
+    fn break_test_per_hop_probe_declared_copy_counts_on_m08_m03_and_m12() {
+        let m08 = row_by_id("M08");
+
+        // 1. M08 requires 2 SHM hops; submitting only 1 fails with HopCopyCountMismatch.
+        let mut one_hop = passing_evidence_for(&m08);
+        one_hop.subcases[0].declared_hop_copies.pop();
+        let res_one = evaluate_row(m08.clone(), ProbeOutcome::Executed(one_hop));
+        assert_eq!(
+            res_one.status,
+            RowStatus::Fail {
+                reason: FailReason::HopCopyCountMismatch {
+                    subcase_id: "black_channel_iceoryx2_zenoh_roundtrip".to_owned(),
+                    expected_hops: 2,
+                    declared_hops: 1,
+                },
+                executed_tools: vec![VerificationTool::TwoProc],
+            }
+        );
+
+        // 2. M08 with empty hop_id fails with EmptyHopId.
+        let mut empty_hop = passing_evidence_for(&m08);
+        empty_hop.subcases[0].declared_hop_copies[1].hop_id = "   ".to_owned();
+        let res_empty_hop = evaluate_row(m08.clone(), ProbeOutcome::Executed(empty_hop));
+        assert_eq!(
+            res_empty_hop.status,
+            RowStatus::Fail {
+                reason: FailReason::EmptyHopId {
+                    subcase_id: "black_channel_iceoryx2_zenoh_roundtrip".to_owned(),
+                },
+                executed_tools: vec![VerificationTool::TwoProc],
+            }
+        );
+
+        // 3. M08 with duplicate hop_id fails with DuplicateHopId.
+        let mut dup_hop = passing_evidence_for(&m08);
+        dup_hop.subcases[0].declared_hop_copies[1].hop_id = "hop-1".to_owned();
+        let res_dup_hop = evaluate_row(m08.clone(), ProbeOutcome::Executed(dup_hop));
+        assert_eq!(
+            res_dup_hop.status,
+            RowStatus::Fail {
+                reason: FailReason::DuplicateHopId {
+                    subcase_id: "black_channel_iceoryx2_zenoh_roundtrip".to_owned(),
+                    hop_id: "hop-1".to_owned(),
+                },
+                executed_tools: vec![VerificationTool::TwoProc],
+            }
+        );
+
+        // 4. M08 where 2nd hop exceeds per-hop copy budget fails with CopyBudgetExceeded naming hop-2.
+        let mut hop2_over = passing_evidence_for(&m08);
+        hop2_over.subcases[0].declared_hop_copies[0].declared_copies = 1;
+        hop2_over.subcases[0].declared_hop_copies[1].declared_copies = 2;
+        let res_hop2 = evaluate_row(m08, ProbeOutcome::Executed(hop2_over));
+        assert_eq!(
+            res_hop2.status,
+            RowStatus::Fail {
+                reason: FailReason::CopyBudgetExceeded {
+                    subcase_id: "black_channel_iceoryx2_zenoh_roundtrip".to_owned(),
+                    hop_id: "hop-2".to_owned(),
+                    max_allowed: 1,
+                    declared: 2,
+                },
+                executed_tools: vec![VerificationTool::TwoProc],
+            }
+        );
+
+        // 5. M12 ZeroEgressBytes negative refusal rejects any hop with declared_copies > 0.
+        let m12 = row_by_id("M12");
+        let mut m12_nonzero = passing_evidence_for(&m12);
+        m12_nonzero.subcases[0]
+            .declared_hop_copies
+            .push(HopCopyCount {
+                hop_id: "egress-leg".to_owned(),
+                declared_copies: 1,
+            });
+        let res_m12 = evaluate_row(m12, ProbeOutcome::Executed(m12_nonzero));
+        assert_eq!(
+            res_m12.status,
+            RowStatus::Fail {
+                reason: FailReason::CopyBudgetExceeded {
+                    subcase_id: "iceoryx2_native_to_zenoh_refused".to_owned(),
+                    hop_id: "egress-leg".to_owned(),
+                    max_allowed: 0,
+                    declared: 1,
+                },
+                executed_tools: vec![VerificationTool::TwoProc],
+            }
+        );
+    }
+
+    #[test]
+    fn break_test_black_channel_egress_ingress_frame_comparison_on_m08_m09_m10() {
+        for bc_id in ["M08", "M09", "M10"] {
+            let spec = row_by_id(bc_id);
+
+            // 1. Missing black_channel_frames fails.
+            let mut missing = passing_evidence_for(&spec);
+            missing.subcases[0].black_channel_frames = None;
+            let res_missing = evaluate_row(spec.clone(), ProbeOutcome::Executed(missing));
+            assert!(
+                matches!(
+                    res_missing.status,
+                    RowStatus::Fail {
+                        reason: FailReason::BlackChannelFrameMissingOrMismatch { .. },
+                        ..
+                    }
+                ),
+                "{bc_id} must fail when black_channel_frames is None"
+            );
+
+            // 2. Empty slices fail.
+            let mut empty = passing_evidence_for(&spec);
+            empty.subcases[0].black_channel_frames = Some(BlackChannelFrameEvidence {
+                first_shm_egress_bytes: Vec::new(),
+                last_shm_ingress_bytes: Vec::new(),
+            });
+            let res_empty = evaluate_row(spec.clone(), ProbeOutcome::Executed(empty));
+            assert!(
+                matches!(
+                    res_empty.status,
+                    RowStatus::Fail {
+                        reason: FailReason::BlackChannelFrameMissingOrMismatch { .. },
+                        ..
+                    }
+                ),
+                "{bc_id} must fail when black_channel_frames slices are empty"
+            );
+
+            // 3. Mutated frame across QM/network hop fails.
+            let mut mutated = passing_evidence_for(&spec);
+            let bc = mutated.subcases[0]
+                .black_channel_frames
+                .as_mut()
+                .expect("black_channel_frames");
+            bc.last_shm_ingress_bytes[0] ^= 0x01;
+            let res_mutated = evaluate_row(spec.clone(), ProbeOutcome::Executed(mutated));
+            assert!(
+                matches!(
+                    res_mutated.status,
+                    RowStatus::Fail {
+                        reason: FailReason::BlackChannelFrameMissingOrMismatch { .. },
+                        ..
+                    }
+                ),
+                "{bc_id} must fail when first SHM egress differs from last SHM ingress"
+            );
+        }
+    }
+
+    #[test]
+    fn all_16_rows_pass_when_complete_observed_evidence_is_supplied_and_stay_not_run_when_unwired()
+    {
+        let board_unwired = CapabilityBoard::evaluate(&UnwiredAdapter);
+        let summary_unwired = board_unwired.summary();
+        assert_eq!(summary_unwired.total, MATRIX_ROW_COUNT);
+        assert_eq!(summary_unwired.pass, 0);
+        assert_eq!(summary_unwired.fail, 0);
+        assert_eq!(summary_unwired.not_run, MATRIX_ROW_COUNT);
+        assert_eq!(summary_unwired.verification_complete, 0);
+        assert_eq!(summary_unwired.verification_partial, 0);
+        assert_eq!(summary_unwired.verification_not_run, MATRIX_ROW_COUNT);
+        for row in &board_unwired.rows {
             assert!(row.status.executed_tools().is_empty());
+            assert_eq!(row.verification, VerificationStatus::NotRun);
+            assert_eq!(row.unrun_planned_tools, row.spec.planned_tools);
         }
 
         for spec in matrix_catalog() {
@@ -834,6 +1480,14 @@ mod tests {
                 spec.id,
                 res.status
             );
+            assert_eq!(res.verification, VerificationStatus::Partial);
+
+            let mut full = passing_evidence_for(&spec);
+            full.executed_tools = spec.planned_tools.to_vec();
+            let res_full = evaluate_row(spec.clone(), ProbeOutcome::Executed(full));
+            assert!(matches!(res_full.status, RowStatus::Pass { .. }));
+            assert_eq!(res_full.verification, VerificationStatus::Complete);
+            assert!(res_full.unrun_planned_tools.is_empty());
         }
     }
 
@@ -863,6 +1517,27 @@ mod tests {
             }
             for tool in row.planned_tools {
                 assert_ne!(tool.as_str(), "Oracle");
+            }
+            let is_black_channel = matches!(row.id, "M08" | "M09" | "M10");
+            for sub in row.required_subcases {
+                if let SubcaseKind::PositiveDelivery {
+                    required_copy_hops,
+                    require_black_channel_frame_match,
+                    ..
+                } = sub.kind
+                {
+                    let expected_hops = if is_black_channel { 2 } else { 1 };
+                    assert_eq!(
+                        required_copy_hops, expected_hops,
+                        "row {} subcase {} hop count mismatch",
+                        row.id, sub.id
+                    );
+                    assert_eq!(
+                        require_black_channel_frame_match, is_black_channel,
+                        "row {} subcase {} black-channel frame flag mismatch",
+                        row.id, sub.id
+                    );
+                }
             }
         }
         assert!(

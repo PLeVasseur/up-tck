@@ -2,7 +2,7 @@
 
 //! Fail-closed Rust Technology Compatibility Kit (TCK) control agent.
 //!
-//! Fixes the upstream `up-tck` Rust agent defects documented in `XCHK-11` and `AST-09`:
+//! Enforces strict fail-closed behavior for the `up-tck` Rust control agent:
 //! - Accepts `--transport`, `--sdkname`, and `--manager` (default `127.0.0.5:33333`).
 //! - Strictly validates `--transport` with zero silent fallback to legacy `socket`
 //!   (legacy `socket` transport is explicitly rejected fail-closed).
@@ -15,7 +15,7 @@
 //!   `FAILED_PRECONDITION`, `NOT_FOUND`, `ALREADY_EXISTS`) instead of `OK` for
 //!   unknown, malformed, or unwired actions.
 //! - Unsolicited `onreceive` push notifications from live transport listeners remain
-//!   `UNIMPLEMENTED` until Wave 1-2 transport backends are wired into `up-tck`.
+//!   `UNIMPLEMENTED` until transport backends are wired into `up-tck`.
 
 pub mod cli;
 pub mod json;

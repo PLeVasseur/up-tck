@@ -3,8 +3,12 @@
 //! Markdown and deterministic `serde_json` renderers for the capability board
 //! and standalone `LOCAL_IPC_ONLY` live `up-streamer` smoke receipts.
 //!
-//! All summary totals are computed dynamically from evaluated row statuses, and
-//! `planned_tools` are always rendered separately from `executed_tools`.
+//! All compatibility and verification totals are computed dynamically from
+//! evaluated row results, `planned_tools` are rendered separately from
+//! `executed_tools` and `unrun_planned_tools`, copy counts are explicitly
+//! labelled as probe-declared, and volatile IPC smoke runtime diagnostics
+//! (PIDs, host paths, stderr text) are separated into `ipc_smoke_runtime` so
+//! canonical JSON remains deterministic across runs.
 
 use std::fmt::Write as _;
 
@@ -14,7 +18,7 @@ use crate::evaluator::CapabilityBoard;
 use crate::ipc_smoke::IpcSmokeReport;
 use crate::model::{
     BoardSummary, CopyExpectation, MatrixRowResult, RowStatus, STANDING_DISCLOSURE_ITEMS,
-    STANDING_DISCLOSURES,
+    STANDING_DISCLOSURES, VerificationStatus,
 };
 
 /// Output format for the `up-tck-matrix` CLI.
@@ -32,6 +36,9 @@ struct SummaryJson {
     fail: usize,
     not_run: usize,
     total: usize,
+    verification_complete: usize,
+    verification_partial: usize,
+    verification_not_run: usize,
 }
 
 #[derive(Serialize)]
@@ -41,6 +48,7 @@ struct RowJson<'a> {
     path: &'a str,
     wire_and_safety_mode: &'a str,
     copy_rule: &'a str,
+    copy_count_source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_copies: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -51,6 +59,9 @@ struct RowJson<'a> {
     planted_fault_expectation: &'a str,
     planned_tools: Vec<&'a str>,
     executed_tools: Vec<&'a str>,
+    unrun_planned_tools: Vec<&'a str>,
+    compatibility: &'a str,
+    verification: &'a str,
     status: &'a str,
     detail: String,
 }
@@ -59,10 +70,7 @@ struct RowJson<'a> {
 struct IpcSmokeJson<'a> {
     status: &'static str,
     scope: &'a str,
-    streamer_bin: String,
     streamer_bin_sha256: &'a str,
-    tck_pid: u32,
-    streamer_pid: u32,
     tck_revision: &'a str,
     streamer_revision: &'a str,
     disallowed_egress_bytes: usize,
@@ -73,10 +81,17 @@ struct IpcSmokeJson<'a> {
     byte_equal: bool,
     telemetry_forwarded: u64,
     telemetry_refused: u64,
-    planted_bug_silent_drop_child_pid: u32,
     planted_bug_silent_drop_error: &'a str,
-    planted_bug_echo_leak_child_pid: u32,
     planted_bug_echo_leak_error: &'a str,
+}
+
+#[derive(Serialize)]
+struct IpcSmokeRuntimeJson<'a> {
+    streamer_bin: String,
+    tck_pid: u32,
+    streamer_pid: u32,
+    planted_bug_silent_drop_child_pid: u32,
+    planted_bug_echo_leak_child_pid: u32,
     streamer_stderr: &'a str,
 }
 
@@ -87,12 +102,15 @@ struct BoardJson<'a> {
     rows: Vec<RowJson<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ipc_smoke: Option<IpcSmokeJson<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipc_smoke_runtime: Option<IpcSmokeRuntimeJson<'a>>,
 }
 
 #[derive(Serialize)]
 struct IpcSmokeOnlyJson<'a> {
     standing_disclosures: &'static [&'static str; 5],
     ipc_smoke: IpcSmokeJson<'a>,
+    ipc_smoke_runtime: IpcSmokeRuntimeJson<'a>,
 }
 
 impl CapabilityBoard {
@@ -139,15 +157,22 @@ impl CapabilityBoard {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "Summary: **{}/{} PASS** ({} FAIL, {} NOT_RUN)",
-            summary.pass, summary.total, summary.fail, summary.not_run
+            "Compatibility: **{}/{} PASS** ({} FAIL, {} NOT_RUN) · Verification: **{}/{} COMPLETE** ({} PARTIAL, {} NOT_RUN)",
+            summary.pass,
+            summary.total,
+            summary.fail,
+            summary.not_run,
+            summary.verification_complete,
+            summary.total,
+            summary.verification_partial,
+            summary.verification_not_run,
         );
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Row | Path | Wire + Safety Mode | Copy Assertion | Planted-Fault Break-Test | Planned Tools | Executed Tools | Status | Detail |"
+            "| Row | Path | Wire + Safety Mode | Copy Assertion (Probe-Declared) | Planted-Fault Break-Test | Planned Tools | Executed Tools | Compatibility | Verification | Detail |"
         );
-        let _ = writeln!(out, "|---|---|---|---|---|---|---|---|---|");
+        let _ = writeln!(out, "|---|---|---|---|---|---|---|---|---|---|");
 
         for row in &self.rows {
             let planned: Vec<&str> = row.spec.planned_tools.iter().map(|t| t.as_str()).collect();
@@ -162,10 +187,11 @@ impl CapabilityBoard {
             } else {
                 executed.join(", ")
             };
+            let verification = verification_cell(row);
             let detail = status_detail(&row.status);
             let _ = writeln!(
                 out,
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 row.spec.id,
                 escape_md_cell(row.spec.path),
                 escape_md_cell(row.spec.wire_and_safety_mode),
@@ -174,6 +200,7 @@ impl CapabilityBoard {
                 escape_md_cell(&planned.join(", ")),
                 escape_md_cell(&executed_cell),
                 row.status.label(),
+                escape_md_cell(&verification),
                 escape_md_cell(&detail),
             );
         }
@@ -195,9 +222,13 @@ impl CapabilityBoard {
                 fail: summary.fail,
                 not_run: summary.not_run,
                 total: summary.total,
+                verification_complete: summary.verification_complete,
+                verification_partial: summary.verification_partial,
+                verification_not_run: summary.verification_not_run,
             },
             rows: self.rows.iter().map(row_to_json).collect(),
             ipc_smoke: ipc_smoke.map(ipc_smoke_to_json),
+            ipc_smoke_runtime: ipc_smoke.map(ipc_smoke_runtime_to_json),
         };
         let mut rendered =
             serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned());
@@ -222,6 +253,7 @@ pub fn render_ipc_smoke_only(report: &IpcSmokeReport, format: BoardFormat) -> St
             let payload = IpcSmokeOnlyJson {
                 standing_disclosures: &STANDING_DISCLOSURE_ITEMS,
                 ipc_smoke: ipc_smoke_to_json(report),
+                ipc_smoke_runtime: ipc_smoke_runtime_to_json(report),
             };
             let mut rendered =
                 serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned());
@@ -242,8 +274,16 @@ fn write_ipc_smoke_markdown_section(
         Some(s) => {
             let _ = writeln!(
                 out,
-                "Scope: `{}` (local Unix domain socket opaque frame forwarding; zero safety, zero-copy, or SHM claim; evaluated `M01..M16` matrix totals: `{}/{} PASS`, `{} FAIL`, `{} NOT_RUN`).",
-                report.scope, s.pass, s.total, s.fail, s.not_run
+                "Scope: `{}` (local Unix domain socket opaque frame forwarding; zero safety, zero-copy, or SHM claim; evaluated `M01..M16` matrix totals: Compatibility `{}/{} PASS`, `{} FAIL`, `{} NOT_RUN`; Verification `{}/{} COMPLETE`, `{} PARTIAL`, `{} NOT_RUN`).",
+                report.scope,
+                s.pass,
+                s.total,
+                s.fail,
+                s.not_run,
+                s.verification_complete,
+                s.total,
+                s.verification_partial,
+                s.verification_not_run,
             );
         }
         None => {
@@ -309,10 +349,7 @@ fn ipc_smoke_to_json(report: &IpcSmokeReport) -> IpcSmokeJson<'_> {
     IpcSmokeJson {
         status: "PASS",
         scope: report.scope,
-        streamer_bin: report.streamer_bin.display().to_string(),
         streamer_bin_sha256: &report.streamer_bin_sha256,
-        tck_pid: report.tck_pid,
-        streamer_pid: report.streamer_pid,
         tck_revision: &report.tck_revision,
         streamer_revision: &report.streamer_revision,
         disallowed_egress_bytes: report.disallowed_egress_bytes,
@@ -323,11 +360,52 @@ fn ipc_smoke_to_json(report: &IpcSmokeReport) -> IpcSmokeJson<'_> {
         byte_equal: report.byte_equal,
         telemetry_forwarded: report.telemetry.forwarded,
         telemetry_refused: report.telemetry.refused,
-        planted_bug_silent_drop_child_pid: report.planted_bug.silent_drop_child_pid,
         planted_bug_silent_drop_error: &report.planted_bug.silent_drop_error,
-        planted_bug_echo_leak_child_pid: report.planted_bug.echo_leak_child_pid,
         planted_bug_echo_leak_error: &report.planted_bug.echo_leak_error,
+    }
+}
+
+fn ipc_smoke_runtime_to_json(report: &IpcSmokeReport) -> IpcSmokeRuntimeJson<'_> {
+    IpcSmokeRuntimeJson {
+        streamer_bin: report.streamer_bin.display().to_string(),
+        tck_pid: report.tck_pid,
+        streamer_pid: report.streamer_pid,
+        planted_bug_silent_drop_child_pid: report.planted_bug.silent_drop_child_pid,
+        planted_bug_echo_leak_child_pid: report.planted_bug.echo_leak_child_pid,
         streamer_stderr: &report.streamer_stderr,
+    }
+}
+
+fn verification_cell(row: &MatrixRowResult) -> String {
+    let planned_count = row.spec.planned_tools.len();
+    match row.verification {
+        VerificationStatus::NotRun => "NOT_RUN".to_owned(),
+        VerificationStatus::Complete => format!("COMPLETE ({planned_count}/{planned_count})"),
+        VerificationStatus::Partial => {
+            let ran: Vec<&str> = row
+                .spec
+                .planned_tools
+                .iter()
+                .filter(|tool| !row.unrun_planned_tools.contains(tool))
+                .map(|tool| tool.as_str())
+                .collect();
+            let unrun: Vec<&str> = row
+                .unrun_planned_tools
+                .iter()
+                .map(|tool| tool.as_str())
+                .collect();
+            let ran_summary = if ran.is_empty() {
+                "none of planned".to_owned()
+            } else {
+                ran.join(", ")
+            };
+            format!(
+                "PARTIAL ({}/{}: {ran_summary}; not run: {})",
+                ran.len(),
+                planned_count,
+                unrun.join(", ")
+            )
+        }
     }
 }
 
@@ -344,6 +422,7 @@ fn row_to_json(row: &MatrixRowResult) -> RowJson<'_> {
         path: row.spec.path,
         wire_and_safety_mode: row.spec.wire_and_safety_mode,
         copy_rule: row.spec.copy_expectation.rule_kind(),
+        copy_count_source: "probe_declared",
         max_copies,
         expected_copies,
         copy_assertion: row.spec.copy_assertion_summary,
@@ -362,6 +441,9 @@ fn row_to_json(row: &MatrixRowResult) -> RowJson<'_> {
             .iter()
             .map(|t| t.as_str())
             .collect(),
+        unrun_planned_tools: row.unrun_planned_tools.iter().map(|t| t.as_str()).collect(),
+        compatibility: row.status.label(),
+        verification: row.verification.label(),
         status: row.status.label(),
         detail: status_detail(&row.status),
     }
@@ -371,13 +453,13 @@ fn status_detail(status: &RowStatus) -> String {
     match status {
         RowStatus::Pass {
             verified_subcases,
-            max_observed_copies,
+            max_declared_hop_copies,
             total_observed_deliveries,
             total_observed_bytes,
             verified_fault_hooks,
             ..
         } => format!(
-            "{verified_subcases} subcase(s) + {verified_fault_hooks} fault break-test(s) passed; deliveries={total_observed_deliveries}, bytes={total_observed_bytes}, max_copies={max_observed_copies}"
+            "{verified_subcases} subcase(s) + {verified_fault_hooks} fault break-test(s) passed; observed_deliveries={total_observed_deliveries}, observed_bytes={total_observed_bytes}, max_probe_declared_copies_per_hop={max_declared_hop_copies}"
         ),
         RowStatus::Fail { reason, .. } => reason.to_string(),
         RowStatus::NotRun { reason } => reason.clone(),
@@ -391,19 +473,169 @@ fn escape_md_cell(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evaluator::DayOneUnwiredAdapter;
+    use crate::evaluator::{ProbeAdapter, UnwiredAdapter};
     use crate::ipc_smoke::{IPC_SMOKE_SCOPE, PlantedBugReceipt, StreamerTelemetry};
-    use crate::model::{FailReason, VerificationTool};
+    use crate::model::{
+        AbortScrubEvidence, DeliveryObservation, FaultCheckEvidence, FaultInjectionKind,
+        HopCopyCount, MatrixRowSpec, ProbeEvidence, ProbeOutcome, SubcaseKind, SubcaseObservation,
+        VerificationTool,
+    };
     use std::path::PathBuf;
 
+    fn sample_ipc_report(
+        bin: &str,
+        tck_pid: u32,
+        streamer_pid: u32,
+        silent_pid: u32,
+        echo_pid: u32,
+        stderr: &str,
+    ) -> IpcSmokeReport {
+        IpcSmokeReport {
+            scope: IPC_SMOKE_SCOPE,
+            streamer_bin: PathBuf::from(bin),
+            streamer_bin_sha256: "0".repeat(64),
+            tck_pid,
+            streamer_pid,
+            tck_revision: "abc1234".to_owned(),
+            streamer_revision: "def5678".to_owned(),
+            disallowed_egress_bytes: 0,
+            delivered_frames: 1,
+            wire_bytes: 96,
+            metadata_bytes: 16,
+            payload_bytes: 48,
+            byte_equal: true,
+            telemetry: StreamerTelemetry {
+                forwarded: 1,
+                refused: 1,
+            },
+            planted_bug: PlantedBugReceipt {
+                silent_drop_child_pid: silent_pid,
+                silent_drop_error: "missing delivery: expected 1 frame (96 wire bytes), observed 0 frames (0 raw bytes)".to_owned(),
+                echo_leak_child_pid: echo_pid,
+                echo_leak_error: "disallowed-encoding frame leaked 83 bytes on egress (expected 0)".to_owned(),
+            },
+            streamer_stderr: stderr.to_owned(),
+        }
+    }
+
+    struct SplitDemoAdapter;
+
+    impl ProbeAdapter for SplitDemoAdapter {
+        fn run_row(&self, spec: &MatrixRowSpec) -> ProbeOutcome {
+            match spec.id {
+                // M01: PASS + COMPLETE (all planned tools executed)
+                "M01" => ProbeOutcome::Executed(ProbeEvidence {
+                    subcases: vec![SubcaseObservation {
+                        subcase_id: "iceoryx2_native_plain".to_owned(),
+                        observed_sent: 1,
+                        expected_payload_bytes: b"m01-native".to_vec(),
+                        deliveries: vec![DeliveryObservation {
+                            recipient_id: "sub-1".to_owned(),
+                            observed_payload_bytes: b"m01-native".to_vec(),
+                        }],
+                        declared_hop_copies: vec![HopCopyCount {
+                            hop_id: "shm-direct".to_owned(),
+                            declared_copies: 0,
+                        }],
+                        observed_egress_bytes: 10,
+                        observed_refusal_cause: None,
+                        replay_window: None,
+                        black_channel_frames: None,
+                    }],
+                    planted_fault_checks: spec
+                        .required_faults
+                        .iter()
+                        .map(|req| FaultCheckEvidence {
+                            fault: req.fault,
+                            injected_events: 1,
+                            observed_deliveries: 0,
+                            observed_egress_bytes: 0,
+                            observed_refusal_cause: Some(req.expected_refusal_cause),
+                            abort_scrub: None,
+                            detail: "rejected".to_owned(),
+                        })
+                        .collect(),
+                    executed_tools: spec.planned_tools.to_vec(),
+                }),
+                // M02: FAIL + NOT_RUN (empty executed_tools)
+                "M02" => ProbeOutcome::Executed(ProbeEvidence {
+                    subcases: Vec::new(),
+                    planted_fault_checks: Vec::new(),
+                    executed_tools: Vec::new(),
+                }),
+                // M03: PASS + PARTIAL (only 2-Proc executed)
+                "M03" => ProbeOutcome::Executed(ProbeEvidence {
+                    subcases: spec
+                        .required_subcases
+                        .iter()
+                        .map(|sub| {
+                            let SubcaseKind::PositiveDelivery {
+                                required_copy_hops, ..
+                            } = sub.kind
+                            else {
+                                unreachable!()
+                            };
+                            SubcaseObservation {
+                                subcase_id: sub.id.to_owned(),
+                                observed_sent: 1,
+                                expected_payload_bytes: b"m03-proto".to_vec(),
+                                deliveries: vec![DeliveryObservation {
+                                    recipient_id: "sub-1".to_owned(),
+                                    observed_payload_bytes: b"m03-proto".to_vec(),
+                                }],
+                                declared_hop_copies: (1..=required_copy_hops)
+                                    .map(|i| HopCopyCount {
+                                        hop_id: format!("shm-hop-{i}"),
+                                        declared_copies: 1,
+                                    })
+                                    .collect(),
+                                observed_egress_bytes: 9,
+                                observed_refusal_cause: None,
+                                replay_window: None,
+                                black_channel_frames: None,
+                            }
+                        })
+                        .collect(),
+                    planted_fault_checks: spec
+                        .required_faults
+                        .iter()
+                        .map(|req| FaultCheckEvidence {
+                            fault: req.fault,
+                            injected_events: 1,
+                            observed_deliveries: 0,
+                            observed_egress_bytes: 0,
+                            observed_refusal_cause: Some(req.expected_refusal_cause),
+                            abort_scrub: (req.fault == FaultInjectionKind::CodecAbortAfterReserve)
+                                .then(|| AbortScrubEvidence {
+                                    slot_bytes_readback: vec![0_u8; 32],
+                                    sender_counter_before: 10,
+                                    sender_counter_after: 11,
+                                }),
+                            detail: "scrubbed".to_owned(),
+                        })
+                        .collect(),
+                    executed_tools: vec![VerificationTool::TwoProc],
+                }),
+                _ => ProbeOutcome::NotRun {
+                    reason: spec.unwired_not_run_reason.to_owned(),
+                },
+            }
+        }
+    }
+
     #[test]
-    fn day_one_markdown_and_json_boards_separate_planned_from_executed_tools_and_drop_iceoryx2_qm()
+    fn unwired_markdown_and_json_boards_separate_planned_from_executed_tools_and_drop_iceoryx2_qm()
     {
-        let board = CapabilityBoard::evaluate(&DayOneUnwiredAdapter);
+        let board = CapabilityBoard::evaluate(&UnwiredAdapter);
         let md = board.render_markdown();
         assert!(md.contains(STANDING_DISCLOSURES));
-        assert!(md.contains("**0/16 PASS** (0 FAIL, 16 NOT_RUN)"));
-        assert!(md.contains("| Planned Tools | Executed Tools |"));
+        assert!(md.contains(
+            "Compatibility: **0/16 PASS** (0 FAIL, 16 NOT_RUN) · Verification: **0/16 COMPLETE** (0 PARTIAL, 16 NOT_RUN)"
+        ));
+        assert!(md.contains("| Copy Assertion (Probe-Declared) |"));
+        assert!(md.contains(
+            "| Planned Tools | Executed Tools | Compatibility | Verification | Detail |"
+        ));
         assert!(md.contains("| M01 |"));
         assert!(md.contains("| M16 |"));
         assert!(!md.contains("Oracle"));
@@ -418,11 +650,17 @@ mod tests {
         assert_eq!(parsed["summary"]["fail"], 0);
         assert_eq!(parsed["summary"]["not_run"], 16);
         assert_eq!(parsed["summary"]["total"], 16);
+        assert_eq!(parsed["summary"]["verification_complete"], 0);
+        assert_eq!(parsed["summary"]["verification_partial"], 0);
+        assert_eq!(parsed["summary"]["verification_not_run"], 16);
 
         let rows = parsed["rows"].as_array().expect("rows array");
         assert_eq!(rows.len(), 16);
         for row in rows {
+            assert_eq!(row["compatibility"], "NOT_RUN");
+            assert_eq!(row["verification"], "NOT_RUN");
             assert_eq!(row["status"], "NOT_RUN");
+            assert_eq!(row["copy_count_source"], "probe_declared");
             assert!(
                 row["executed_tools"]
                     .as_array()
@@ -433,7 +671,11 @@ mod tests {
             let planned = row["planned_tools"]
                 .as_array()
                 .expect("planned_tools array");
+            let unrun = row["unrun_planned_tools"]
+                .as_array()
+                .expect("unrun_planned_tools array");
             assert!(!planned.is_empty());
+            assert_eq!(unrun, planned);
             for tool in planned {
                 assert_ne!(tool, "Oracle");
             }
@@ -447,52 +689,117 @@ mod tests {
     }
 
     #[test]
-    fn ipc_smoke_markdown_section_computes_dynamic_board_totals_instead_of_hardcoding() {
-        let mut board = CapabilityBoard::evaluate(&DayOneUnwiredAdapter);
-        board.rows[0].status = RowStatus::Pass {
-            verified_subcases: 1,
-            max_observed_copies: 0,
-            total_observed_deliveries: 1,
-            total_observed_bytes: 64,
-            verified_fault_hooks: 1,
-            executed_tools: vec![VerificationTool::TwoProc],
-        };
-        board.rows[1].status = RowStatus::Fail {
-            reason: FailReason::ZeroSentAttempted {
-                subcase_id: "iceoryx2_native_e2e_p1".to_owned(),
-            },
-            executed_tools: vec![VerificationTool::TwoProc],
-        };
+    fn split_status_renders_partial_vs_complete_verification_and_probe_declared_copy_detail() {
+        let board = CapabilityBoard::evaluate(&SplitDemoAdapter);
+        let md = board.render_markdown();
+        assert!(!md.contains('!'));
+        assert!(md.contains(
+            "Compatibility: **2/16 PASS** (1 FAIL, 13 NOT_RUN) · Verification: **1/16 COMPLETE** (1 PARTIAL, 14 NOT_RUN)"
+        ));
+        assert!(md.contains("| PASS | COMPLETE (6/6) |"));
+        assert!(md.contains(
+            "| PASS | PARTIAL (1/6: 2-Proc; not run: StaticVectors, Miri, Kani, Aeneas, ELF-QEMU) |"
+        ));
+        assert!(md.contains("max_probe_declared_copies_per_hop=1"));
+        assert!(md.contains("max_probe_declared_copies_per_hop=0"));
 
-        let fake_report = IpcSmokeReport {
-            scope: IPC_SMOKE_SCOPE,
-            streamer_bin: PathBuf::from("/tmp/fake-streamer"),
-            streamer_bin_sha256: "0".repeat(64),
-            tck_pid: 100,
-            streamer_pid: 200,
-            tck_revision: "abc1234".to_owned(),
-            streamer_revision: "def5678".to_owned(),
-            disallowed_egress_bytes: 0,
-            delivered_frames: 1,
-            wire_bytes: 96,
-            metadata_bytes: 8,
-            payload_bytes: 56,
-            byte_equal: true,
-            telemetry: StreamerTelemetry {
-                forwarded: 1,
-                refused: 1,
-            },
-            planted_bug: PlantedBugReceipt {
-                silent_drop_child_pid: 201,
-                silent_drop_error: "missing delivery: observed 0 frames".to_owned(),
-                echo_leak_child_pid: 202,
-                echo_leak_error: "disallowed frame leaked 89 bytes".to_owned(),
-            },
-            streamer_stderr: "forwarded=1 refused=1".to_owned(),
-        };
+        let json_text = board.render_json();
+        assert!(!json_text.contains('!'));
+        let doc: serde_json::Value =
+            serde_json::from_str(&json_text).expect("rendered split JSON must parse");
+        assert_eq!(doc["summary"]["pass"], 2);
+        assert_eq!(doc["summary"]["fail"], 1);
+        assert_eq!(doc["summary"]["not_run"], 13);
+        assert_eq!(doc["summary"]["verification_complete"], 1);
+        assert_eq!(doc["summary"]["verification_partial"], 1);
+        assert_eq!(doc["summary"]["verification_not_run"], 14);
 
-        let md = board.render_with_ipc_smoke(BoardFormat::Markdown, Some(&fake_report));
-        assert!(md.contains("`1/16 PASS`, `1 FAIL`, `14 NOT_RUN`"));
-        assert!(!md.contains("`0/16 PASS`, `16 NOT_RUN`"));
+        let m01 = &doc["rows"][0];
+        assert_eq!(m01["compatibility"], "PASS");
+        assert_eq!(m01["verification"], "COMPLETE");
+        assert_eq!(m01["status"], "PASS");
+        assert!(m01["unrun_planned_tools"].as_array().unwrap().is_empty());
+
+        let m02 = &doc["rows"][1];
+        assert_eq!(m02["compatibility"], "FAIL");
+        assert_eq!(m02["verification"], "NOT_RUN");
+        assert_eq!(m02["status"], "FAIL");
+
+        let m03 = &doc["rows"][2];
+        assert_eq!(m03["compatibility"], "PASS");
+        assert_eq!(m03["verification"], "PARTIAL");
+        assert_eq!(m03["status"], "PASS");
+        assert_eq!(
+            m03["unrun_planned_tools"],
+            serde_json::json!(["StaticVectors", "Miri", "Kani", "Aeneas", "ELF-QEMU"])
+        );
+    }
+
+    #[test]
+    fn ipc_smoke_markdown_and_json_separate_volatile_runtime_from_deterministic_canonical_fields() {
+        let board = CapabilityBoard::evaluate(&SplitDemoAdapter);
+        let report_a = sample_ipc_report(
+            "/tmp/host-a/up-streamer",
+            100,
+            200,
+            201,
+            202,
+            "run-a: forwarded=1 refused=1",
+        );
+        let report_b = sample_ipc_report(
+            "/opt/host-b/up-streamer",
+            9100,
+            9200,
+            9201,
+            9202,
+            "run-b: forwarded=1 refused=1",
+        );
+
+        let md = board.render_with_ipc_smoke(BoardFormat::Markdown, Some(&report_a));
+        assert!(md.contains(
+            "Compatibility `2/16 PASS`, `1 FAIL`, `13 NOT_RUN`; Verification `1/16 COMPLETE`, `1 PARTIAL`, `14 NOT_RUN`"
+        ));
+        assert!(!md.contains('!'));
+
+        let json_a_str = board.render_with_ipc_smoke(BoardFormat::Json, Some(&report_a));
+        let json_b_str = board.render_with_ipc_smoke(BoardFormat::Json, Some(&report_b));
+        let doc_a: serde_json::Value = serde_json::from_str(&json_a_str).expect("parse json_a");
+        let doc_b: serde_json::Value = serde_json::from_str(&json_b_str).expect("parse json_b");
+
+        // Canonical board + ipc_smoke JSON must be byte-identical across volatile runtime changes.
+        assert_eq!(doc_a["standing_disclosures"], doc_b["standing_disclosures"]);
+        assert_eq!(doc_a["summary"], doc_b["summary"]);
+        assert_eq!(doc_a["rows"], doc_b["rows"]);
+        assert_eq!(doc_a["ipc_smoke"], doc_b["ipc_smoke"]);
+
+        // Volatile fields must live exclusively in ipc_smoke_runtime.
+        for volatile_key in [
+            "tck_pid",
+            "streamer_pid",
+            "planted_bug_silent_drop_child_pid",
+            "planted_bug_echo_leak_child_pid",
+            "streamer_stderr",
+            "streamer_bin",
+        ] {
+            assert!(
+                doc_a["ipc_smoke"].get(volatile_key).is_none(),
+                "volatile key '{volatile_key}' must not appear in deterministic ipc_smoke block"
+            );
+            assert!(
+                doc_a["ipc_smoke_runtime"].get(volatile_key).is_some(),
+                "volatile key '{volatile_key}' must be preserved in ipc_smoke_runtime"
+            );
+        }
+        assert_ne!(doc_a["ipc_smoke_runtime"], doc_b["ipc_smoke_runtime"]);
+
+        // Standalone --ipc-smoke --json follows the exact same deterministic/runtime split.
+        let only_a: serde_json::Value =
+            serde_json::from_str(&render_ipc_smoke_only(&report_a, BoardFormat::Json))
+                .expect("parse standalone json_a");
+        let only_b: serde_json::Value =
+            serde_json::from_str(&render_ipc_smoke_only(&report_b, BoardFormat::Json))
+                .expect("parse standalone json_b");
+        assert_eq!(only_a["ipc_smoke"], only_b["ipc_smoke"]);
+        assert_ne!(only_a["ipc_smoke_runtime"], only_b["ipc_smoke_runtime"]);
     }
 }

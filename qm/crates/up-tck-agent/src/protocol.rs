@@ -3,9 +3,9 @@
 //! Fail-closed TCK TCP JSON control protocol state machine.
 //!
 //! Aligns request shapes with upstream Behave (`authority_name`, nested
-//! `data.payload`, and top-level `payload`). Unwired Day-1 transport actions
+//! `data.payload`, and top-level `payload`). Unwired transport actions
 //! explicitly return `UNIMPLEMENTED` (`12`), and unsolicited `onreceive` push
-//! delivery remains `UNIMPLEMENTED` until Wave 1-2 transport backends are wired.
+//! delivery remains `UNIMPLEMENTED` until transport backends are wired.
 
 use std::collections::BTreeMap;
 
@@ -176,7 +176,7 @@ pub trait TransportBackend {
     fn unregister_listener(&mut self, filter_key: &str, handle: ListenerHandle) -> Status;
 }
 
-/// Day-1 fail-closed backend used until Wave 1-2 transport crates are linked into `up-tck`.
+/// Fail-closed placeholder backend used when no live transport crate is wired.
 ///
 /// Every data-plane action explicitly returns `UNIMPLEMENTED` (`12`) rather than faking `OK`.
 #[derive(Debug, Clone, Copy)]
@@ -185,7 +185,7 @@ pub struct UnwiredBackend {
 }
 
 impl UnwiredBackend {
-    /// Creates an unwired Day-1 fail-closed backend for `kind`.
+    /// Creates an unwired fail-closed backend for `kind`.
     #[must_use]
     pub const fn new(kind: TransportKind) -> Self {
         Self { kind }
@@ -305,7 +305,7 @@ impl<B: TransportBackend> AgentSession<B> {
     ///
     /// Note: unsolicited `onreceive` emission from live transport listeners is
     /// currently `UNIMPLEMENTED` in [`crate::runner::run_tcp_session`] until
-    /// Wave 1-2 transport backends are wired.
+    /// transport backends are wired.
     #[must_use]
     pub fn onreceive_message(&self, data: JsonValue) -> JsonValue {
         let mut root = JsonMap::new();

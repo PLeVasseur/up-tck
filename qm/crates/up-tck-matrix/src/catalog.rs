@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exact `M01..M16` 2x2x2 + Streamer compatibility matrix catalog from `MAT-12` and `MAT-13`,
+//! Exact `M01..M16` 2x2x2 + Streamer compatibility matrix catalog,
 //! enforcing locked safety-vs-QM boundaries (`iceoryx2` and `LoLa` are Safety-only, never QM),
 //! explicit Direct Safety Serialized Plain coverage, per-subcase coverage for combined rows,
 //! multi-recipient fan-out on `M16`, and separated `planned_tools` metadata (zero `Oracle` tags).
@@ -11,7 +11,7 @@ use crate::model::{
     VerificationTool,
 };
 
-/// Total number of rows in the Wave 0-2 compatibility matrix.
+/// Total number of rows in the compatibility matrix.
 pub const MATRIX_ROW_COUNT: usize = 16;
 
 /// Returns the complete ordered `M01..M16` matrix specification.
@@ -31,6 +31,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 kind: SubcaseKind::PositiveDelivery {
                     expected_recipients: 1,
                     copy_expectation: CopyExpectation::ZeroCopy,
+                    required_copy_hops: 1,
+                    require_black_channel_frame_match: false,
                 },
             }],
             required_faults: &[RequiredFaultSpec {
@@ -47,7 +49,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::ElfQemu,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "up-transport-iceoryx2-rust and up-wire-native probe not wired (Day-1 bootstrap)",
+            unwired_not_run_reason: "up-transport-iceoryx2-rust and up-wire-native probe not wired yet",
         },
         MatrixRowSpec {
             id: "M02",
@@ -61,6 +63,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 kind: SubcaseKind::PositiveDelivery {
                     expected_recipients: 1,
                     copy_expectation: CopyExpectation::ZeroCopy,
+                    required_copy_hops: 1,
+                    require_black_channel_frame_match: false,
                 },
             }],
             required_faults: &[
@@ -85,7 +89,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::ElfQemu,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "up-transport-iceoryx2-rust and multi-span E2E probe not wired (Day-1 bootstrap)",
+            unwired_not_run_reason: "up-transport-iceoryx2-rust and multi-span E2E probe not wired yet",
         },
         MatrixRowSpec {
             id: "M03",
@@ -100,6 +104,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
                         copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                        required_copy_hops: 1,
+                        require_black_channel_frame_match: false,
                     },
                 },
                 SubcaseSpec {
@@ -107,15 +113,24 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
                         copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                        required_copy_hops: 1,
+                        require_black_channel_frame_match: false,
                     },
                 },
             ],
-            required_faults: &[RequiredFaultSpec {
-                fault: FaultInjectionKind::CodecAbortAfterReserve,
-                expected_refusal_cause: RefusalCause::CodecAbortScrubbed,
-                egress_rule: FaultEgressRule::MustBeZeroEgress,
-            }],
-            planted_fault_summary: "Fail codec after reserve -> seq advances, slot wiped",
+            required_faults: &[
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::CodecAbortAfterReserve,
+                    expected_refusal_cause: RefusalCause::CodecAbortScrubbed,
+                    egress_rule: FaultEgressRule::MustBeZeroEgress,
+                },
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::BitFlip,
+                    expected_refusal_cause: RefusalCause::InvalidE2eIntegrity,
+                    egress_rule: FaultEgressRule::MustBeZeroDelivery,
+                },
+            ],
+            planted_fault_summary: "Fail codec after reserve -> seq advances, slot wiped; 1-bit E2E flip -> DATA_LOSS",
             planned_tools: &[
                 VerificationTool::StaticVectors,
                 VerificationTool::Miri,
@@ -124,7 +139,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::ElfQemu,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "up-transport-iceoryx2-rust and Protobuf Plain/E2E probe not wired (Day-1 bootstrap)",
+            unwired_not_run_reason: "up-transport-iceoryx2-rust and Protobuf Plain/E2E probe not run (unwired)",
         },
         MatrixRowSpec {
             id: "M04",
@@ -139,6 +154,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
                         copy_expectation: CopyExpectation::ZeroCopy,
+                        required_copy_hops: 1,
+                        require_black_channel_frame_match: false,
                     },
                 },
                 SubcaseSpec {
@@ -146,6 +163,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
                         copy_expectation: CopyExpectation::ZeroCopy,
+                        required_copy_hops: 1,
+                        require_black_channel_frame_match: false,
                     },
                 },
             ],
@@ -171,7 +190,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::ElfQemu,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "up-transport-lola-rust safety-core/C++ FFI binding not wired (Wave 2)",
+            unwired_not_run_reason: "up-transport-lola-rust safety-core/C++ FFI binding not wired yet",
         },
         MatrixRowSpec {
             id: "M05",
@@ -186,6 +205,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
                         copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                        required_copy_hops: 1,
+                        require_black_channel_frame_match: false,
                     },
                 },
                 SubcaseSpec {
@@ -193,6 +214,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
                         copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                        required_copy_hops: 1,
+                        require_black_channel_frame_match: false,
                     },
                 },
             ],
@@ -217,7 +240,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::ElfQemu,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "up-transport-lola-rust and XCDR2 Plain/E2E probe not wired (Wave 2)",
+            unwired_not_run_reason: "up-transport-lola-rust and XCDR2 Plain/E2E probe not wired yet",
         },
         MatrixRowSpec {
             id: "M06",
@@ -231,6 +254,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 kind: SubcaseKind::PositiveDelivery {
                     expected_recipients: 1,
                     copy_expectation: CopyExpectation::ExactCopies { expected_copies: 1 },
+                    required_copy_hops: 1,
+                    require_black_channel_frame_match: false,
                 },
             }],
             required_faults: &[RequiredFaultSpec {
@@ -246,7 +271,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::Kani,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "Safety Streamer and iceoryx2 bindings not wired (Wave 1-2)",
+            unwired_not_run_reason: "Safety Streamer and iceoryx2 bindings not wired yet",
         },
         MatrixRowSpec {
             id: "M07",
@@ -261,6 +286,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
                         copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                        required_copy_hops: 1,
+                        require_black_channel_frame_match: false,
                     },
                 },
                 SubcaseSpec {
@@ -268,6 +295,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
                         copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                        required_copy_hops: 1,
+                        require_black_channel_frame_match: false,
                     },
                 },
             ],
@@ -291,7 +320,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::Loom,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "Safety Streamer, iceoryx2, and LoLa bindings not wired (Wave 2)",
+            unwired_not_run_reason: "Safety Streamer, iceoryx2, and LoLa bindings not wired yet",
         },
         MatrixRowSpec {
             id: "M08",
@@ -305,6 +334,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 kind: SubcaseKind::PositiveDelivery {
                     expected_recipients: 1,
                     copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                    required_copy_hops: 2,
+                    require_black_channel_frame_match: true,
                 },
             }],
             required_faults: &[RequiredFaultSpec {
@@ -320,7 +351,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::Aeneas,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "QM Streamer, iceoryx2, and zenoh transports not wired (Wave 1)",
+            unwired_not_run_reason: "QM Streamer, iceoryx2, and zenoh transports not wired yet",
         },
         MatrixRowSpec {
             id: "M09",
@@ -334,6 +365,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 kind: SubcaseKind::PositiveDelivery {
                     expected_recipients: 1,
                     copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                    required_copy_hops: 2,
+                    require_black_channel_frame_match: true,
                 },
             }],
             required_faults: &[
@@ -355,7 +388,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::Aeneas,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "QM Streamer, iceoryx2, and zenoh replay probe not wired (Wave 1)",
+            unwired_not_run_reason: "QM Streamer, iceoryx2, and zenoh replay probe not wired yet",
         },
         MatrixRowSpec {
             id: "M10",
@@ -369,6 +402,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 kind: SubcaseKind::PositiveDelivery {
                     expected_recipients: 1,
                     copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                    required_copy_hops: 2,
+                    require_black_channel_frame_match: true,
                 },
             }],
             required_faults: &[RequiredFaultSpec {
@@ -383,7 +418,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::Miri,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "LoLa, QM Streamer, and mqtt5 broker probe not wired (Wave 2)",
+            unwired_not_run_reason: "LoLa, QM Streamer, and mqtt5 broker probe not wired yet",
         },
         MatrixRowSpec {
             id: "M11",
@@ -398,6 +433,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
                         copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                        required_copy_hops: 1,
+                        require_black_channel_frame_match: false,
                     },
                 },
                 SubcaseSpec {
@@ -405,6 +442,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
                         copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                        required_copy_hops: 1,
+                        require_black_channel_frame_match: false,
                     },
                 },
                 SubcaseSpec {
@@ -412,6 +451,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
                         copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                        required_copy_hops: 1,
+                        require_black_channel_frame_match: false,
                     },
                 },
             ],
@@ -433,7 +474,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::Stateright,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "zenoh, mqtt5, QM Streamer, and foreign peer runner not wired (Wave 2)",
+            unwired_not_run_reason: "zenoh, mqtt5, QM Streamer, and foreign peer runner not wired yet",
         },
         MatrixRowSpec {
             id: "M12",
@@ -464,6 +505,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
                         copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                        required_copy_hops: 1,
+                        require_black_channel_frame_match: false,
                     },
                 },
             ],
@@ -478,7 +521,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::Stateright,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "QM Streamer checkNative refusal probe not wired (Wave 1-2)",
+            unwired_not_run_reason: "QM Streamer checkNative refusal probe not wired yet",
         },
         MatrixRowSpec {
             id: "M13",
@@ -535,7 +578,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::Aeneas,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "Streamer E2E negative and ASIL setup misuse probe not wired (Wave 1)",
+            unwired_not_run_reason: "Streamer E2E negative and ASIL setup misuse probe not wired yet",
         },
         MatrixRowSpec {
             id: "M14",
@@ -550,6 +593,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
                         copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                        required_copy_hops: 1,
+                        require_black_channel_frame_match: false,
                     },
                 },
                 SubcaseSpec {
@@ -557,6 +602,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
                         copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                        required_copy_hops: 1,
+                        require_black_channel_frame_match: false,
                     },
                 },
                 SubcaseSpec {
@@ -587,7 +634,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::Loom,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "L2 RPC echo/timeout/cancel Streamer probe not wired (Wave 1)",
+            unwired_not_run_reason: "L2 RPC echo/timeout/cancel Streamer probe not wired yet",
         },
         MatrixRowSpec {
             id: "M15",
@@ -602,6 +649,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
                         copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
+                        required_copy_hops: 1,
+                        require_black_channel_frame_match: false,
                     },
                 },
                 SubcaseSpec {
@@ -631,7 +680,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::Stateright,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "up-subscription-rust v4 wildcard L3 probe not wired (Wave 2)",
+            unwired_not_run_reason: "up-subscription-rust v4 wildcard L3 probe not wired yet",
         },
         MatrixRowSpec {
             id: "M16",
@@ -645,6 +694,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 kind: SubcaseKind::PositiveDelivery {
                     expected_recipients: 2,
                     copy_expectation: CopyExpectation::ZeroCopy,
+                    required_copy_hops: 1,
+                    require_black_channel_frame_match: false,
                 },
             }],
             required_faults: &[
@@ -667,7 +718,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::ElfQemu,
                 VerificationTool::TwoProc,
             ],
-            day_one_not_run_reason: "Multi-PID iceoryx2 custody harness not wired (Wave 1)",
+            unwired_not_run_reason: "Multi-PID iceoryx2 custody harness not wired yet",
         },
     ]
 }

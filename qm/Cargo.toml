@@ -14,6 +14,10 @@ license = "Apache-2.0"
 [workspace.dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+up-core = { git = "https://github.com/PLeVasseur/up-rust", rev = "49c07c4c7a7998694c76c4c627ef936f0e1fe63a", default-features = false }
+up-wire-protobuf-core = { git = "https://github.com/PLeVasseur/up-wire-protobuf-rust", rev = "de6bf314953bc5cd7cfee8445304cdb075f05fe8", default-features = false }
+up-wire-e2e = { git = "https://github.com/PLeVasseur/up-wire-e2e-rust", rev = "c8a846a1de64e29dd1c4a1633d12bb4becdf0d80", default-features = false }
+up-transport-iceoryx2 = { git = "https://github.com/PLeVasseur/up-transport-iceoryx2-rust", rev = "6fece6e2e7dbcc2a71014382479639422d7ab647", default-features = false }
 
 [profile.release]
 overflow-checks = true

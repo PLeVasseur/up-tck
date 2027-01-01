@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Data model for the `M01..M16` compatibility matrix, per-subcase observed
-//! evidence, typed planted-fault hooks, planned vs executed tool tracking, and
-//! zero self-deception row statuses.
+//! evidence and probe-declared per-hop copy counts, typed planted-fault hooks
+//! (including post-abort SHM slot readback), planned vs executed tool tracking,
+//! split `Compatibility` vs `Verification` statuses, and zero self-deception
+//! scoring.
 
 use std::fmt;
 
@@ -18,7 +20,7 @@ pub const STANDING_DISCLOSURE_ITEMS: [&str; 5] = [
     "PRODUCT_QUALIFICATION_PASS = false",
 ];
 
-/// High-level matrix group matching `MAT-12` and `MAT-13`.
+/// High-level compatibility matrix row category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RowCategory {
     /// Direct `no_std` safety SHM app-to-app paths (`iceoryx2`, `LoLa`).
@@ -47,7 +49,7 @@ impl RowCategory {
     }
 }
 
-/// Verification tool planned or executed for a matrix row (`ORC-07` / `ORC-10` accurate mapping).
+/// Verification tool planned or executed for a matrix row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VerificationTool {
     /// Static offline wire and protocol golden vectors (spec-exported and upstream/OASIS).
@@ -85,16 +87,16 @@ impl VerificationTool {
     }
 }
 
-/// Explicit copy-count or negative-refusal budget enforced by the evaluator.
+/// Explicit per-hop probe-declared copy-count or negative-refusal budget enforced by the evaluator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyExpectation {
-    /// Positive delivery row: strictly zero payload copies permitted (`observed_copies == 0`).
+    /// Positive delivery row: strictly zero probe-declared copies permitted on every hop (`declared_copies == 0`).
     ZeroCopy,
-    /// Positive delivery row: exact copy count required (e.g. `M06` 1 opaque copy on `iceoryx2 0.11`).
+    /// Positive delivery row: exact probe-declared copy count required per hop (e.g. `M06` 1 opaque copy on `iceoryx2 0.11`).
     ExactCopies { expected_copies: u32 },
-    /// Positive delivery row: at most `max_copies` copies permitted.
+    /// Positive delivery row: at most `max_copies` probe-declared copies permitted per hop.
     MaxCopies { max_copies: u32 },
-    /// Negative refusal row: zero egress bytes, zero deliveries, and zero copies permitted.
+    /// Negative refusal row: zero egress bytes, zero deliveries, and zero probe-declared copies permitted.
     ZeroEgressBytes,
     /// Negative refusal row: zero deliveries permitted.
     ZeroDelivery,
@@ -322,12 +324,17 @@ pub enum ReplayWindowRule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubcaseKind {
     /// Positive delivery subcase requiring exact recipient count, byte-for-byte
-    /// payload equality against the transmitted reference bytes, and copy budget.
+    /// payload equality against the transmitted reference bytes, exact per-hop
+    /// probe-declared copy coverage, and optional Black-Channel frame equality.
     PositiveDelivery {
         /// Number of distinct independent subscribers expected per sent frame.
         expected_recipients: u32,
-        /// Copy budget enforced on this subcase.
+        /// Per-hop probe-declared copy budget enforced on this subcase.
         copy_expectation: CopyExpectation,
+        /// Exact number of transport/SHM hops that must be declared in `declared_hop_copies`.
+        required_copy_hops: usize,
+        /// Whether Black-Channel boundary frame equality (`first_shm_egress_bytes == last_shm_ingress_bytes`) is required.
+        require_black_channel_frame_match: bool,
     },
     /// Negative refusal subcase requiring explicit refusal cause, zero deliveries,
     /// optional zero egress bytes, and optional unchanged replay window state.
@@ -365,18 +372,18 @@ pub struct MatrixRowSpec {
     pub wire_and_safety_mode: &'static str,
     /// Primary copy or refusal budget rendered on the board.
     pub copy_expectation: CopyExpectation,
-    /// Human-readable zero-copy / copy assertion from `MAT-12`.
+    /// Human-readable zero-copy or copy-count assertion for the matrix board.
     pub copy_assertion_summary: &'static str,
     /// Required distinct subcases that must ALL be observed before `Pass`.
     pub required_subcases: &'static [SubcaseSpec],
     /// Required planted-fault checks that must ALL be observed before `Pass`.
     pub required_faults: &'static [RequiredFaultSpec],
-    /// Human-readable planted-fault break-test expectation from `MAT-12`.
+    /// Human-readable planted-fault break-test expectation for the matrix board.
     pub planted_fault_summary: &'static str,
     /// Planned verification tools intended for this row (never reported as executed evidence).
     pub planned_tools: &'static [VerificationTool],
-    /// Honest Day-1 reason this row cannot run yet.
-    pub day_one_not_run_reason: &'static str,
+    /// Reason this row is reported as `NOT_RUN` when unwired.
+    pub unwired_not_run_reason: &'static str,
 }
 
 /// One receiver-side delivery observation for a positive subcase.
@@ -402,7 +409,44 @@ pub struct ReplayWindowSnapshot {
     pub after_bitmap: u64,
 }
 
-/// Raw observed evidence for one named subcase (no self-reported pass boolean).
+/// Probe-declared payload copy count for one named transport/SHM hop.
+///
+/// Copy counts are declared by the probe per hop rather than measured via
+/// hardware memory instrumentation; payload equality, delivery conservation,
+/// abort readback, and Black-Channel frame equality remain directly observed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopCopyCount {
+    /// Non-empty unique hop identifier within the subcase (e.g. `"shm-ingress"`, `"shm-egress"`).
+    pub hop_id: String,
+    /// Probe-declared payload copy count for this hop.
+    pub declared_copies: u32,
+}
+
+/// Observed protected frame bytes captured at the first SHM egress and the
+/// last SHM ingress across a cross-domain Black-Channel path (`M08..M10`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlackChannelFrameEvidence {
+    /// Observed protected frame bytes leaving the first safety SHM leg.
+    pub first_shm_egress_bytes: Vec<u8>,
+    /// Observed protected frame bytes entering the last safety SHM leg.
+    pub last_shm_ingress_bytes: Vec<u8>,
+}
+
+/// Observed post-abort SHM slot readback and sender counter progression for
+/// `FaultInjectionKind::CodecAbortAfterReserve` (`M03`, aligned with `v0` SHM
+/// sender-local counter on Plain and E2E counter on Protected).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbortScrubEvidence {
+    /// Observed bytes read back from the aborted slot (must be non-empty and all zero).
+    pub slot_bytes_readback: Vec<u8>,
+    /// Sender counter observed immediately before the aborted send attempt.
+    pub sender_counter_before: u64,
+    /// Sender counter observed immediately after abort (must equal `sender_counter_before + 1`).
+    pub sender_counter_after: u64,
+}
+
+/// Raw observed evidence and probe-declared per-hop copy counts for one named
+/// subcase (no self-reported pass boolean).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubcaseObservation {
     /// Subcase identifier matching [`SubcaseSpec::id`].
@@ -413,21 +457,23 @@ pub struct SubcaseObservation {
     pub expected_payload_bytes: Vec<u8>,
     /// Concrete receiver-side deliveries observed.
     pub deliveries: Vec<DeliveryObservation>,
-    /// Observed payload copy count across the asserted hop/leg.
-    pub observed_copies: u32,
+    /// Probe-declared payload copy counts per transport/SHM hop.
+    pub declared_hop_copies: Vec<HopCopyCount>,
     /// Raw egress bytes observed on the protected leg (enforced `== 0` on zero-egress refusals).
     pub observed_egress_bytes: usize,
     /// Explicit refusal cause observed on negative refusal subcases.
     pub observed_refusal_cause: Option<RefusalCause>,
     /// Before/after replay window snapshot when required by the subcase.
     pub replay_window: Option<ReplayWindowSnapshot>,
+    /// Observed Black-Channel egress/ingress frames when required (`M08..M10`).
+    pub black_channel_frames: Option<BlackChannelFrameEvidence>,
 }
 
 /// Raw observed evidence for a single planted-fault injection check.
 ///
 /// Contains zero self-reported pass/fail booleans; the evaluator derives
 /// acceptance or `FalseGreenDetected` directly from observed injection counts,
-/// delivery/egress counts, and explicit refusal causes.
+/// delivery/egress counts, explicit refusal causes, and post-abort slot readback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FaultCheckEvidence {
     /// Which fault hook was injected.
@@ -440,6 +486,9 @@ pub struct FaultCheckEvidence {
     pub observed_egress_bytes: usize,
     /// Explicit refusal or verifier rejection cause actually observed.
     pub observed_refusal_cause: Option<RefusalCause>,
+    /// Required for `FaultInjectionKind::CodecAbortAfterReserve`: post-abort
+    /// slot byte readback and sender counter progression.
+    pub abort_scrub: Option<AbortScrubEvidence>,
     /// Diagnostic detail captured during the break-test.
     pub detail: String,
 }
@@ -470,6 +519,14 @@ pub enum ProbeOutcome {
 /// Concrete reason a row was scored `Fail`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailReason {
+    /// Probe reported an empty `executed_tools` list on an executed row.
+    EmptyExecutedTools,
+    /// Probe reported the same verification tool more than once in `executed_tools`.
+    DuplicateExecutedTool { tool: VerificationTool },
+    /// Probe reported a verification tool not listed in `spec.planned_tools`.
+    UnexpectedExecutedTool { tool: VerificationTool },
+    /// Probe omitted a mandatory verification tool (such as `TwoProc`) planned for this row.
+    MissingRequiredTool { tool: VerificationTool },
     /// Duplicate subcase record submitted for the same subcase ID.
     DuplicateSubcaseRecord { subcase_id: String },
     /// Unrecognized subcase ID submitted that is not in the row specification.
@@ -535,18 +592,33 @@ pub enum FailReason {
         fault: FaultInjectionKind,
         detail: String,
     },
-    /// Observed copy count exceeded the subcase's copy/zero-copy budget.
+    /// Probe did not declare the exact number of transport/SHM copy hops required by the subcase.
+    HopCopyCountMismatch {
+        subcase_id: String,
+        expected_hops: usize,
+        declared_hops: usize,
+    },
+    /// Probe declared an empty or whitespace-only hop identifier.
+    EmptyHopId { subcase_id: String },
+    /// Probe declared the same `hop_id` more than once within one subcase.
+    DuplicateHopId { subcase_id: String, hop_id: String },
+    /// Probe-declared copy count exceeded the subcase's per-hop copy/zero-copy budget.
     CopyBudgetExceeded {
         subcase_id: String,
+        hop_id: String,
         max_allowed: u32,
-        observed: u32,
+        declared: u32,
     },
-    /// Observed copy count did not match an exact-copy requirement (e.g. `M06` with 0 copies).
+    /// Probe-declared copy count did not match an exact-copy requirement (e.g. `M06` with 0 copies).
     CopyCountMismatch {
         subcase_id: String,
+        hop_id: String,
         expected: u32,
-        observed: u32,
+        declared: u32,
     },
+    /// Cross-domain Black-Channel subcase omitted frame bytes, supplied empty bytes,
+    /// or observed divergence between first SHM egress and last SHM ingress frames.
+    BlackChannelFrameMissingOrMismatch { subcase_id: String, detail: String },
     /// One or more required planted-fault hooks were omitted from probe evidence.
     MissingFaultHookCoverage { missing: Vec<FaultInjectionKind> },
     /// Negative refusal subcase leaked nonzero egress bytes.
@@ -564,6 +636,24 @@ pub enum FailReason {
 impl fmt::Display for FailReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EmptyExecutedTools => {
+                write!(f, "executed_tools must be non-empty on an executed row")
+            }
+            Self::DuplicateExecutedTool { tool } => write!(
+                f,
+                "duplicate verification tool '{}' in executed_tools",
+                tool.as_str()
+            ),
+            Self::UnexpectedExecutedTool { tool } => write!(
+                f,
+                "unexpected verification tool '{}' not listed in planned_tools",
+                tool.as_str()
+            ),
+            Self::MissingRequiredTool { tool } => write!(
+                f,
+                "missing required verification tool '{}' in executed_tools",
+                tool.as_str()
+            ),
             Self::DuplicateSubcaseRecord { subcase_id } => {
                 write!(f, "duplicate subcase record for '{subcase_id}'")
             }
@@ -662,21 +752,42 @@ impl fmt::Display for FailReason {
                 "FalseGreenDetected: planted fault '{}' was not rejected ({detail})",
                 fault.as_str()
             ),
-            Self::CopyBudgetExceeded {
+            Self::HopCopyCountMismatch {
                 subcase_id,
-                max_allowed,
-                observed,
+                expected_hops,
+                declared_hops,
             } => write!(
                 f,
-                "copy budget exceeded in '{subcase_id}': observed {observed} copies, max allowed {max_allowed}"
+                "probe-declared hop count mismatch in '{subcase_id}': expected {expected_hops} hop(s), declared {declared_hops}"
+            ),
+            Self::EmptyHopId { subcase_id } => {
+                write!(f, "subcase '{subcase_id}' reported an empty hop_id")
+            }
+            Self::DuplicateHopId { subcase_id, hop_id } => write!(
+                f,
+                "duplicate probe-declared hop_id '{hop_id}' in '{subcase_id}'"
+            ),
+            Self::CopyBudgetExceeded {
+                subcase_id,
+                hop_id,
+                max_allowed,
+                declared,
+            } => write!(
+                f,
+                "probe-declared copy budget exceeded in '{subcase_id}' hop '{hop_id}': declared {declared} copies, max allowed {max_allowed}"
             ),
             Self::CopyCountMismatch {
                 subcase_id,
+                hop_id,
                 expected,
-                observed,
+                declared,
             } => write!(
                 f,
-                "copy count mismatch in '{subcase_id}': observed {observed} copies, expected exactly {expected}"
+                "probe-declared copy count mismatch in '{subcase_id}' hop '{hop_id}': declared {declared} copies, expected exactly {expected}"
+            ),
+            Self::BlackChannelFrameMissingOrMismatch { subcase_id, detail } => write!(
+                f,
+                "Black-Channel frame check failed in '{subcase_id}': {detail}"
             ),
             Self::MissingFaultHookCoverage { missing } => {
                 let names: Vec<&str> = missing.iter().map(|m| m.as_str()).collect();
@@ -704,21 +815,49 @@ impl fmt::Display for FailReason {
     }
 }
 
-/// Final scored status of a matrix row.
+/// Evaluator-derived verification coverage status computed strictly from
+/// `executed_tools` vs `spec.planned_tools` (separate from compatibility
+/// [`RowStatus`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VerificationStatus {
+    /// Every tool in `spec.planned_tools` is present in `executed_tools`.
+    Complete,
+    /// `executed_tools` is non-empty and missing one or more `spec.planned_tools`.
+    Partial,
+    /// `executed_tools` is empty (always used on `RowStatus::NotRun`; also on `RowStatus::Fail` if no tools ran).
+    NotRun,
+}
+
+impl VerificationStatus {
+    /// Short uppercase verification status badge.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "COMPLETE",
+            Self::Partial => "PARTIAL",
+            Self::NotRun => "NOT_RUN",
+        }
+    }
+}
+
+/// Final scored compatibility status of a matrix row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowStatus {
-    /// All required subcases, delivery/fan-out conservation, payload equality,
-    /// refusal causes, replay invariants, planted-fault break-tests, and copy
+    /// All required executed-tool guards, subcases, delivery/fan-out
+    /// conservation, payload equality, refusal causes, replay invariants,
+    /// Black-Channel frame checks, planted-fault break-tests (including
+    /// post-abort slot scrub readback), and per-hop probe-declared copy
     /// budgets passed.
     Pass {
         verified_subcases: usize,
-        max_observed_copies: u32,
+        max_declared_hop_copies: u32,
         total_observed_deliveries: u32,
         total_observed_bytes: usize,
         verified_fault_hooks: usize,
         executed_tools: Vec<VerificationTool>,
     },
-    /// Probe failed or was automatically demoted due to `FalseGreenDetected` or budget violation.
+    /// Probe failed or was automatically demoted due to `FalseGreenDetected`,
+    /// tool-list violation, or budget violation.
     Fail {
         reason: FailReason,
         executed_tools: Vec<VerificationTool>,
@@ -728,7 +867,7 @@ pub enum RowStatus {
 }
 
 impl RowStatus {
-    /// Short uppercase status badge.
+    /// Short uppercase compatibility status badge.
     #[must_use]
     pub const fn label(&self) -> &'static str {
         match self {
@@ -753,19 +892,29 @@ impl RowStatus {
 pub struct MatrixRowResult {
     /// Static row specification.
     pub spec: MatrixRowSpec,
-    /// Scored status.
+    /// Scored compatibility status (`PASS` / `FAIL` / `NOT_RUN`).
     pub status: RowStatus,
+    /// Evaluator-derived verification coverage status (`COMPLETE` / `PARTIAL` / `NOT_RUN`).
+    pub verification: VerificationStatus,
+    /// Exact planned tools not present in `executed_tools`, in canonical `spec.planned_tools` order.
+    pub unrun_planned_tools: Vec<VerificationTool>,
 }
 
-/// Aggregate pass/fail/not-run summary across all matrix rows.
+/// Aggregate compatibility and verification totals across all matrix rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoardSummary {
-    /// Rows with `RowStatus::Pass`.
+    /// Rows with compatibility `RowStatus::Pass`.
     pub pass: usize,
-    /// Rows with `RowStatus::Fail`.
+    /// Rows with compatibility `RowStatus::Fail`.
     pub fail: usize,
-    /// Rows with `RowStatus::NotRun`.
+    /// Rows with compatibility `RowStatus::NotRun`.
     pub not_run: usize,
     /// Total rows in the matrix (16 for `M01..M16`).
     pub total: usize,
+    /// Rows with `VerificationStatus::Complete`.
+    pub verification_complete: usize,
+    /// Rows with `VerificationStatus::Partial`.
+    pub verification_partial: usize,
+    /// Rows with `VerificationStatus::NotRun`.
+    pub verification_not_run: usize,
 }
