@@ -194,12 +194,21 @@ pub struct PointerIdentityObservation {
 
 impl PointerIdentityObservation {
     /// Returns `true` when the borrowed payload pointer is non-null, matches
-    /// `LeaseEvidence.payload_base`, and matches `LeaseEvidence.initialized_len`.
+    /// `LeaseEvidence.payload_base`, has nonzero length, and matches
+    /// `LeaseEvidence.initialized_len`.
     #[must_use]
     pub fn matches_held_loan(&self) -> bool {
         self.borrowed_ptr_addr != 0
             && self.borrowed_ptr_addr == self.evidence_payload_base
+            && self.observed_len > 0
             && usize::try_from(self.evidence_initialized_len).ok() == Some(self.observed_len)
+    }
+
+    /// Returns `true` when [`Self::matches_held_loan`] holds and the measured
+    /// wire length equals `expected_wire_len`.
+    #[must_use]
+    pub fn matches_held_loan_extent(&self, expected_wire_len: usize) -> bool {
+        self.matches_held_loan() && expected_wire_len > 0 && self.observed_len == expected_wire_len
     }
 }
 
@@ -617,6 +626,11 @@ impl<R> RefusingRx<R> {
     pub const fn inner(&self) -> &R {
         &self.inner
     }
+
+    /// Returns the configured non-OK refusal status injected on `Rx::poll`.
+    pub const fn refusal(&self) -> UStatusCode {
+        self.refusal
+    }
 }
 
 impl<R: Rx> Rx for RefusingRx<R> {
@@ -745,10 +759,21 @@ mod tests {
         assert_eq!(rx_counts.copy_payload_into_calls, 0);
         assert_eq!(rx_counts.release_calls, 1);
 
-        // 2. Planted pointer-identity mismatch fails `matches_held_loan()`.
+        // 2. Planted pointer-identity mismatch, zero-length slice, and wrong wire extent fail.
         let mut broken_ptr = ptr_obs;
         broken_ptr.borrowed_ptr_addr = broken_ptr.borrowed_ptr_addr.wrapping_add(8);
         assert!(!broken_ptr.matches_held_loan());
+
+        let zero_len_ptr = PointerIdentityObservation {
+            borrowed_ptr_addr: ptr_obs.borrowed_ptr_addr,
+            evidence_payload_base: ptr_obs.evidence_payload_base,
+            observed_len: 0,
+            evidence_initialized_len: 0,
+        };
+        assert!(!zero_len_ptr.matches_held_loan());
+        assert!(!zero_len_ptr.matches_held_loan_extent(b"hello-trait".len()));
+        assert!(ptr_obs.matches_held_loan_extent(b"hello-trait".len()));
+        assert!(!ptr_obs.matches_held_loan_extent(b"hello-trait".len() + 1));
 
         // 3. RefusingTx and RefusingRx refuse trait data-plane calls fail-closed.
         let mut refusing_tx = RefusingTx::new(

@@ -19,7 +19,8 @@ use crate::evaluator::evaluate_row;
 use crate::model::{
     AbortScrubEvidence, DeliveryObservation, FaultCheckEvidence, FaultInjectionKind,
     HopInstrumentation, MatrixRowResult, MatrixRowSpec, ProbeEvidence, ProbeOutcome, RefusalCause,
-    SubcaseObservation, TraitPathRefusalEvidence, VerificationTool,
+    SubcaseKind, SubcaseObservation, SubcaseProtection, TraitOp, TraitPathRefusalEvidence,
+    TraitRefusalOutcome, VerificationTool,
 };
 use crate::process_harness::{
     ChildKillGuard, PrivateTempDir, decode_hex, next_fresh_nonce, resolve_self_matrix_binary,
@@ -31,8 +32,8 @@ use crate::roles::endpoint::{
     SenderMode,
 };
 use crate::scenario::{
-    ProtectionKind, ScenarioConfig, ScenarioFault, ScenarioFaultKind, ScenarioSubcase,
-    TopologyKind, load_scenario_file,
+    ScenarioConfig, ScenarioFault, ScenarioFaultKind, ScenarioSubcase, TopologyKind,
+    load_scenario_file,
 };
 use crate::transports::iceoryx2::prepare_shm_subdir;
 use crate::wires::protobuf::{
@@ -138,6 +139,9 @@ fn failed_subcase(id: &str) -> SubcaseObservation {
         deliveries: Vec::new(),
         hop_instrumentation: Vec::new(),
         observed_egress_bytes: 0,
+        observed_encoding_id: None,
+        expected_data_id: None,
+        observed_data_id: None,
         observed_refusal_cause: None,
         replay_window: None,
         black_channel_frames: None,
@@ -170,7 +174,7 @@ fn run_direct_exchange(
     tmp: &PrivateTempDir,
     scenario: &ScenarioConfig,
     subdir: &str,
-    mode: (ProtectionKind, &str, bool),
+    mode: (SubcaseProtection, &str, bool),
 ) -> Result<DirectExchange, String> {
     let (protection, status_prefix, bitflip) = mode;
     let (root, sync_dir) = prepare_shm_subdir(tmp, subdir)?;
@@ -188,7 +192,7 @@ fn run_direct_exchange(
     let topic = TopicFields::from_uri(&scenario.topic_uri()?);
 
     let (encoding_id, expected_data_id, rx_mode, tx_mode) = match protection {
-        ProtectionKind::Plain => {
+        SubcaseProtection::Plain => {
             let enc = scenario
                 .route
                 .plain_encoding_id
@@ -208,7 +212,7 @@ fn run_direct_exchange(
                 },
             )
         }
-        ProtectionKind::E2eProfile1 => {
+        SubcaseProtection::E2eProfile1 => {
             let route = scenario.protected_route()?;
             let (enc, data_id) = (route.protected_encoding.0, Some(route.declared_data_id.raw));
             (
@@ -274,34 +278,57 @@ fn run_direct_exchange(
 fn run_direct_subcase(
     bin: &Path,
     tmp: &PrivateTempDir,
+    spec: &MatrixRowSpec,
     scenario: &ScenarioConfig,
     sub: &ScenarioSubcase,
 ) -> Result<SubcaseObservation, String> {
+    let catalog_sub = spec
+        .required_subcases
+        .iter()
+        .find(|req| req.id == sub.id)
+        .ok_or_else(|| format!("subcase '{}' not found in catalog row {}", sub.id, spec.id))?;
+    let SubcaseKind::PositiveDelivery {
+        protection: catalog_protection,
+        expected_encoding_id: catalog_encoding,
+        ..
+    } = catalog_sub.kind
+    else {
+        return Err(format!(
+            "subcase '{}' is not a positive delivery subcase in catalog row {}",
+            sub.id, spec.id
+        ));
+    };
+    if sub.protection.to_catalog_protection() != catalog_protection {
+        return Err(format!(
+            "subcase '{}' protection '{}' violates catalog requirement '{}'",
+            sub.id,
+            sub.protection.as_str(),
+            catalog_protection.as_str()
+        ));
+    }
+
     let ex = run_direct_exchange(
         bin,
         tmp,
         scenario,
         &sub.id,
-        (sub.protection, &sub.status_prefix, false),
+        (catalog_protection, &sub.status_prefix, false),
     )?;
-    if ex.tx.committed != 1
-        || ex.rx.delivered != 1
-        || ex.rx.refusal != "none"
-        || ex.tx.encoding != ex.encoding_id
-        || ex.rx.encoding != Some(ex.encoding_id)
-        || ex.tx.data_id != ex.expected_data_id
-        || ex.rx.data_id != ex.expected_data_id
+    if let Some(expected_enc) = catalog_encoding
+        && ex.encoding_id != expected_enc
     {
-        return Err(format!("direct subcase '{}' verification failed", sub.id));
+        return Err(format!(
+            "subcase '{}' encoding 0x{:04x} violates catalog encoding 0x{expected_enc:04x}",
+            sub.id, ex.encoding_id
+        ));
     }
-    if scenario.verify_outer_metadata_equality {
-        let (a, b) = (decode_hex(&ex.tx.meta_hex)?, decode_hex(&ex.rx.meta_hex)?);
-        if a.is_empty() || a != b {
-            return Err(format!("direct subcase '{}' metadata diverged", sub.id));
-        }
-    }
+
     let expected = encode_plain_status_wire(&sub.status_prefix, ex.nonce)?;
-    let hop_instrumentation = sub
+    let expected_wire_len = expected
+        .len()
+        .checked_add(catalog_protection.envelope_overhead_bytes())
+        .ok_or_else(|| format!("subcase '{}' wire length overflow", sub.id))?;
+    let hop_instrumentation: Vec<HopInstrumentation> = sub
         .hop_ids
         .iter()
         .map(|hop_id| HopInstrumentation {
@@ -325,6 +352,41 @@ fn run_direct_subcase(
         })
         .collect();
 
+    if ex.rx.delivered == 0 && ex.rx.refusal == "expired_ttl" {
+        return Ok(SubcaseObservation {
+            subcase_id: sub.id.clone(),
+            observed_sent: 1,
+            expected_payload_bytes: expected,
+            deliveries: Vec::new(),
+            hop_instrumentation,
+            observed_egress_bytes: 0,
+            observed_encoding_id: ex.rx.encoding,
+            expected_data_id: ex.expected_data_id,
+            observed_data_id: ex.rx.data_id,
+            observed_refusal_cause: Some(RefusalCause::ExpiredTtl),
+            replay_window: None,
+            black_channel_frames: None,
+        });
+    }
+
+    if ex.tx.committed != 1
+        || ex.rx.delivered != 1
+        || ex.rx.refusal != "none"
+        || ex.tx.encoding != ex.encoding_id
+        || ex.rx.encoding != Some(ex.encoding_id)
+        || ex.tx.data_id != ex.expected_data_id
+        || ex.rx.data_id != ex.expected_data_id
+        || ex.tx.tx_counters.committed_payload_bytes != expected_wire_len
+    {
+        return Err(format!("direct subcase '{}' verification failed", sub.id));
+    }
+    if scenario.verify_outer_metadata_equality {
+        let (a, b) = (decode_hex(&ex.tx.meta_hex)?, decode_hex(&ex.rx.meta_hex)?);
+        if a.is_empty() || a != b {
+            return Err(format!("direct subcase '{}' metadata diverged", sub.id));
+        }
+    }
+
     Ok(SubcaseObservation {
         subcase_id: sub.id.clone(),
         observed_sent: 1,
@@ -335,6 +397,9 @@ fn run_direct_subcase(
         }],
         hop_instrumentation,
         observed_egress_bytes: expected.len(),
+        observed_encoding_id: ex.rx.encoding,
+        expected_data_id: ex.expected_data_id,
+        observed_data_id: ex.rx.data_id,
         observed_refusal_cause: None,
         replay_window: None,
         black_channel_frames: None,
@@ -434,7 +499,7 @@ fn run_direct_bitflip_fault(
         tmp,
         scenario,
         "fault_bitflip",
-        (ProtectionKind::E2eProfile1, &fault.status_prefix, true),
+        (SubcaseProtection::E2eProfile1, &fault.status_prefix, true),
     )?;
     if ex.tx.encoding != ex.encoding_id {
         return Err("direct bitflip sender protected encoding verification failed".to_owned());
@@ -520,7 +585,25 @@ fn run_direct_trait_refusal_fault(
     let refused_ok = rx.delivered == 0
         && rx.refusal == "trait_path_refused"
         && rx.inherent_ready_probes >= 1
-        && rx.refused_status_code != 0;
+        && rx.refused_op == Some(TraitOp::Poll)
+        && rx.refused_outcome == Some(TraitRefusalOutcome::PollReturnedError)
+        && rx.rx_counters.poll_calls >= 1
+        && rx.rx_counters.poll_hits == 0
+        && rx.expected_refusal_status_code != 0
+        && rx.refused_status_code == rx.expected_refusal_status_code;
+
+    let trait_path_refusal = match (rx.refused_op, rx.refused_outcome) {
+        (Some(failed_op), Some(outcome)) => Some(TraitPathRefusalEvidence {
+            inherent_ready_probes: rx.inherent_ready_probes,
+            failed_op,
+            outcome,
+            poll_calls: rx.rx_counters.poll_calls,
+            poll_hits: rx.rx_counters.poll_hits,
+            expected_refusal_status_code: rx.expected_refusal_status_code,
+            refused_status_code: rx.refused_status_code,
+        }),
+        _ => None,
+    };
 
     Ok(FaultCheckEvidence {
         fault: FaultInjectionKind::TraitPathRefusal,
@@ -529,13 +612,16 @@ fn run_direct_trait_refusal_fault(
         observed_egress_bytes: 0,
         observed_refusal_cause: refused_ok.then_some(RefusalCause::TraitPathRefused),
         abort_scrub: None,
-        trait_path_refusal: Some(TraitPathRefusalEvidence {
-            inherent_ready_probes: rx.inherent_ready_probes,
-            refused_status_code: rx.refused_status_code,
-        }),
+        trait_path_refusal,
         detail: format!(
-            "refusing Rx::poll returned status {} while inherent readiness probes={}",
-            rx.refused_status_code, rx.inherent_ready_probes
+            "refusal op={:?} outcome={:?} status={} expected={} poll_calls={} poll_hits={} inherent_ready_probes={}",
+            rx.refused_op,
+            rx.refused_outcome,
+            rx.refused_status_code,
+            rx.expected_refusal_status_code,
+            rx.rx_counters.poll_calls,
+            rx.rx_counters.poll_hits,
+            rx.inherent_ready_probes
         ),
     })
 }
@@ -558,8 +644,16 @@ pub fn run_scenario_with_worker_bin(
     scenario: &ScenarioConfig,
     worker_bin: &Path,
 ) -> ProbeOutcome {
-    if scenario.validate().is_err() || scenario.row_id != spec.id {
-        return empty_evidence();
+    if let Err(detail) = scenario.validate() {
+        return ProbeOutcome::InvalidScenario { detail };
+    }
+    if scenario.row_id != spec.id {
+        return ProbeOutcome::InvalidScenario {
+            detail: format!(
+                "scenario row_id '{}' does not match catalog row '{}'",
+                scenario.row_id, spec.id
+            ),
+        };
     }
     let Ok(tmp) = PrivateTempDir::new(&scenario.name) else {
         return empty_evidence();
@@ -570,7 +664,9 @@ pub fn run_scenario_with_worker_bin(
         .iter()
         .map(|s| {
             match scenario.topology {
-                TopologyKind::DirectTwoProcess => run_direct_subcase(worker_bin, &tmp, scenario, s),
+                TopologyKind::DirectTwoProcess => {
+                    run_direct_subcase(worker_bin, &tmp, spec, scenario, s)
+                }
             }
             .unwrap_or_else(|_| failed_subcase(&s.id))
         })

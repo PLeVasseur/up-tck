@@ -21,6 +21,7 @@ use up_wire_protobuf_core::{PROTOBUF_WIRE_FORMAT_ID, ProtobufAttributesCodec};
 use crate::instrumentation::{
     AllocWindowCounts, PointerIdentityObservation, measure_hot_alloc_window,
 };
+use crate::model::{TraitOp, TraitRefusalOutcome};
 use crate::process_harness::PrivateTempDir;
 
 pub(crate) const SHM_MAX_META: usize = 128;
@@ -169,6 +170,30 @@ pub(crate) fn publish_over_tx_hot<T: Tx>(
     Ok(hot_alloc)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RxHotError {
+    pub(crate) op: TraitOp,
+    pub(crate) outcome: TraitRefusalOutcome,
+    pub(crate) status: UStatusCode,
+    pub(crate) detail: &'static str,
+}
+
+impl RxHotError {
+    const fn new(
+        op: TraitOp,
+        outcome: TraitRefusalOutcome,
+        status: UStatusCode,
+        detail: &'static str,
+    ) -> Self {
+        Self {
+            op,
+            outcome,
+            status,
+            detail,
+        }
+    }
+}
+
 /// Drives a single receive strictly through generic `up_core::Rx` methods
 /// inside an armed connected steady-state `GlobalAlloc` window, verifying
 /// `Held` pointer identity (`Rx::payload().as_ptr().addr() ==
@@ -177,47 +202,118 @@ pub(crate) fn publish_over_tx_hot<T: Tx>(
 pub(crate) fn receive_over_rx_hot<R: Rx>(
     rx: &mut R,
     route: RouteHandle,
-) -> Result<(StackReceivedFrame, AllocWindowCounts), (&'static str, UStatusCode)> {
-    let (res, hot_alloc) = measure_hot_alloc_window(
-        || -> Result<StackReceivedFrame, (&'static str, UStatusCode)> {
-            let _profile = rx
-                .drain_profile(route)
-                .map_err(|code| ("Rx::drain_profile", code))?;
+) -> Result<(StackReceivedFrame, AllocWindowCounts), RxHotError> {
+    let (res, hot_alloc) =
+        measure_hot_alloc_window(|| -> Result<StackReceivedFrame, RxHotError> {
+            let _profile = rx.drain_profile(route).map_err(|code| {
+                RxHotError::new(
+                    TraitOp::DrainProfile,
+                    TraitRefusalOutcome::PrePollError,
+                    code,
+                    "Rx::drain_profile",
+                )
+            })?;
             let mark = rx.drain_mark();
             let lease = rx
                 .poll(route, mark)
-                .map_err(|code| ("Rx::poll", code))?
-                .ok_or(("Rx::poll returned None", UStatusCode::UNAVAILABLE))?;
+                .map_err(|code| {
+                    RxHotError::new(
+                        TraitOp::Poll,
+                        TraitRefusalOutcome::PollReturnedError,
+                        code,
+                        "Rx::poll",
+                    )
+                })?
+                .ok_or_else(|| {
+                    RxHotError::new(
+                        TraitOp::Poll,
+                        TraitRefusalOutcome::PollReturnedEmpty,
+                        UStatusCode::UNAVAILABLE,
+                        "Rx::poll returned None",
+                    )
+                })?;
 
-            let inspect_res = (|| -> Result<StackReceivedFrame, (&'static str, UStatusCode)> {
-                let _frame_meta = rx.meta(&lease).map_err(|code| ("Rx::meta", code))?;
+            let inspect_res = (|| -> Result<StackReceivedFrame, RxHotError> {
+                let _frame_meta = rx.meta(&lease).map_err(|code| {
+                    RxHotError::new(
+                        TraitOp::Meta,
+                        TraitRefusalOutcome::PostPollError,
+                        code,
+                        "Rx::meta",
+                    )
+                })?;
                 let raw_meta = rx
                     .metadata_bytes(&lease)
-                    .map_err(|code| ("Rx::metadata_bytes", code))?
-                    .ok_or(("Rx::metadata_bytes returned None", UStatusCode::DATA_LOSS))?;
-                let evidence = rx
-                    .lease_evidence(&lease)
-                    .map_err(|code| ("Rx::lease_evidence", code))?;
+                    .map_err(|code| {
+                        RxHotError::new(
+                            TraitOp::MetadataBytes,
+                            TraitRefusalOutcome::PostPollError,
+                            code,
+                            "Rx::metadata_bytes",
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        RxHotError::new(
+                            TraitOp::MetadataBytes,
+                            TraitRefusalOutcome::PostPollError,
+                            UStatusCode::DATA_LOSS,
+                            "Rx::metadata_bytes returned None",
+                        )
+                    })?;
+                let evidence = rx.lease_evidence(&lease).map_err(|code| {
+                    RxHotError::new(
+                        TraitOp::LeaseEvidence,
+                        TraitRefusalOutcome::PostPollError,
+                        code,
+                        "Rx::lease_evidence",
+                    )
+                })?;
                 if evidence.access_class != LoanAccessClass::Held {
-                    return Err((
-                        "expected Held access class",
+                    return Err(RxHotError::new(
+                        TraitOp::LeaseEvidence,
+                        TraitRefusalOutcome::PostPollError,
                         UStatusCode::FAILED_PRECONDITION,
+                        "expected Held access class",
                     ));
                 }
                 let payload_slice = rx
                     .payload(&lease)
-                    .map_err(|code| ("Rx::payload", code))?
-                    .ok_or(("Rx::payload returned None", UStatusCode::DATA_LOSS))?;
+                    .map_err(|code| {
+                        RxHotError::new(
+                            TraitOp::Payload,
+                            TraitRefusalOutcome::PostPollError,
+                            code,
+                            "Rx::payload",
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        RxHotError::new(
+                            TraitOp::Payload,
+                            TraitRefusalOutcome::PostPollError,
+                            UStatusCode::DATA_LOSS,
+                            "Rx::payload returned None",
+                        )
+                    })?;
 
                 let mut metadata = [0_u8; SHM_MAX_META];
                 let Some(meta_dst) = metadata.get_mut(..raw_meta.len()) else {
-                    return Err(("metadata exceeds SHM_MAX_META", UStatusCode::OUT_OF_RANGE));
+                    return Err(RxHotError::new(
+                        TraitOp::MetadataBytes,
+                        TraitRefusalOutcome::PostPollError,
+                        UStatusCode::OUT_OF_RANGE,
+                        "metadata exceeds SHM_MAX_META",
+                    ));
                 };
                 meta_dst.copy_from_slice(raw_meta);
 
                 let mut payload = [0_u8; SHM_MAX_PAYLOAD];
                 let Some(payload_dst) = payload.get_mut(..payload_slice.len()) else {
-                    return Err(("payload exceeds SHM_MAX_PAYLOAD", UStatusCode::OUT_OF_RANGE));
+                    return Err(RxHotError::new(
+                        TraitOp::Payload,
+                        TraitRefusalOutcome::PostPollError,
+                        UStatusCode::OUT_OF_RANGE,
+                        "payload exceeds SHM_MAX_PAYLOAD",
+                    ));
                 };
                 payload_dst.copy_from_slice(payload_slice);
 
@@ -235,17 +331,21 @@ pub(crate) fn receive_over_rx_hot<R: Rx>(
                 })
             })();
 
-            let release_res = rx
-                .release(lease)
-                .map_err(|err| ("Rx::release", UStatusCode::from(err)));
+            let release_res = rx.release(lease).map_err(|err| {
+                RxHotError::new(
+                    TraitOp::Release,
+                    TraitRefusalOutcome::PostPollError,
+                    UStatusCode::from(err),
+                    "Rx::release",
+                )
+            });
 
             match (inspect_res, release_res) {
                 (Ok(frame), Ok(_outcome)) => Ok(frame),
                 (Err(err), _) => Err(err),
                 (Ok(_), Err(err)) => Err(err),
             }
-        },
-    );
+        });
 
     res.map(|frame| (frame, hot_alloc))
 }
@@ -420,4 +520,225 @@ where
 
 pub(crate) const fn abort_canary_payload_len() -> usize {
     ABORT_PAYLOAD_LEN
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use up_core::frame::{DrainMark, DrainProfile, LeaseEvidence};
+    use up_core::lease::{LeaseError, ReleaseOutcome, RxLease};
+    use up_core::loopback::Loopback;
+    use up_core::{AuthorityName, EncodingId, EntityId, TopicAddress, UMessage, UUID};
+
+    use crate::instrumentation::{CountingRx, RefusingRx};
+
+    struct PrePollFailingRx<R>(R);
+
+    impl<R: Rx> Rx for PrePollFailingRx<R> {
+        fn prepare_rx(
+            &mut self,
+            spec: RouteSpec<'_>,
+            setup: RouteSetup,
+        ) -> Result<RouteHandle, UStatusCode> {
+            self.0.prepare_rx(spec, setup)
+        }
+
+        fn retire_rx(&mut self, route: RouteHandle) -> Result<(), UStatusCode> {
+            self.0.retire_rx(route)
+        }
+
+        fn drain_profile(&self, _route: RouteHandle) -> Result<DrainProfile, UStatusCode> {
+            Err(UStatusCode::FAILED_PRECONDITION)
+        }
+
+        fn drain_mark(&self) -> DrainMark {
+            self.0.drain_mark()
+        }
+
+        fn poll(
+            &mut self,
+            route: RouteHandle,
+            mark: DrainMark,
+        ) -> Result<Option<RxLease>, UStatusCode> {
+            self.0.poll(route, mark)
+        }
+
+        fn meta(&self, lease: &RxLease) -> Result<FrameMetaRef<'_>, UStatusCode> {
+            self.0.meta(lease)
+        }
+
+        fn metadata_bytes(&self, lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+            self.0.metadata_bytes(lease)
+        }
+
+        fn lease_evidence(&self, lease: &RxLease) -> Result<LeaseEvidence, UStatusCode> {
+            self.0.lease_evidence(lease)
+        }
+
+        fn payload(&self, lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+            self.0.payload(lease)
+        }
+
+        fn copy_payload_into(
+            &self,
+            lease: &RxLease,
+            dst: &mut [u8],
+        ) -> Result<Option<usize>, UStatusCode> {
+            self.0.copy_payload_into(lease, dst)
+        }
+
+        fn release(&mut self, lease: RxLease) -> Result<ReleaseOutcome, LeaseError<RxLease>> {
+            self.0.release(lease)
+        }
+    }
+
+    struct PostPollFailingRx<R>(R);
+
+    impl<R: Rx> Rx for PostPollFailingRx<R> {
+        fn prepare_rx(
+            &mut self,
+            spec: RouteSpec<'_>,
+            setup: RouteSetup,
+        ) -> Result<RouteHandle, UStatusCode> {
+            self.0.prepare_rx(spec, setup)
+        }
+
+        fn retire_rx(&mut self, route: RouteHandle) -> Result<(), UStatusCode> {
+            self.0.retire_rx(route)
+        }
+
+        fn drain_profile(&self, route: RouteHandle) -> Result<DrainProfile, UStatusCode> {
+            self.0.drain_profile(route)
+        }
+
+        fn drain_mark(&self) -> DrainMark {
+            self.0.drain_mark()
+        }
+
+        fn poll(
+            &mut self,
+            route: RouteHandle,
+            mark: DrainMark,
+        ) -> Result<Option<RxLease>, UStatusCode> {
+            self.0.poll(route, mark)
+        }
+
+        fn meta(&self, lease: &RxLease) -> Result<FrameMetaRef<'_>, UStatusCode> {
+            self.0.meta(lease)
+        }
+
+        fn metadata_bytes(&self, _lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+            Ok(Some(b"meta"))
+        }
+
+        fn lease_evidence(&self, lease: &RxLease) -> Result<LeaseEvidence, UStatusCode> {
+            self.0.lease_evidence(lease)
+        }
+
+        fn payload(&self, _lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+            Err(UStatusCode::UNAVAILABLE)
+        }
+
+        fn copy_payload_into(
+            &self,
+            lease: &RxLease,
+            dst: &mut [u8],
+        ) -> Result<Option<usize>, UStatusCode> {
+            self.0.copy_payload_into(lease, dst)
+        }
+
+        fn release(&mut self, lease: RxLease) -> Result<ReleaseOutcome, LeaseError<RxLease>> {
+            self.0.release(lease)
+        }
+    }
+
+    fn seeded_loopback() -> (Loopback<2, 64, 0, 0>, RouteHandle) {
+        let topic = UUri::new(
+            AuthorityName::from_utf8_bytes(b"veh.tck").expect("auth"),
+            EntityId::from_parts(0x10AB, 1),
+            1,
+            0x8001,
+        )
+        .expect("topic");
+        let setup = RouteSetup::new(
+            AdmissionPath::DirectTrustedSealed,
+            RouteDirection::Bidirectional,
+            1,
+            64,
+        )
+        .expect("setup");
+        let mut bus = Loopback::<2, 64, 0, 0>::new(TransportOrigin(41));
+        let route = bus
+            .prepare_tx(RouteSpec::new(&topic, None, PROTOBUF_WIRE_FORMAT_ID), setup)
+            .expect("prepare_tx");
+        let msg = UMessage::publish(
+            UUID::from_words(0x0190_e4c3_1a2b_7000, 0x8000_0000_0000_0001),
+            TopicAddress::new(&topic).expect("topic addr"),
+        )
+        .expect("publish")
+        .with_payload(EncodingId(2), b"payload");
+        bus.send(route, &msg, PROTOBUF_WIRE_FORMAT_ID)
+            .expect("send");
+        (bus, route)
+    }
+
+    #[test]
+    fn receive_over_rx_hot_distinguishes_pre_poll_empty_poll_post_poll_and_armed_poll_error() {
+        // 1. Pre-poll failure (`drain_profile` returning FAILED_PRECONDITION) never calls `poll`.
+        let (bus1, route1) = seeded_loopback();
+        let mut pre = CountingRx::new(PrePollFailingRx(bus1));
+        let err_pre = match receive_over_rx_hot(&mut pre, route1) {
+            Ok(_) => panic!("pre-poll failure must return Err"),
+            Err(err) => err,
+        };
+        assert_eq!(err_pre.op, TraitOp::DrainProfile);
+        assert_eq!(err_pre.outcome, TraitRefusalOutcome::PrePollError);
+        assert_eq!(err_pre.status, UStatusCode::FAILED_PRECONDITION);
+        assert_eq!(pre.counters().poll_calls, 0);
+
+        // 2. Empty `Rx::poll` (`Ok(None)`) produces PollReturnedEmpty, not PollReturnedError.
+        let (mut bus2, route2) = seeded_loopback();
+        let drain_mark = bus2.drain_mark();
+        let lease = bus2
+            .poll(route2, drain_mark)
+            .expect("drain")
+            .expect("seeded");
+        let _ = bus2.release(lease).expect("release");
+        let mut empty = CountingRx::new(bus2);
+        let err_empty = match receive_over_rx_hot(&mut empty, route2) {
+            Ok(_) => panic!("empty poll must return Err"),
+            Err(err) => err,
+        };
+        assert_eq!(err_empty.op, TraitOp::Poll);
+        assert_eq!(err_empty.outcome, TraitRefusalOutcome::PollReturnedEmpty);
+        assert_eq!(err_empty.status, UStatusCode::UNAVAILABLE);
+        assert_eq!(empty.counters().poll_calls, 1);
+        assert_eq!(empty.counters().poll_hits, 0);
+
+        // 3. Post-poll failure (`payload` returning Err after `poll` succeeds) produces PostPollError.
+        let (bus3, route3) = seeded_loopback();
+        let mut post = CountingRx::new(PostPollFailingRx(bus3));
+        let err_post = match receive_over_rx_hot(&mut post, route3) {
+            Ok(_) => panic!("post-poll failure must return Err"),
+            Err(err) => err,
+        };
+        assert_eq!(err_post.op, TraitOp::Payload);
+        assert_eq!(err_post.outcome, TraitRefusalOutcome::PostPollError);
+        assert_eq!(err_post.status, UStatusCode::UNAVAILABLE);
+        assert_eq!(post.counters().poll_calls, 1);
+        assert_eq!(post.counters().poll_hits, 1);
+
+        // 4. Armed `RefusingRx` returns PollReturnedError with poll_calls == 1 and poll_hits == 0.
+        let (bus4, route4) = seeded_loopback();
+        let mut armed = CountingRx::new(RefusingRx::new(bus4, UStatusCode::UNAVAILABLE));
+        let err_armed = match receive_over_rx_hot(&mut armed, route4) {
+            Ok(_) => panic!("armed poll refusal must return Err"),
+            Err(err) => err,
+        };
+        assert_eq!(err_armed.op, TraitOp::Poll);
+        assert_eq!(err_armed.outcome, TraitRefusalOutcome::PollReturnedError);
+        assert_eq!(err_armed.status, UStatusCode::UNAVAILABLE);
+        assert_eq!(armed.counters().poll_calls, 1);
+        assert_eq!(armed.counters().poll_hits, 0);
+    }
 }

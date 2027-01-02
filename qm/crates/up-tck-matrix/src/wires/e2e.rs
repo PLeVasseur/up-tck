@@ -6,6 +6,7 @@
 use std::fmt;
 
 use up_core::attributes::EncodingClass;
+use up_core::time::EpochMs;
 use up_core::wire::{WireCodec, decode_framed, encode_framed};
 use up_core::{EncodingId, TopicAddress, UAttributes, UMessageType, UStatusCode, UUID, UUri};
 use up_wire_e2e::{
@@ -110,6 +111,11 @@ pub(crate) enum ProtectedAdmissionError {
         expected: EncodingId,
         observed: Option<EncodingId>,
     },
+    ExpiredTtl {
+        created_ms: u64,
+        ttl_ms: u32,
+        now_ms: u64,
+    },
     DataIdDerivationMismatch {
         declared: DataId,
         derived: Option<DataId>,
@@ -128,6 +134,7 @@ impl ProtectedAdmissionError {
             Self::UuidMismatch => "uuid_mismatch",
             Self::UndeclaredSource => "undeclared_source",
             Self::UnprotectedEncoding { .. } => "unprotected_encoding",
+            Self::ExpiredTtl { .. } => "expired_ttl",
             Self::DataIdDerivationMismatch { .. } => "data_id_mismatch",
             Self::E2eVerify(_) => "e2e_verify",
             Self::VerifiedEnvelopeMismatch => "verified_envelope_mismatch",
@@ -155,6 +162,14 @@ impl fmt::Display for ProtectedAdmissionError {
                 "unprotected or unexpected encoding selector: expected 0x{:04x}, observed {:?}",
                 expected.0, observed
             ),
+            Self::ExpiredTtl {
+                created_ms,
+                ttl_ms,
+                now_ms,
+            } => write!(
+                f,
+                "protected message expired: now_ms={now_ms} > created_ms={created_ms} + ttl_ms={ttl_ms}"
+            ),
             Self::DataIdDerivationMismatch { declared, derived } => write!(
                 f,
                 "derived Publish DataId {:?} disagrees with declared route DataId 0x{:08x}",
@@ -178,13 +193,16 @@ pub(crate) struct AdmittedProtectedFrame {
 
 /// Fail-closed protected Publish frame admission enforcing the distinct
 /// protected encoding selector strictly before E2E framing or CRC-64/XZ
-/// verification, and binding the sender allowlist to the pre-configured route.
-pub(crate) fn admit_protected_publish_frame(
+/// verification, checking TTL expiry (`now_ms > created_ms + ttl_ms`,
+/// non-expiring when `ttl == 0`) before admission, and binding the sender
+/// allowlist to the pre-configured route.
+pub(crate) fn admit_protected_publish_frame_at(
     route: &ProtectedRouteConfig,
     expected_uuid: UUID,
     expected_stamp: SequenceStamp,
     metadata: &[u8],
     payload: &[u8],
+    now: EpochMs,
 ) -> Result<AdmittedProtectedFrame, ProtectedAdmissionError> {
     let mut decoded_attrs = UAttributes::<0, 0>::EMPTY;
     ProtobufAttributesCodec::<0, 0>::CURRENT
@@ -214,6 +232,16 @@ pub(crate) fn admit_protected_publish_frame(
         return Err(ProtectedAdmissionError::UnprotectedEncoding {
             expected: route.protected_encoding,
             observed: attrs_ref.encoding,
+        });
+    }
+
+    // Refuse expired messages before admitting or verifying delivery.
+    if attrs_ref.is_expired_at(now) {
+        let created_ms = attrs_ref.id.map_or(0, |id| id.timestamp_ms());
+        return Err(ProtectedAdmissionError::ExpiredTtl {
+            created_ms,
+            ttl_ms: attrs_ref.ttl,
+            now_ms: now.as_millis(),
         });
     }
 
@@ -317,7 +345,7 @@ mod tests {
     use super::*;
     use up_core::{ReplyAddress, UAttributesRef};
 
-    use crate::wires::protobuf::{build_topic_uri, fresh_uuid_v7};
+    use crate::wires::protobuf::{build_topic_uri, fresh_uuid_v7, uuid_v7_at_ms};
 
     fn default_topic() -> UUri {
         build_topic_uri(b"veh.tck", 0x10AB, 1, 1, 0x8001).expect("default topic")
@@ -328,14 +356,16 @@ mod tests {
             .expect("valid protected route")
     }
 
-    fn seal_frame(
+    fn seal_frame_with_ttl(
         source: &UUri,
         encoding: EncodingId,
         seal_data_id: DataId,
         uuid: UUID,
         nonce: u64,
+        ttl_ms: u32,
     ) -> (Vec<u8>, Vec<u8>) {
-        let attrs = build_publish_attributes(uuid, source, encoding, 5_000).expect("publish attrs");
+        let attrs =
+            build_publish_attributes(uuid, source, encoding, ttl_ms).expect("publish attrs");
         let meta = encode_attributes_wire(&attrs).expect("encode attrs");
         let stamp = e2e_stamp_for_nonce(nonce).expect("stamp");
         let declared = [seal_data_id];
@@ -345,6 +375,16 @@ mod tests {
         let len = encode_framed(&ProtobufStatusCodec::<64>, &envelope, &status, &mut framed)
             .expect("encode_framed");
         (meta, framed[..len].to_vec())
+    }
+
+    fn seal_frame(
+        source: &UUri,
+        encoding: EncodingId,
+        seal_data_id: DataId,
+        uuid: UUID,
+        nonce: u64,
+    ) -> (Vec<u8>, Vec<u8>) {
+        seal_frame_with_ttl(source, encoding, seal_data_id, uuid, nonce, 5_000)
     }
 
     #[test]
@@ -387,6 +427,7 @@ mod tests {
         let route = default_route();
         let nonce = 0x0022_3344_u64;
         let uuid = fresh_uuid_v7(nonce);
+        let now = EpochMs::from_millis(uuid.timestamp_ms());
         let stamp = e2e_stamp_for_nonce(nonce).expect("stamp");
 
         let (retagged_meta, valid_e2e_payload) = seal_frame(
@@ -397,7 +438,14 @@ mod tests {
             nonce,
         );
         assert_eq!(
-            admit_protected_publish_frame(&route, uuid, stamp, &retagged_meta, &valid_e2e_payload),
+            admit_protected_publish_frame_at(
+                &route,
+                uuid,
+                stamp,
+                &retagged_meta,
+                &valid_e2e_payload,
+                now
+            ),
             Err(ProtectedAdmissionError::UnprotectedEncoding {
                 expected: PROTOBUF_E2E_PROFILE1_ENCODING,
                 observed: Some(PROTOBUF_ENCODING),
@@ -407,7 +455,14 @@ mod tests {
         let mut corrupt_payload = valid_e2e_payload.clone();
         corrupt_payload[topic_payload_flip_offset()] ^= 0x01;
         assert_eq!(
-            admit_protected_publish_frame(&route, uuid, stamp, &retagged_meta, &corrupt_payload),
+            admit_protected_publish_frame_at(
+                &route,
+                uuid,
+                stamp,
+                &retagged_meta,
+                &corrupt_payload,
+                now
+            ),
             Err(ProtectedAdmissionError::UnprotectedEncoding {
                 expected: PROTOBUF_E2E_PROFILE1_ENCODING,
                 observed: Some(PROTOBUF_ENCODING),
@@ -422,16 +477,139 @@ mod tests {
             nonce,
         );
         assert_eq!(
-            admit_protected_publish_frame(&route, uuid, stamp, &protected_meta, &corrupt_payload),
+            admit_protected_publish_frame_at(
+                &route,
+                uuid,
+                stamp,
+                &protected_meta,
+                &corrupt_payload,
+                now
+            ),
             Err(ProtectedAdmissionError::E2eVerify(UStatusCode::DATA_LOSS))
         );
 
-        let ok =
-            admit_protected_publish_frame(&route, uuid, stamp, &protected_meta, &valid_e2e_payload)
-                .expect("valid protected frame must be admitted");
+        let ok = admit_protected_publish_frame_at(
+            &route,
+            uuid,
+            stamp,
+            &protected_meta,
+            &valid_e2e_payload,
+            now,
+        )
+        .expect("valid protected frame must be admitted");
         assert_eq!(ok.encoding, PROTOBUF_E2E_PROFILE1_ENCODING);
         assert_eq!(ok.data_id, route.declared_data_id);
         assert!(!ok.inner_bytes.is_empty());
+    }
+
+    #[test]
+    fn protected_admission_enforces_exact_ttl_deadline_expiry_non_expiring_and_overflow_bounds() {
+        let route = default_route();
+        let nonce = 0x0088_99AA_u64;
+        let created_ms = 1_798_851_970_454_u64;
+        let ttl_ms = 500_u32;
+        let uuid = uuid_v7_at_ms(created_ms, nonce);
+        let stamp = e2e_stamp_for_nonce(nonce).expect("stamp");
+
+        let (meta, payload) = seal_frame_with_ttl(
+            &route.declared_source,
+            PROTOBUF_E2E_PROFILE1_ENCODING,
+            route.declared_data_id,
+            uuid,
+            nonce,
+            ttl_ms,
+        );
+        let deadline_ms = created_ms + u64::from(ttl_ms);
+
+        // Exact deadline (`now_ms == created_ms + ttl_ms`) must be admitted.
+        let ok = admit_protected_publish_frame_at(
+            &route,
+            uuid,
+            stamp,
+            &meta,
+            &payload,
+            EpochMs::from_millis(deadline_ms),
+        )
+        .expect("exact deadline must be admitted");
+        assert_eq!(ok.encoding, PROTOBUF_E2E_PROFILE1_ENCODING);
+        assert_eq!(ok.data_id, route.declared_data_id);
+
+        // 1 ms past deadline (`now_ms == created_ms + ttl_ms + 1`) must be refused.
+        assert_eq!(
+            admit_protected_publish_frame_at(
+                &route,
+                uuid,
+                stamp,
+                &meta,
+                &payload,
+                EpochMs::from_millis(deadline_ms + 1),
+            ),
+            Err(ProtectedAdmissionError::ExpiredTtl {
+                created_ms,
+                ttl_ms,
+                now_ms: deadline_ms + 1,
+            })
+        );
+
+        // Non-expiring (`ttl == 0`) must be admitted even at `u64::MAX`.
+        let (meta_zero, payload_zero) = seal_frame_with_ttl(
+            &route.declared_source,
+            PROTOBUF_E2E_PROFILE1_ENCODING,
+            route.declared_data_id,
+            uuid,
+            nonce,
+            0,
+        );
+        assert!(
+            admit_protected_publish_frame_at(
+                &route,
+                uuid,
+                stamp,
+                &meta_zero,
+                &payload_zero,
+                EpochMs::from_millis(u64::MAX),
+            )
+            .is_ok()
+        );
+
+        // Maximum 48-bit UUIDv7 timestamp + `u32::MAX` TTL must not overflow.
+        let max_created = EpochMs::MAX_UUID_V7.as_millis();
+        let max_uuid = uuid_v7_at_ms(max_created, nonce);
+        let (max_meta, max_payload) = seal_frame_with_ttl(
+            &route.declared_source,
+            PROTOBUF_E2E_PROFILE1_ENCODING,
+            route.declared_data_id,
+            max_uuid,
+            nonce,
+            u32::MAX,
+        );
+        let max_deadline = max_created + u64::from(u32::MAX);
+        assert!(
+            admit_protected_publish_frame_at(
+                &route,
+                max_uuid,
+                stamp,
+                &max_meta,
+                &max_payload,
+                EpochMs::from_millis(max_deadline),
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            admit_protected_publish_frame_at(
+                &route,
+                max_uuid,
+                stamp,
+                &max_meta,
+                &max_payload,
+                EpochMs::from_millis(max_deadline + 1),
+            ),
+            Err(ProtectedAdmissionError::ExpiredTtl {
+                created_ms: max_created,
+                ttl_ms: u32::MAX,
+                now_ms: max_deadline + 1,
+            })
+        );
     }
 
     #[test]
@@ -439,6 +617,7 @@ mod tests {
         let route = default_route();
         let nonce = 0x0055_6677_u64;
         let uuid = fresh_uuid_v7(nonce);
+        let now = EpochMs::from_millis(uuid.timestamp_ms());
         let stamp = e2e_stamp_for_nonce(nonce).expect("stamp");
 
         let other_auth = build_topic_uri(b"veh.offtopic", 0x10AB, 1, 1, 0x8001).expect("other");
@@ -452,7 +631,7 @@ mod tests {
             nonce,
         );
         assert_eq!(
-            admit_protected_publish_frame(&route, uuid, stamp, &other_meta, &other_payload),
+            admit_protected_publish_frame_at(&route, uuid, stamp, &other_meta, &other_payload, now),
             Err(ProtectedAdmissionError::UndeclaredSource)
         );
 
@@ -466,7 +645,7 @@ mod tests {
             nonce,
         );
         assert_eq!(
-            admit_protected_publish_frame(&route, uuid, stamp, &res_meta, &res_payload),
+            admit_protected_publish_frame_at(&route, uuid, stamp, &res_meta, &res_payload, now),
             Err(ProtectedAdmissionError::UndeclaredSource)
         );
 
@@ -478,7 +657,14 @@ mod tests {
             nonce,
         );
         assert_eq!(
-            admit_protected_publish_frame(&route, uuid, stamp, &spoofed_meta, &foreign_payload),
+            admit_protected_publish_frame_at(
+                &route,
+                uuid,
+                stamp,
+                &spoofed_meta,
+                &foreign_payload,
+                now
+            ),
             Err(ProtectedAdmissionError::E2eVerify(
                 UStatusCode::PERMISSION_DENIED
             ))
@@ -505,7 +691,7 @@ mod tests {
             nonce,
         );
         assert_eq!(
-            admit_protected_publish_frame(&route, uuid, stamp, &notif_meta, &valid_payload),
+            admit_protected_publish_frame_at(&route, uuid, stamp, &notif_meta, &valid_payload, now),
             Err(ProtectedAdmissionError::WrongMessageKind(Some(
                 UMessageType::Notification
             )))

@@ -12,13 +12,14 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use up_core::frame::TransportOrigin;
-use up_core::{EncodingId, FrameMeta, Rx, Tx, UMessageType, UStatusCode, UUID};
+use up_core::{EncodingId, FrameMeta, Rx, Tx, UStatusCode, UUID};
 use up_wire_protobuf_core::PROTOBUF_WIRE_FORMAT_ID;
 
 use crate::instrumentation::{
     CountingRx, CountingTx, PointerIdentityObservation, RefusingRx, RxApiCounters, TxApiCounters,
     measure_cold_alloc_window, verify_counting_allocator_installed,
 };
+use crate::model::{TraitOp, TraitRefusalOutcome};
 use crate::process_harness::{encode_hex, wait_for_ready_file, write_ready_file_atomic};
 use crate::roles::emit_worker_report;
 use crate::transports::iceoryx2::{
@@ -28,13 +29,13 @@ use crate::transports::iceoryx2::{
 };
 use crate::wires::e2e::{
     ProtectedAdmissionError, ProtectedRouteConfig, SealStatusRequest,
-    admit_protected_publish_frame, e2e_stamp_for_nonce, seal_protected_status_frame,
+    admit_protected_publish_frame_at, e2e_stamp_for_nonce, seal_protected_status_frame,
     topic_payload_flip_offset,
 };
 use crate::wires::protobuf::{
-    TopicFields, build_publish_attributes, decode_and_verify_plain_status, decode_attributes_wire,
-    encode_attributes_wire, encode_plain_status_wire, fresh_uuid_v7,
-    trigger_undersized_attributes_codec_error,
+    PlainAdmissionError, PlainRouteExpectation, TopicFields, admit_plain_publish_frame_at,
+    build_publish_attributes, current_epoch_ms, encode_attributes_wire, encode_plain_status_wire,
+    fresh_uuid_v7, trigger_undersized_attributes_codec_error,
 };
 
 /// Operating mode and mode-specific parameters for `safety-sender`.
@@ -215,6 +216,12 @@ pub struct SafetyReceiverReport {
     pub unexpected_egress_bytes: usize,
     /// Count of successful inherent readiness checks (`trait_refusal` mode).
     pub inherent_ready_probes: u32,
+    /// Exact `up_core::Rx` trait operation that failed (`trait_refusal` mode).
+    pub refused_op: Option<TraitOp>,
+    /// Typed refusal outcome observed on the generic `Rx` hot path (`trait_refusal` mode).
+    pub refused_outcome: Option<TraitRefusalOutcome>,
+    /// Configured non-OK raw `UStatusCode` injected on `Rx::poll` (`trait_refusal` mode).
+    pub expected_refusal_status_code: i32,
     /// Raw non-OK `UStatusCode` returned by the refusing trait call (`trait_refusal` mode).
     pub refused_status_code: i32,
 }
@@ -489,44 +496,70 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
             write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
             let _ = wait_for_ready_file(Path::new(&spec.wait_sent), timeout)?;
 
-            let (frame, hot_alloc) = receive_over_rx_hot(&mut rx, route)
-                .map_err(|(step, code)| format!("safety-receiver-plain {step} failed: {code:?}"))?;
+            let (frame, hot_alloc) = receive_over_rx_hot(&mut rx, route).map_err(|err| {
+                format!(
+                    "safety-receiver-plain {} failed: {:?}",
+                    err.detail, err.status
+                )
+            })?;
             rx.retire_rx(route)
                 .map_err(|code| format!("safety-receiver-plain Rx::retire_rx failed: {code:?}"))?;
 
             let meta_slice = &frame.metadata[..frame.metadata_len];
             let payload_slice = &frame.payload[..frame.payload_len];
-            let decoded = decode_attributes_wire(meta_slice, "safety-receiver-plain")?;
-            let attrs = decoded.as_attributes_ref();
-            attrs
-                .validate(true)
-                .map_err(|err| format!("safety-receiver-plain attributes invalid: {err:?}"))?;
-            if attrs.kind != Some(UMessageType::Publish)
-                || attrs.id != Some(UUID::from_words(uuid_msb, uuid_lsb))
-                || attrs.source != Some(&expected_topic)
-                || attrs.encoding != Some(expected_enc)
-            {
-                return Err("safety-receiver-plain decoded UAttributes mismatch".to_owned());
-            }
-            decode_and_verify_plain_status(payload_slice, "safety-receiver-plain")?;
-
+            let now = current_epoch_ms()?;
+            let admission = admit_plain_publish_frame_at(
+                &PlainRouteExpectation {
+                    expected_uuid: UUID::from_words(uuid_msb, uuid_lsb),
+                    expected_topic: &expected_topic,
+                    expected_encoding: expected_enc,
+                },
+                meta_slice,
+                payload_slice,
+                now,
+                "safety-receiver-plain",
+            );
+            let meta_hex = encode_hex(meta_slice);
             let payload_hex = encode_hex(payload_slice);
-            emit_worker_report(&SafetyReceiverReport {
-                pid,
-                origin: rx.inner().origin().0,
-                delivered: 1,
-                refusal: "none".to_owned(),
-                encoding: Some(expected_encoding),
-                meta_hex: encode_hex(meta_slice),
-                ingress_hex: payload_hex.clone(),
-                inner_hex: payload_hex,
-                rx_counters: rx.counters(),
-                hot_alloc_calls: hot_alloc.alloc_calls,
-                cold_alloc_calls: cold_alloc.alloc_calls,
-                held_pointer_identity: Some(frame.pointer_identity),
-                ..Default::default()
-            })?;
-            done_guard.finish()
+            match admission {
+                Ok(()) => {
+                    emit_worker_report(&SafetyReceiverReport {
+                        pid,
+                        origin: rx.inner().origin().0,
+                        delivered: 1,
+                        refusal: "none".to_owned(),
+                        encoding: Some(expected_encoding),
+                        meta_hex,
+                        ingress_hex: payload_hex.clone(),
+                        inner_hex: payload_hex,
+                        rx_counters: rx.counters(),
+                        hot_alloc_calls: hot_alloc.alloc_calls,
+                        cold_alloc_calls: cold_alloc.alloc_calls,
+                        held_pointer_identity: Some(frame.pointer_identity),
+                        ..Default::default()
+                    })?;
+                    done_guard.finish()
+                }
+                Err(PlainAdmissionError::ExpiredTtl { .. }) => {
+                    emit_worker_report(&SafetyReceiverReport {
+                        pid,
+                        origin: rx.inner().origin().0,
+                        delivered: 0,
+                        refusal: "expired_ttl".to_owned(),
+                        encoding: None,
+                        meta_hex,
+                        ingress_hex: payload_hex,
+                        inner_hex: String::new(),
+                        rx_counters: rx.counters(),
+                        hot_alloc_calls: hot_alloc.alloc_calls,
+                        cold_alloc_calls: cold_alloc.alloc_calls,
+                        held_pointer_identity: Some(frame.pointer_identity),
+                        ..Default::default()
+                    })?;
+                    done_guard.finish()
+                }
+                Err(err) => Err(format!("safety-receiver-plain admission refused: {err}")),
+            }
         }
         ReceiverMode::E2e {
             nonce,
@@ -568,8 +601,12 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
             write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
             let _ = wait_for_ready_file(Path::new(&spec.wait_sent), timeout)?;
 
-            let (frame, hot_alloc) = receive_over_rx_hot(&mut rx, route)
-                .map_err(|(step, code)| format!("safety-receiver-e2e {step} failed: {code:?}"))?;
+            let (frame, hot_alloc) = receive_over_rx_hot(&mut rx, route).map_err(|err| {
+                format!(
+                    "safety-receiver-e2e {} failed: {:?}",
+                    err.detail, err.status
+                )
+            })?;
             rx.retire_rx(route)
                 .map_err(|code| format!("safety-receiver-e2e Rx::retire_rx failed: {code:?}"))?;
 
@@ -577,12 +614,14 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
             let payload_slice = &frame.payload[..frame.payload_len];
             let meta_hex = encode_hex(meta_slice);
             let ingress_hex = encode_hex(payload_slice);
-            let admission = admit_protected_publish_frame(
+            let now = current_epoch_ms()?;
+            let admission = admit_protected_publish_frame_at(
                 &route_cfg,
                 UUID::from_words(uuid_msb, uuid_lsb),
                 e2e_stamp_for_nonce(nonce)?,
                 meta_slice,
                 payload_slice,
+                now,
             );
             if expect_bitflip {
                 let (delivered, refusal) = match admission {
@@ -604,6 +643,26 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                     refusal,
                     meta_hex,
                     ingress_hex,
+                    rx_counters: rx.counters(),
+                    hot_alloc_calls: hot_alloc.alloc_calls,
+                    cold_alloc_calls: cold_alloc.alloc_calls,
+                    held_pointer_identity: Some(frame.pointer_identity),
+                    ..Default::default()
+                })?;
+                return done_guard.finish();
+            }
+
+            if let Err(ProtectedAdmissionError::ExpiredTtl { .. }) = admission {
+                emit_worker_report(&SafetyReceiverReport {
+                    pid,
+                    origin: rx.inner().origin().0,
+                    delivered: 0,
+                    refusal: "expired_ttl".to_owned(),
+                    encoding: None,
+                    data_id: None,
+                    meta_hex,
+                    ingress_hex,
+                    inner_hex: String::new(),
                     rx_counters: rx.counters(),
                     hot_alloc_calls: hot_alloc.alloc_calls,
                     cold_alloc_calls: cold_alloc.alloc_calls,
@@ -678,7 +737,8 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 TransportOrigin(spec.origin),
                 "safety-receiver-trait-refusal",
             )?;
-            let mut refusing_rx = RefusingRx::new(subscriber, UStatusCode::UNAVAILABLE);
+            let injected_status = UStatusCode::UNAVAILABLE;
+            let mut refusing_rx = CountingRx::new(RefusingRx::new(subscriber, injected_status));
             let route = prepare_publish_rx_route(
                 &mut refusing_rx,
                 &expected_topic,
@@ -688,7 +748,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
 
             let _ = wait_for_ready_file(Path::new(&spec.wait_sender_ready), timeout)?;
             let (warm_res, cold_alloc) =
-                measure_cold_alloc_window(|| refusing_rx.inner().update_connections());
+                measure_cold_alloc_window(|| refusing_rx.inner().inner().update_connections());
             warm_res.map_err(|err| format!("trait-refusal update_connections: {err}"))?;
             write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
             let _ = wait_for_ready_file(Path::new(&spec.wait_sent), timeout)?;
@@ -698,8 +758,9 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
             let deadline = Instant::now() + timeout;
             let mut inherent_ready_probes = 0_u32;
             while Instant::now() < deadline {
-                let _ = refusing_rx.inner().update_connections();
+                let _ = refusing_rx.inner().inner().update_connections();
                 if refusing_rx
+                    .inner()
                     .inner()
                     .has_samples()
                     .map_err(|err| format!("trait-refusal has_samples failed: {err}"))?
@@ -717,22 +778,50 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
             }
 
             // Invoke the exact same generic `receive_over_rx_hot<R: Rx>` path;
-            // because no inherent bypass exists, the refusing trait call must
-            // yield 0 deliveries and a non-OK refusal status code.
-            let (delivered, refusal, refused_status_code) =
+            // only an armed `Rx::poll` returning the injected error satisfies
+            // `TraitPathRefusal` (pre-poll, empty-poll, and post-poll failures
+            // are preserved with their exact op and outcome and fail closed).
+            let expected_refusal = refusing_rx.inner().refusal();
+            let (delivered, refusal, refused_op, refused_outcome, refused_status_code) =
                 match receive_over_rx_hot(&mut refusing_rx, route) {
-                    Ok(_) => (1_u32, "none".to_owned(), 0_i32),
-                    Err((_step, code)) => (0_u32, "trait_path_refused".to_owned(), code.raw_code()),
+                    Ok(_) => (
+                        1_u32,
+                        "none".to_owned(),
+                        None,
+                        Some(TraitRefusalOutcome::UnexpectedDelivery),
+                        0_i32,
+                    ),
+                    Err(err) => {
+                        let tag = if err.op == TraitOp::Poll
+                            && err.outcome == TraitRefusalOutcome::PollReturnedError
+                            && err.status == expected_refusal
+                        {
+                            "trait_path_refused"
+                        } else {
+                            "trait_path_wrong_failure"
+                        };
+                        (
+                            0_u32,
+                            tag.to_owned(),
+                            Some(err.op),
+                            Some(err.outcome),
+                            err.status.raw_code(),
+                        )
+                    }
                 };
             let _ = refusing_rx.retire_rx(route);
 
             emit_worker_report(&SafetyReceiverReport {
                 pid,
-                origin: refusing_rx.inner().origin().0,
+                origin: refusing_rx.inner().inner().origin().0,
                 delivered,
                 refusal,
+                rx_counters: refusing_rx.counters(),
                 cold_alloc_calls: cold_alloc.alloc_calls,
                 inherent_ready_probes,
+                refused_op,
+                refused_outcome,
+                expected_refusal_status_code: expected_refusal.raw_code(),
                 refused_status_code,
                 ..Default::default()
             })?;

@@ -3,7 +3,7 @@
 //! Declarative JSON scenario schema, strict fail-closed validation, file
 //! loading, and built-in scenario registry for `up-tck-matrix`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -11,6 +11,8 @@ use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use up_core::{EncodingId, TopicAddress, UUri};
 
+use crate::catalog::matrix_catalog;
+use crate::model::{FaultInjectionKind, MatrixRowSpec, SubcaseKind, SubcaseProtection};
 use crate::wires::e2e::{PROTOBUF_E2E_PROFILE1_ENCODING, ProtectedRouteConfig};
 use crate::wires::protobuf::{PROTOBUF_ENCODING, build_topic_uri};
 
@@ -73,6 +75,23 @@ pub enum ProtectionKind {
     E2eProfile1,
 }
 
+impl ProtectionKind {
+    /// Converts this scenario protection selector into the catalog protection contract.
+    #[must_use]
+    pub const fn to_catalog_protection(self) -> SubcaseProtection {
+        match self {
+            Self::Plain => SubcaseProtection::Plain,
+            Self::E2eProfile1 => SubcaseProtection::E2eProfile1,
+        }
+    }
+
+    /// Stable snake-case label for diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.to_catalog_protection().as_str()
+    }
+}
+
 /// Planted-fault hook kind supported by the declarative scenario runner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +102,18 @@ pub enum ScenarioFaultKind {
     BitFlip,
     /// Refuse SDK trait data-plane calls while inherent port readiness succeeds -> 0 deliveries.
     TraitPathRefusal,
+}
+
+impl ScenarioFaultKind {
+    /// Converts this scenario fault selector into the catalog fault hook kind.
+    #[must_use]
+    pub const fn to_catalog_fault(self) -> FaultInjectionKind {
+        match self {
+            Self::CodecAbortAfterReserve => FaultInjectionKind::CodecAbortAfterReserve,
+            Self::BitFlip => FaultInjectionKind::BitFlip,
+            Self::TraitPathRefusal => FaultInjectionKind::TraitPathRefusal,
+        }
+    }
 }
 
 /// Pre-configured Publish route parameters bound independently at setup time.
@@ -198,8 +229,18 @@ impl ScenarioConfig {
             return Err("scenario subcases and faults must be non-empty".to_owned());
         }
 
+        let spec = matrix_catalog()
+            .into_iter()
+            .find(|row| row.id == self.row_id)
+            .ok_or_else(|| {
+                format!(
+                    "scenario '{}' references unknown matrix row_id '{}'",
+                    self.name, self.row_id
+                )
+            })?;
+
         self.validate_topology()?;
-        let (uses_plain, uses_e2e) = self.validate_subcases_and_faults()?;
+        let (uses_plain, uses_e2e) = self.validate_subcases_and_faults(&spec)?;
         self.validate_encodings(uses_plain, uses_e2e)
     }
 
@@ -216,7 +257,21 @@ impl ScenarioConfig {
         Ok(())
     }
 
-    fn validate_subcases_and_faults(&self) -> Result<(bool, bool), String> {
+    fn validate_subcases_and_faults(&self, spec: &MatrixRowSpec) -> Result<(bool, bool), String> {
+        let catalog_positive: BTreeMap<&str, (SubcaseProtection, Option<u16>, usize)> = spec
+            .required_subcases
+            .iter()
+            .filter_map(|sub| match sub.kind {
+                SubcaseKind::PositiveDelivery {
+                    protection,
+                    expected_encoding_id,
+                    required_hops,
+                    ..
+                } => Some((sub.id, (protection, expected_encoding_id, required_hops))),
+                SubcaseKind::NegativeRefusal { .. } => None,
+            })
+            .collect();
+
         let (mut uses_plain, mut uses_e2e) = (false, false);
         let mut seen_subcases = BTreeSet::new();
         for sub in &self.subcases {
@@ -227,8 +282,43 @@ impl ScenarioConfig {
                     sub.id
                 ));
             }
+            let Some(&(catalog_protection, catalog_encoding, required_hops)) =
+                catalog_positive.get(id)
+            else {
+                return Err(format!(
+                    "{} FAIL: scenario subcase '{id}' is not a required positive subcase in catalog",
+                    spec.id
+                ));
+            };
+            if sub.protection.to_catalog_protection() != catalog_protection {
+                return Err(format!(
+                    "{} FAIL: subcase '{id}' declares protection '{}', but catalog requires '{}'",
+                    spec.id,
+                    sub.protection.as_str(),
+                    catalog_protection.as_str()
+                ));
+            }
+            if let Some(expected_enc) = catalog_encoding {
+                let configured_enc = match catalog_protection {
+                    SubcaseProtection::Plain => self.route.plain_encoding_id,
+                    SubcaseProtection::E2eProfile1 => self.route.protected_encoding_id,
+                };
+                if configured_enc != Some(expected_enc) {
+                    return Err(format!(
+                        "{} FAIL: subcase '{id}' catalog encoding 0x{expected_enc:04x} disagrees with route config {configured_enc:?}",
+                        spec.id
+                    ));
+                }
+            }
             if sub.hop_ids.is_empty() {
                 return Err(format!("subcase '{id}' hop_ids must be non-empty"));
+            }
+            if sub.hop_ids.len() != required_hops {
+                return Err(format!(
+                    "{} FAIL: subcase '{id}' declares {} hop(s), but catalog requires {required_hops}",
+                    spec.id,
+                    sub.hop_ids.len()
+                ));
             }
             let mut seen_hops = BTreeSet::new();
             for hop_id in &sub.hop_ids {
@@ -243,10 +333,29 @@ impl ScenarioConfig {
             }
         }
 
+        for required_id in catalog_positive.keys() {
+            if !seen_subcases.contains(required_id) {
+                return Err(format!(
+                    "{} FAIL: scenario omits required catalog subcase '{required_id}'",
+                    spec.id
+                ));
+            }
+        }
+
+        let catalog_faults: BTreeSet<FaultInjectionKind> =
+            spec.required_faults.iter().map(|f| f.fault).collect();
         let mut seen_faults = BTreeSet::new();
         for fault in &self.faults {
             if !seen_faults.insert(fault.kind) || fault.status_prefix.trim().is_empty() {
                 return Err(format!("invalid or duplicate fault '{:?}'", fault.kind));
+            }
+            let catalog_fault = fault.kind.to_catalog_fault();
+            if !catalog_faults.contains(&catalog_fault) {
+                return Err(format!(
+                    "{} FAIL: fault '{}' is not declared in catalog",
+                    spec.id,
+                    catalog_fault.as_str()
+                ));
             }
             match fault.kind {
                 ScenarioFaultKind::CodecAbortAfterReserve => {
@@ -353,6 +462,11 @@ pub fn builtin_scenarios() -> Result<Vec<ScenarioConfig>, String> {
         .collect()
 }
 
+#[derive(Deserialize)]
+struct RowIdPeek {
+    row_id: String,
+}
+
 /// Looks up the built-in declarative scenario registered for `row_id`, if any.
 #[must_use]
 pub fn builtin_scenario_for_row(row_id: &str) -> Option<Result<ScenarioConfig, String>> {
@@ -360,7 +474,15 @@ pub fn builtin_scenario_for_row(row_id: &str) -> Option<Result<ScenarioConfig, S
         match ScenarioConfig::parse_json(raw) {
             Ok(cfg) if cfg.row_id == row_id => return Some(Ok(cfg)),
             Ok(_) => {}
-            Err(err) => return Some(Err(err)),
+            Err(err) => {
+                if let Ok(peek) = serde_json::from_str::<RowIdPeek>(raw) {
+                    if peek.row_id == row_id {
+                        return Some(Err(err));
+                    }
+                } else {
+                    return Some(Err(err));
+                }
+            }
         }
     }
     None
@@ -507,5 +629,35 @@ mod tests {
             mutate(&mut v);
             assert!(ScenarioConfig::parse_json(&v.to_string()).is_err());
         }
+    }
+
+    #[test]
+    fn schema_rejects_duplicate_mode_and_swapped_mode_subcases() {
+        // Duplicate plain mode (`iceoryx2_protobuf_e2e` marked "plain") must fail.
+        let mut plain_twice: serde_json::Value =
+            serde_json::from_str(DIRECT_ICEORYX2_PROTOBUF_JSON).expect("direct");
+        plain_twice["subcases"][1]["protection"] = serde_json::json!("plain");
+        let err_plain_twice = ScenarioConfig::parse_json(&plain_twice.to_string())
+            .expect_err("duplicate plain mode must be rejected");
+        assert!(err_plain_twice.contains("M03 FAIL"));
+        assert!(err_plain_twice.contains("iceoryx2_protobuf_e2e"));
+
+        // Duplicate E2E mode (`iceoryx2_protobuf_plain` marked "e2e_profile1") must fail.
+        let mut e2e_twice: serde_json::Value =
+            serde_json::from_str(DIRECT_ICEORYX2_PROTOBUF_JSON).expect("direct");
+        e2e_twice["subcases"][0]["protection"] = serde_json::json!("e2e_profile1");
+        let err_e2e_twice = ScenarioConfig::parse_json(&e2e_twice.to_string())
+            .expect_err("duplicate E2E mode must be rejected");
+        assert!(err_e2e_twice.contains("M03 FAIL"));
+        assert!(err_e2e_twice.contains("iceoryx2_protobuf_plain"));
+
+        // Swapped modes (`plain` -> `e2e_profile1`, `e2e` -> `plain`) must fail.
+        let mut swapped: serde_json::Value =
+            serde_json::from_str(DIRECT_ICEORYX2_PROTOBUF_JSON).expect("direct");
+        swapped["subcases"][0]["protection"] = serde_json::json!("e2e_profile1");
+        swapped["subcases"][1]["protection"] = serde_json::json!("plain");
+        let err_swapped = ScenarioConfig::parse_json(&swapped.to_string())
+            .expect_err("swapped protection modes must be rejected");
+        assert!(err_swapped.contains("M03 FAIL"));
     }
 }

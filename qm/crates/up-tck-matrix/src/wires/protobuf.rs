@@ -3,13 +3,15 @@
 //! Protobuf `UAttributes` and `OwnedStatus` wire codec helpers for scenario
 //! execution.
 
+use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use up_core::time::EpochMs;
 use up_core::wire::{WireCodec, decode_framed, encode_framed};
 use up_core::{
     AuthorityName, EncodingId, EntityId, NoEnvelope, TopicAddress, UAttributes, UAttributesRef,
-    UPriority, UStatusCode, UUID, UUri,
+    UMessageType, UPriority, UStatusCode, UUID, UUri,
 };
 use up_wire_protobuf_core::{OwnedStatus, ProtobufAttributesCodec, ProtobufStatusCodec};
 
@@ -60,21 +62,36 @@ impl TopicFields {
     }
 }
 
-pub(crate) fn fresh_uuid_v7(nonce: u64) -> UUID {
-    let raw_ms = SystemTime::now()
+/// Returns the current Unix wall-clock timestamp in milliseconds as [`EpochMs`].
+pub(crate) fn current_epoch_ms() -> Result<EpochMs, String> {
+    let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0x0190_e4c3_1a2b_u64, |d| {
-            u64::try_from(d.as_millis()).unwrap_or(0x0190_e4c3_1a2b_u64) & 0x0000_FFFF_FFFF_FFFF
-        });
+        .map_err(|err| format!("system wall clock predates UNIX_EPOCH: {err}"))?
+        .as_millis();
+    let raw = u64::try_from(millis)
+        .map_err(|_| "system wall clock milliseconds exceed u64".to_owned())?;
+    Ok(EpochMs::from_millis(raw))
+}
+
+/// Builds a valid UUIDv7 carrying the 48-bit Unix millisecond timestamp `ts_ms`.
+pub(crate) fn uuid_v7_at_ms(ts_ms: u64, nonce: u64) -> UUID {
+    let masked_ms = ts_ms & 0x0000_FFFF_FFFF_FFFF;
+    let rand_a = (nonce >> 48) & 0x0FFF;
+    let msb = (masked_ms << 16) | 0x7000 | rand_a;
+    let lsb = 0x8000_0000_0000_0000 | (nonce & 0x3FFF_FFFF_FFFF_FFFF);
+    UUID::from_words(msb, lsb)
+}
+
+pub(crate) fn fresh_uuid_v7(nonce: u64) -> UUID {
+    let raw_ms = current_epoch_ms().map_or(0x0190_e4c3_1a2b_u64, |t| {
+        t.as_millis() & 0x0000_FFFF_FFFF_FFFF
+    });
     let ts_ms = if raw_ms == 0 {
         0x0190_e4c3_1a2b_u64
     } else {
         raw_ms
     };
-    let rand_a = (nonce >> 48) & 0x0FFF;
-    let msb = (ts_ms << 16) | 0x7000 | rand_a;
-    let lsb = 0x8000_0000_0000_0000 | (nonce & 0x3FFF_FFFF_FFFF_FFFF);
-    UUID::from_words(msb, lsb)
+    uuid_v7_at_ms(ts_ms, nonce)
 }
 
 pub(crate) fn build_topic_uri(
@@ -184,4 +201,187 @@ pub(crate) fn trigger_undersized_attributes_codec_error(
         return Err("expected codec error on undersized buffer during abort fault".to_owned());
     }
     Ok(())
+}
+
+/// Expected route and identity parameters for fail-closed plain Publish admission.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlainRouteExpectation<'a> {
+    pub(crate) expected_uuid: UUID,
+    pub(crate) expected_topic: &'a UUri,
+    pub(crate) expected_encoding: EncodingId,
+}
+
+/// Typed refusal reasons on plain Publish admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlainAdmissionError {
+    MetadataDecode(String),
+    InvalidAttributes(String),
+    AttributeMismatch,
+    ExpiredTtl {
+        created_ms: u64,
+        ttl_ms: u32,
+        now_ms: u64,
+    },
+    PayloadDecode(String),
+}
+
+impl fmt::Display for PlainAdmissionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MetadataDecode(msg) => write!(f, "{msg}"),
+            Self::InvalidAttributes(msg) => write!(f, "attributes invalid: {msg}"),
+            Self::AttributeMismatch => write!(f, "decoded UAttributes mismatch"),
+            Self::ExpiredTtl {
+                created_ms,
+                ttl_ms,
+                now_ms,
+            } => write!(
+                f,
+                "message expired: now_ms={now_ms} > created_ms={created_ms} + ttl_ms={ttl_ms}"
+            ),
+            Self::PayloadDecode(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+/// Fail-closed plain Publish admission checking wire `UAttributes`, identity,
+/// TTL expiry (`now_ms > created_ms + ttl_ms`, non-expiring when `ttl == 0`),
+/// and inner Protobuf payload decoding at an explicit wall-clock instant `now`.
+pub(crate) fn admit_plain_publish_frame_at(
+    expected: &PlainRouteExpectation<'_>,
+    metadata: &[u8],
+    payload: &[u8],
+    now: EpochMs,
+    label: &str,
+) -> Result<(), PlainAdmissionError> {
+    let decoded =
+        decode_attributes_wire(metadata, label).map_err(PlainAdmissionError::MetadataDecode)?;
+    let attrs = decoded.as_attributes_ref();
+    attrs
+        .validate(true)
+        .map_err(|err| PlainAdmissionError::InvalidAttributes(format!("{err:?}")))?;
+    if attrs.kind != Some(UMessageType::Publish)
+        || attrs.id != Some(expected.expected_uuid)
+        || attrs.source != Some(expected.expected_topic)
+        || attrs.encoding != Some(expected.expected_encoding)
+    {
+        return Err(PlainAdmissionError::AttributeMismatch);
+    }
+    if attrs.is_expired_at(now) {
+        let created_ms = attrs.id.map_or(0, |id| id.timestamp_ms());
+        return Err(PlainAdmissionError::ExpiredTtl {
+            created_ms,
+            ttl_ms: attrs.ttl,
+            now_ms: now.as_millis(),
+        });
+    }
+    decode_and_verify_plain_status(payload, label).map_err(PlainAdmissionError::PayloadDecode)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_topic() -> UUri {
+        build_topic_uri(b"veh.tck", 0x10AB, 1, 1, 0x8001).expect("topic")
+    }
+
+    #[test]
+    fn plain_admission_enforces_exact_ttl_deadline_expiry_non_expiring_and_overflow_bounds() {
+        let topic = test_topic();
+        let created_ms = 1_798_851_970_454_u64;
+        let uuid = uuid_v7_at_ms(created_ms, 0x1234);
+        let ttl_ms = 500_u32;
+        let attrs =
+            build_publish_attributes(uuid, &topic, PROTOBUF_ENCODING, ttl_ms).expect("attrs");
+        let meta = encode_attributes_wire(&attrs).expect("meta");
+        let payload = encode_plain_status_wire("up-tck-ttl-plain", 0x1234).expect("payload");
+        let expect = PlainRouteExpectation {
+            expected_uuid: uuid,
+            expected_topic: &topic,
+            expected_encoding: PROTOBUF_ENCODING,
+        };
+
+        // Exact deadline (`now_ms == created_ms + ttl_ms`) must be admitted.
+        let deadline_ms = created_ms + u64::from(ttl_ms);
+        assert_eq!(
+            admit_plain_publish_frame_at(
+                &expect,
+                &meta,
+                &payload,
+                EpochMs::from_millis(deadline_ms),
+                "unit-plain"
+            ),
+            Ok(())
+        );
+
+        // 1 ms past deadline (`now_ms == created_ms + ttl_ms + 1`) must be refused.
+        assert_eq!(
+            admit_plain_publish_frame_at(
+                &expect,
+                &meta,
+                &payload,
+                EpochMs::from_millis(deadline_ms + 1),
+                "unit-plain"
+            ),
+            Err(PlainAdmissionError::ExpiredTtl {
+                created_ms,
+                ttl_ms,
+                now_ms: deadline_ms + 1,
+            })
+        );
+
+        // Non-expiring (`ttl == 0`) must never expire even at `u64::MAX`.
+        let attrs_zero =
+            build_publish_attributes(uuid, &topic, PROTOBUF_ENCODING, 0).expect("attrs ttl=0");
+        let meta_zero = encode_attributes_wire(&attrs_zero).expect("meta ttl=0");
+        assert_eq!(
+            admit_plain_publish_frame_at(
+                &expect,
+                &meta_zero,
+                &payload,
+                EpochMs::from_millis(u64::MAX),
+                "unit-plain"
+            ),
+            Ok(())
+        );
+
+        // Maximum 48-bit UUIDv7 timestamp + `u32::MAX` TTL must not overflow.
+        let max_created = EpochMs::MAX_UUID_V7.as_millis();
+        let max_uuid = uuid_v7_at_ms(max_created, 0x5678);
+        let max_attrs = build_publish_attributes(max_uuid, &topic, PROTOBUF_ENCODING, u32::MAX)
+            .expect("max attrs");
+        let max_meta = encode_attributes_wire(&max_attrs).expect("max meta");
+        let max_expect = PlainRouteExpectation {
+            expected_uuid: max_uuid,
+            expected_topic: &topic,
+            expected_encoding: PROTOBUF_ENCODING,
+        };
+        let max_deadline = max_created + u64::from(u32::MAX);
+        assert_eq!(
+            admit_plain_publish_frame_at(
+                &max_expect,
+                &max_meta,
+                &payload,
+                EpochMs::from_millis(max_deadline),
+                "unit-plain-max"
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            admit_plain_publish_frame_at(
+                &max_expect,
+                &max_meta,
+                &payload,
+                EpochMs::from_millis(max_deadline + 1),
+                "unit-plain-max"
+            ),
+            Err(PlainAdmissionError::ExpiredTtl {
+                created_ms: max_created,
+                ttl_ms: u32::MAX,
+                now_ms: max_deadline + 1,
+            })
+        );
+    }
 }

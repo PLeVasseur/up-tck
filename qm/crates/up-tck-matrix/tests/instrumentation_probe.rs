@@ -21,8 +21,10 @@ use up_tck_matrix::instrumentation::{
 use up_tck_matrix::model::{
     AbortScrubEvidence, DeliveryObservation, FailReason, FaultCheckEvidence, FaultInjectionKind,
     HopInstrumentation, ProbeEvidence, ProbeOutcome, RefusalCause, RowStatus, SubcaseObservation,
-    TraitPathRefusalEvidence, VerificationTool,
+    SubcaseProtection, TraitOp, TraitPathRefusalEvidence, TraitRefusalOutcome, VerificationTool,
 };
+use up_tck_matrix::wires::e2e::PROTOBUF_E2E_PROFILE1_ENCODING;
+use up_tck_matrix::wires::protobuf::PROTOBUF_ENCODING;
 
 #[global_allocator]
 static GLOBAL_ALLOC: CountingSystemAlloc = CountingSystemAlloc::new();
@@ -97,43 +99,62 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
     assert!(rx_ptr.matches_held_loan());
 
     let rx_counts = rx.counters();
+    let e2e_wire_len = b"payload".len() + SubcaseProtection::E2eProfile1.envelope_overhead_bytes();
     let build_ev = |hot_alloc: usize, ptr_obs: PointerIdentityObservation, commit_calls: u32| {
-        let mk_sub = |id: &str| SubcaseObservation {
-            subcase_id: id.to_owned(),
-            observed_sent: 1,
-            expected_payload_bytes: b"payload".to_vec(),
-            deliveries: vec![DeliveryObservation {
-                recipient_id: "sub-1".to_owned(),
-                observed_payload_bytes: b"payload".to_vec(),
-            }],
-            hop_instrumentation: vec![HopInstrumentation {
-                hop_id: "direct_shm".to_owned(),
-                sender_origin: 1,
-                receiver_origin: 2,
-                tx_prepare_calls: tx_counts.prepare_tx_calls,
-                tx_reserve_calls: tx_counts.reserve_calls,
-                tx_slot_mut_calls: tx_counts.slot_mut_calls,
-                tx_commit_calls: commit_calls,
-                rx_prepare_calls: rx_counts.prepare_rx_calls,
-                rx_poll_hits: rx_counts.poll_hits,
-                rx_payload_borrow_calls: rx_counts.payload_borrow_calls,
-                rx_copy_payload_into_calls: rx_counts.copy_payload_into_calls,
-                rx_release_calls: rx_counts.release_calls,
-                tx_hot_alloc_calls: hot_alloc,
-                rx_hot_alloc_calls: 0,
-                tx_cold_alloc_calls: 0,
-                rx_cold_alloc_calls: 0,
-                held_pointer_identity: Some(ptr_obs),
-            }],
-            observed_egress_bytes: 7,
-            observed_refusal_cause: None,
-            replay_window: None,
-            black_channel_frames: None,
+        let mk_sub = |id: &str, protection: SubcaseProtection| {
+            let (enc, data_id, hop_ptr) = match protection {
+                SubcaseProtection::Plain => (PROTOBUF_ENCODING.0, None, ptr_obs),
+                SubcaseProtection::E2eProfile1 => (
+                    PROTOBUF_E2E_PROFILE1_ENCODING.0,
+                    Some(0x1234_5678),
+                    PointerIdentityObservation {
+                        borrowed_ptr_addr: ptr_obs.borrowed_ptr_addr,
+                        evidence_payload_base: ptr_obs.evidence_payload_base,
+                        observed_len: e2e_wire_len,
+                        evidence_initialized_len: u32::try_from(e2e_wire_len).unwrap(),
+                    },
+                ),
+            };
+            SubcaseObservation {
+                subcase_id: id.to_owned(),
+                observed_sent: 1,
+                expected_payload_bytes: b"payload".to_vec(),
+                deliveries: vec![DeliveryObservation {
+                    recipient_id: "sub-1".to_owned(),
+                    observed_payload_bytes: b"payload".to_vec(),
+                }],
+                hop_instrumentation: vec![HopInstrumentation {
+                    hop_id: "direct_shm".to_owned(),
+                    sender_origin: 1,
+                    receiver_origin: 2,
+                    tx_prepare_calls: tx_counts.prepare_tx_calls,
+                    tx_reserve_calls: tx_counts.reserve_calls,
+                    tx_slot_mut_calls: tx_counts.slot_mut_calls,
+                    tx_commit_calls: commit_calls,
+                    rx_prepare_calls: rx_counts.prepare_rx_calls,
+                    rx_poll_hits: rx_counts.poll_hits,
+                    rx_payload_borrow_calls: rx_counts.payload_borrow_calls,
+                    rx_copy_payload_into_calls: rx_counts.copy_payload_into_calls,
+                    rx_release_calls: rx_counts.release_calls,
+                    tx_hot_alloc_calls: hot_alloc,
+                    rx_hot_alloc_calls: 0,
+                    tx_cold_alloc_calls: 0,
+                    rx_cold_alloc_calls: 0,
+                    held_pointer_identity: Some(hop_ptr),
+                }],
+                observed_egress_bytes: 7,
+                observed_encoding_id: Some(enc),
+                expected_data_id: data_id,
+                observed_data_id: data_id,
+                observed_refusal_cause: None,
+                replay_window: None,
+                black_channel_frames: None,
+            }
         };
         ProbeEvidence {
             subcases: vec![
-                mk_sub("iceoryx2_protobuf_plain"),
-                mk_sub("iceoryx2_protobuf_e2e"),
+                mk_sub("iceoryx2_protobuf_plain", SubcaseProtection::Plain),
+                mk_sub("iceoryx2_protobuf_e2e", SubcaseProtection::E2eProfile1),
             ],
             planted_fault_checks: vec![
                 FaultCheckEvidence {
@@ -169,6 +190,11 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                     abort_scrub: None,
                     trait_path_refusal: Some(TraitPathRefusalEvidence {
                         inherent_ready_probes: 1,
+                        failed_op: TraitOp::Poll,
+                        outcome: TraitRefusalOutcome::PollReturnedError,
+                        poll_calls: 1,
+                        poll_hits: 0,
+                        expected_refusal_status_code: UStatusCode::UNAVAILABLE.raw_code(),
                         refused_status_code: UStatusCode::UNAVAILABLE.raw_code(),
                     }),
                     detail: "trait refused".to_owned(),
@@ -214,13 +240,31 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
         }
     ));
 
-    // Planted pointer-identity mismatch fails closed.
+    // Planted pointer-identity mismatch and zero-length pointer slice both fail closed.
     let mut bad_ptr = rx_ptr;
     bad_ptr.borrowed_ptr_addr = bad_ptr.borrowed_ptr_addr.wrapping_add(16);
     assert!(matches!(
         evaluate_row(
-            m03,
+            m03.clone(),
             ProbeOutcome::Executed(build_ev(0, bad_ptr, tx_counts.commit_calls))
+        )
+        .status,
+        RowStatus::Fail {
+            reason: FailReason::HeldPointerIdentityMismatch { .. },
+            ..
+        }
+    ));
+
+    let zero_len_ptr = PointerIdentityObservation {
+        borrowed_ptr_addr: rx_ptr.borrowed_ptr_addr,
+        evidence_payload_base: rx_ptr.evidence_payload_base,
+        observed_len: 0,
+        evidence_initialized_len: 0,
+    };
+    assert!(matches!(
+        evaluate_row(
+            m03,
+            ProbeOutcome::Executed(build_ev(0, zero_len_ptr, tx_counts.commit_calls))
         )
         .status,
         RowStatus::Fail {

@@ -9,6 +9,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -201,6 +202,83 @@ fn cli_scenario_flag_runs_passing_json_files_and_rejects_invalid_scenario_files(
         .output()
         .expect("run conflicting flags");
     assert_eq!(conflict.status.code(), Some(2));
+
+    // Duplicate-mode (`plain` twice) and swapped-mode scenarios must fail closed via `--scenario`.
+    let base_raw = fs::read_to_string(&direct_path).expect("read default scenario");
+    let mut dup_plain: Value = serde_json::from_str(&base_raw).expect("parse default scenario");
+    dup_plain["subcases"][1]["protection"] = serde_json::json!("plain");
+    let dup_plain_path = tmp.path().join("plain-twice.json");
+    fs::write(&dup_plain_path, dup_plain.to_string()).unwrap();
+    let dup_out = Command::new(matrix_bin())
+        .args(["--scenario", dup_plain_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run duplicate-plain --scenario");
+    assert!(
+        !dup_out.status.success(),
+        "duplicate plain scenario must exit non-zero"
+    );
+    let dup_stderr = String::from_utf8_lossy(&dup_out.stderr);
+    assert!(
+        dup_stderr.contains("M03 FAIL") && dup_stderr.contains("iceoryx2_protobuf_e2e"),
+        "unexpected duplicate-plain stderr: {dup_stderr}"
+    );
+
+    let mut swapped: Value = serde_json::from_str(&base_raw).expect("parse default scenario");
+    swapped["subcases"][0]["protection"] = serde_json::json!("e2e_profile1");
+    swapped["subcases"][1]["protection"] = serde_json::json!("plain");
+    let swapped_path = tmp.path().join("swapped-modes.json");
+    fs::write(&swapped_path, swapped.to_string()).unwrap();
+    let swapped_out = Command::new(matrix_bin())
+        .args(["--scenario", swapped_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run swapped-mode --scenario");
+    assert!(
+        !swapped_out.status.success(),
+        "swapped-mode scenario must exit non-zero"
+    );
+    assert!(String::from_utf8_lossy(&swapped_out.stderr).contains("M03 FAIL"));
+
+    // Expired TTL (`ttl_ms: 1`) must exit non-zero with M03 FAIL and 0 delivery credit.
+    let mut ttl_one: Value = serde_json::from_str(&base_raw).expect("parse default scenario");
+    ttl_one["route"]["ttl_ms"] = serde_json::json!(1);
+    let ttl_one_path = tmp.path().join("ttl-1.json");
+    fs::write(&ttl_one_path, ttl_one.to_string()).unwrap();
+    let ttl_out = Command::new(matrix_bin())
+        .args(["--scenario", ttl_one_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run ttl-1 --scenario");
+    assert!(
+        !ttl_out.status.success(),
+        "expired ttl_ms=1 scenario must exit non-zero"
+    );
+    let ttl_stdout = String::from_utf8(ttl_out.stdout).expect("UTF-8");
+    let ttl_doc: Value = serde_json::from_str(&ttl_stdout).expect("valid ttl-1 JSON");
+    assert_eq!(ttl_doc["compatibility_row"]["id"], "M03");
+    assert_eq!(ttl_doc["compatibility_row"]["compatibility"], "FAIL");
+    assert!(
+        ttl_doc["compatibility_row"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("0 deliveries"),
+        "expected 0 deliveries detail on expired ttl_ms=1: {}",
+        ttl_doc["compatibility_row"]["detail"]
+    );
+}
+
+fn test_uuid_v7_words(ts_ms: u64, nonce: u64) -> (u64, u64) {
+    let masked_ms = ts_ms & 0x0000_FFFF_FFFF_FFFF;
+    let rand_a = (nonce >> 48) & 0x0FFF;
+    let msb = (masked_ms << 16) | 0x7000 | rand_a;
+    let lsb = 0x8000_0000_0000_0000 | (nonce & 0x3FFF_FFFF_FFFF_FFFF);
+    (msb, lsb)
+}
+
+fn now_epoch_ms() -> u64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("wall clock after unix epoch")
+        .as_millis();
+    u64::try_from(millis).expect("millis fits in u64")
 }
 
 fn run_two_proc(label: &str, tx_auth: &str, tx_enc: u16, bitflip: bool) -> (Output, Output) {
@@ -219,7 +297,7 @@ fn run_two_proc(label: &str, tx_auth: &str, tx_enc: u16, bitflip: bool) -> (Outp
     );
     let service = format!("uprotocol/v0/tck/scenario/reg_{label}");
     let nonce = 0x0011_2233_4455_6677_u64;
-    let (uuid_msb, uuid_lsb) = (0x0190_e4c3_1a2b_7c3d_u64, 0x8e4f_5a6b_7c8d_9e0f_u64);
+    let (uuid_msb, uuid_lsb) = test_uuid_v7_words(now_epoch_ms(), nonce);
 
     let rx = spawn_role(
         "safety-receiver",
@@ -348,4 +426,108 @@ fn direct_two_process_verifies_zero_hot_allocs_ptr_identity_retag_bitflip_offtop
         "expected Rx::poll fail-closed rejection on off-topic authority, got: {}",
         String::from_utf8_lossy(&off_rx.stderr)
     );
+
+    // 5. Expired messages on BOTH Plain and E2E paths receive 0 delivery credit and refuse with `expired_ttl`.
+    for (label, is_e2e) in [("expired-plain", false), ("expired-e2e", true)] {
+        let tmp = PrivateTempDir::new(label).expect("temp dir");
+        let (shm_dir, sync_dir) = (tmp.path().join("shm"), tmp.path().join("sync"));
+        fs::create_dir_all(&shm_dir).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+        let root = shm_dir.to_str().unwrap().to_owned();
+        let f = |n: &str| sync_dir.join(n).display().to_string();
+        let (ready, sender_ready, connected, sent, done) = (
+            f("receiver.ready"),
+            f("sender.ready"),
+            f("connected.ready"),
+            f("sent.ready"),
+            f("receiver.done"),
+        );
+        let service = format!("uprotocol/v0/tck/scenario/reg_{label}");
+        let nonce = 0x00AA_BBCC_DDEE_FF01_u64;
+        // Created 10 seconds ago with ttl_ms = 500 -> strictly expired.
+        let (uuid_msb, uuid_lsb) = test_uuid_v7_words(now_epoch_ms().saturating_sub(10_000), nonce);
+        let (enc, rx_mode, tx_mode) = if is_e2e {
+            (
+                PROTOBUF_E2E_PROFILE1_ENCODING.0,
+                ReceiverMode::E2e {
+                    nonce,
+                    uuid_msb,
+                    uuid_lsb,
+                    declared: topic("veh.tck"),
+                    expected_encoding: PROTOBUF_E2E_PROFILE1_ENCODING.0,
+                    declared_data_id: None,
+                    expect_bitflip: false,
+                },
+                SenderMode::E2e {
+                    uuid_msb,
+                    uuid_lsb,
+                    inject_bitflip: false,
+                },
+            )
+        } else {
+            (
+                PROTOBUF_ENCODING.0,
+                ReceiverMode::Plain {
+                    uuid_msb,
+                    uuid_lsb,
+                    declared: topic("veh.tck"),
+                    expected_encoding: PROTOBUF_ENCODING.0,
+                },
+                SenderMode::Plain { uuid_msb, uuid_lsb },
+            )
+        };
+        let rx = spawn_role(
+            "safety-receiver",
+            &SafetyReceiverSpec {
+                mode: rx_mode,
+                origin: 2,
+                root: root.clone(),
+                service: service.clone(),
+                ready_file: ready.clone(),
+                wait_sender_ready: sender_ready.clone(),
+                connected_file: connected.clone(),
+                wait_sent: sent.clone(),
+                done_file: done.clone(),
+                timeout_ms: 8_000,
+            },
+        );
+        let tx = spawn_role(
+            "safety-sender",
+            &SafetySenderSpec {
+                mode: tx_mode,
+                origin: 1,
+                root,
+                service,
+                wait_ready: ready,
+                sender_ready_file: sender_ready,
+                wait_connected: connected,
+                sent_file: sent,
+                wait_done: done,
+                nonce,
+                source: topic("veh.tck"),
+                encoding_id: enc,
+                ttl_ms: 500,
+                status_prefix: "up-tck-exp".to_owned(),
+                timeout_ms: 8_000,
+            },
+        );
+        let rx_out = rx.wait_with_output().unwrap();
+        let tx_out = tx.wait_with_output().unwrap();
+        assert!(
+            rx_out.status.success() && tx_out.status.success(),
+            "{label} workers must exit cleanly: rx={}, tx={}",
+            String::from_utf8_lossy(&rx_out.stderr),
+            String::from_utf8_lossy(&tx_out.stderr)
+        );
+        let rx_rep: SafetyReceiverReport = parse_report(&rx_out);
+        assert_eq!(
+            rx_rep.delivered, 0,
+            "{label} expired message got delivery credit"
+        );
+        assert_eq!(rx_rep.refusal, "expired_ttl", "{label} unexpected refusal");
+        assert_eq!(
+            rx_rep.encoding, None,
+            "{label} expired message admitted encoding"
+        );
+    }
 }

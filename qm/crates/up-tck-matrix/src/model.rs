@@ -9,6 +9,9 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+use up_wire_e2e::FrameKind;
+
 use crate::instrumentation::PointerIdentityObservation;
 
 /// All five standing project disclosures, rendered verbatim on every board.
@@ -342,14 +345,127 @@ pub enum ReplayWindowRule {
     MustRemainIntact,
 }
 
+/// Catalog-mandated payload protection mode for a positive delivery subcase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubcaseProtection {
+    /// Unprotected plain payload (`NoEnvelope`, 0 bytes envelope overhead, no E2E Data-ID).
+    Plain,
+    /// E2E Profile 1 Topic protected payload (`FrameKind::Topic` header, private-use encoding, derived Data-ID).
+    E2eProfile1,
+}
+
+impl SubcaseProtection {
+    /// Stable snake-case label matching declarative scenario JSON.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::E2eProfile1 => "e2e_profile1",
+        }
+    }
+
+    /// Exact wire framing overhead in bytes added by the envelope for this protection mode.
+    #[must_use]
+    pub const fn envelope_overhead_bytes(self) -> usize {
+        match self {
+            Self::Plain => 0,
+            Self::E2eProfile1 => FrameKind::Topic.header_size(),
+        }
+    }
+}
+
+/// Exact shipping `up_core::Rx` trait operation where a receive path failed or refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraitOp {
+    /// `Rx::prepare_rx`.
+    PrepareRx,
+    /// `Rx::drain_profile` (pre-poll).
+    DrainProfile,
+    /// `Rx::drain_mark` (pre-poll).
+    DrainMark,
+    /// `Rx::poll`.
+    Poll,
+    /// `Rx::meta` (post-poll).
+    Meta,
+    /// `Rx::metadata_bytes` (post-poll).
+    MetadataBytes,
+    /// `Rx::lease_evidence` (post-poll).
+    LeaseEvidence,
+    /// `Rx::payload` (post-poll).
+    Payload,
+    /// `Rx::copy_payload_into` (post-poll).
+    CopyPayloadInto,
+    /// `Rx::release` (post-poll).
+    Release,
+    /// `Rx::retire_rx` (post-poll).
+    RetireRx,
+}
+
+impl TraitOp {
+    /// Stable diagnostic label for the trait operation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PrepareRx => "Rx::prepare_rx",
+            Self::DrainProfile => "Rx::drain_profile",
+            Self::DrainMark => "Rx::drain_mark",
+            Self::Poll => "Rx::poll",
+            Self::Meta => "Rx::meta",
+            Self::MetadataBytes => "Rx::metadata_bytes",
+            Self::LeaseEvidence => "Rx::lease_evidence",
+            Self::Payload => "Rx::payload",
+            Self::CopyPayloadInto => "Rx::copy_payload_into",
+            Self::Release => "Rx::release",
+            Self::RetireRx => "Rx::retire_rx",
+        }
+    }
+}
+
+/// Typed outcome observed on the generic `up_core::Rx` hot path during
+/// `FaultInjectionKind::TraitPathRefusal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraitRefusalOutcome {
+    /// Armed `Rx::poll` returned `Err(status)` directly.
+    PollReturnedError,
+    /// `Rx::poll` returned `Ok(None)` (empty poll, not an injected poll refusal).
+    PollReturnedEmpty,
+    /// An `Rx` trait call failed before `Rx::poll` was invoked.
+    PrePollError,
+    /// An `Rx` trait call failed or returned empty data after `Rx::poll` succeeded.
+    PostPollError,
+    /// The receive path unexpectedly succeeded and delivered a frame.
+    UnexpectedDelivery,
+}
+
+impl TraitRefusalOutcome {
+    /// Stable diagnostic label for the refusal outcome.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PollReturnedError => "poll_returned_error",
+            Self::PollReturnedEmpty => "poll_returned_empty",
+            Self::PrePollError => "pre_poll_error",
+            Self::PostPollError => "post_poll_error",
+            Self::UnexpectedDelivery => "unexpected_delivery",
+        }
+    }
+}
+
 /// Required behavior for a single named subcase within a matrix row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubcaseKind {
-    /// Positive delivery subcase requiring exact recipient count, byte-for-byte
-    /// payload equality against the transmitted reference bytes, real per-hop
+    /// Positive delivery subcase requiring exact recipient count, catalog-bound
+    /// protection mode and wire encoding/Data-ID, byte-for-byte payload
+    /// equality against the transmitted reference bytes, real per-hop
     /// trait-path and API-level/allocator instrumentation, and optional
     /// Black-Channel frame equality.
     PositiveDelivery {
+        /// Catalog-mandated payload protection mode (`Plain` vs `E2eProfile1`).
+        protection: SubcaseProtection,
+        /// Exact catalog-mandated wire encoding ID when fixed by the row wire contract.
+        expected_encoding_id: Option<u16>,
         /// Number of distinct independent subscribers expected per sent frame.
         expected_recipients: u32,
         /// Per-hop API-level pass and pointer-identity expectation enforced on this subcase.
@@ -506,13 +622,25 @@ pub struct AbortScrubEvidence {
 
 /// Observed evidence for `FaultInjectionKind::TraitPathRefusal`, proving that
 /// inherent readiness probes on the live shipping transport succeeded while the
-/// SDK trait data-plane call refused with a non-OK status and zero deliveries.
+/// armed `up_core::Rx::poll` call returned the injected non-OK status with zero
+/// deliveries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TraitPathRefusalEvidence {
     /// Count of successful inherent readiness checks (`update_connections` /
     /// `has_samples`) confirming the live shipping port had a real frame ready (`>= 1`).
     pub inherent_ready_probes: u32,
-    /// Non-OK raw `UStatusCode` returned by the refusing SDK trait call (`!= 0`).
+    /// Exact `up_core::Rx` trait operation that returned the error.
+    pub failed_op: TraitOp,
+    /// Typed outcome distinguishing an armed `Rx::poll` error from empty poll,
+    /// pre-poll error, post-poll error, or unexpected delivery.
+    pub outcome: TraitRefusalOutcome,
+    /// Number of `Rx::poll` calls actually invoked (`>= 1` required).
+    pub poll_calls: u32,
+    /// Number of `Rx::poll` calls returning `Ok(Some(_))` (must be `0`).
+    pub poll_hits: u32,
+    /// Configured non-OK raw `UStatusCode` injected on `Rx::poll` (`!= 0`).
+    pub expected_refusal_status_code: i32,
+    /// Non-OK raw `UStatusCode` actually returned by the failing call (`!= 0`).
     pub refused_status_code: i32,
 }
 
@@ -533,6 +661,12 @@ pub struct SubcaseObservation {
     pub hop_instrumentation: Vec<HopInstrumentation>,
     /// Raw egress bytes observed on the protected leg (enforced `== 0` on zero-egress refusals).
     pub observed_egress_bytes: usize,
+    /// Observed wire `payloadEncodingId` admitted at the receiver on positive subcases.
+    pub observed_encoding_id: Option<u16>,
+    /// Expected E2E Profile 1 `DataId` derived from the configured route (`Some` for E2E, `None` for plain).
+    pub expected_data_id: Option<u32>,
+    /// Observed E2E Profile 1 `DataId` admitted at the receiver (`Some` for E2E, `None` for plain).
+    pub observed_data_id: Option<u32>,
     /// Explicit refusal cause observed on negative refusal subcases.
     pub observed_refusal_cause: Option<RefusalCause>,
     /// Before/after replay window snapshot when required by the subcase.
@@ -588,6 +722,8 @@ pub struct ProbeEvidence {
 pub enum ProbeOutcome {
     /// Probe did not execute (e.g. backend crate not wired yet). Never becomes `Pass`.
     NotRun { reason: String },
+    /// Declarative scenario failed schema or catalog contract validation before execution.
+    InvalidScenario { detail: String },
     /// Probe executed and produced concrete observed evidence.
     Executed(ProbeEvidence),
 }
@@ -595,6 +731,10 @@ pub enum ProbeOutcome {
 /// Concrete reason a row was scored `Fail`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailReason {
+    /// Declarative scenario failed schema or catalog contract validation before execution.
+    InvalidScenario { detail: String },
+    /// Observed wire encoding or E2E Data-ID violated the catalog protection contract.
+    ProtectionContractMismatch { subcase_id: String, detail: String },
     /// Probe reported an empty `executed_tools` list on an executed row.
     EmptyExecutedTools,
     /// Probe reported the same verification tool more than once in `executed_tools`.
@@ -741,7 +881,8 @@ impl FailReason {
     pub const fn is_invalid_executed_tools(&self) -> bool {
         matches!(
             self,
-            Self::EmptyExecutedTools
+            Self::InvalidScenario { .. }
+                | Self::EmptyExecutedTools
                 | Self::DuplicateExecutedTool { .. }
                 | Self::UnexpectedExecutedTool { .. }
                 | Self::MissingRequiredTool { .. }
@@ -752,6 +893,13 @@ impl FailReason {
 impl fmt::Display for FailReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidScenario { detail } => {
+                write!(f, "invalid scenario contract: {detail}")
+            }
+            Self::ProtectionContractMismatch { subcase_id, detail } => write!(
+                f,
+                "protection contract mismatch in '{subcase_id}': {detail}"
+            ),
             Self::EmptyExecutedTools => {
                 write!(f, "executed_tools must be non-empty on an executed row")
             }

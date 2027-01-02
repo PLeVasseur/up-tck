@@ -504,8 +504,11 @@ mod tests {
     use crate::model::{
         AbortScrubEvidence, DeliveryObservation, FaultCheckEvidence, FaultInjectionKind,
         HopInstrumentation, MatrixRowSpec, ProbeEvidence, ProbeOutcome, SubcaseKind,
-        SubcaseObservation, TraitPathRefusalEvidence, VerificationTool,
+        SubcaseObservation, SubcaseProtection, TraitOp, TraitPathRefusalEvidence,
+        TraitRefusalOutcome, VerificationTool,
     };
+    use crate::wires::e2e::PROTOBUF_E2E_PROFILE1_ENCODING;
+    use crate::wires::protobuf::PROTOBUF_ENCODING;
 
     struct SplitDemoAdapter;
 
@@ -546,6 +549,9 @@ mod tests {
                             }),
                         }],
                         observed_egress_bytes: 10,
+                        observed_encoding_id: Some(PROTOBUF_ENCODING.0),
+                        expected_data_id: None,
+                        observed_data_id: None,
                         observed_refusal_cause: None,
                         replay_window: None,
                         black_channel_frames: None,
@@ -576,9 +582,23 @@ mod tests {
                         .required_subcases
                         .iter()
                         .map(|sub| {
-                            let SubcaseKind::PositiveDelivery { required_hops, .. } = sub.kind
+                            let SubcaseKind::PositiveDelivery {
+                                protection,
+                                expected_encoding_id,
+                                required_hops,
+                                ..
+                            } = sub.kind
                             else {
                                 unreachable!()
+                            };
+                            let wire_len = 9 + protection.envelope_overhead_bytes();
+                            let enc = expected_encoding_id.unwrap_or(match protection {
+                                SubcaseProtection::Plain => PROTOBUF_ENCODING.0,
+                                SubcaseProtection::E2eProfile1 => PROTOBUF_E2E_PROFILE1_ENCODING.0,
+                            });
+                            let data_id = match protection {
+                                SubcaseProtection::Plain => None,
+                                SubcaseProtection::E2eProfile1 => Some(0x1234_5678),
                             };
                             SubcaseObservation {
                                 subcase_id: sub.id.to_owned(),
@@ -609,12 +629,16 @@ mod tests {
                                         held_pointer_identity: Some(PointerIdentityObservation {
                                             borrowed_ptr_addr: 0x2000,
                                             evidence_payload_base: 0x2000,
-                                            observed_len: 9,
-                                            evidence_initialized_len: 9,
+                                            observed_len: wire_len,
+                                            evidence_initialized_len: u32::try_from(wire_len)
+                                                .unwrap(),
                                         }),
                                     })
                                     .collect(),
                                 observed_egress_bytes: 9,
+                                observed_encoding_id: Some(enc),
+                                expected_data_id: data_id,
+                                observed_data_id: data_id,
                                 observed_refusal_cause: None,
                                 replay_window: None,
                                 black_channel_frames: None,
@@ -639,6 +663,11 @@ mod tests {
                             trait_path_refusal: (req.fault == FaultInjectionKind::TraitPathRefusal)
                                 .then_some(TraitPathRefusalEvidence {
                                     inherent_ready_probes: 1,
+                                    failed_op: TraitOp::Poll,
+                                    outcome: TraitRefusalOutcome::PollReturnedError,
+                                    poll_calls: 1,
+                                    poll_hits: 0,
+                                    expected_refusal_status_code: 14,
                                     refused_status_code: 14,
                                 }),
                             detail: "rejected".to_owned(),

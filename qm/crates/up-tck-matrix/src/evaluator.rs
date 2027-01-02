@@ -10,13 +10,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use up_core::EncodingId;
+use up_core::attributes::EncodingClass;
+
 use crate::capability::{evaluate_capability_conformance, summarize_capabilities};
 use crate::catalog::matrix_catalog;
 use crate::model::{
     ApiPassExpectation, BoardSummary, CapabilityConformanceRow, FailReason, FaultEgressRule,
     FaultInjectionKind, HopInstrumentation, MatrixRowResult, MatrixRowSpec, ProbeEvidence,
     ProbeOutcome, RefusalEgressRule, ReplayWindowRule, RequiredFaultSpec, RowStatus, SubcaseKind,
-    SubcaseObservation, SubcaseSpec, VerificationStatus, VerificationTool,
+    SubcaseObservation, SubcaseProtection, SubcaseSpec, TraitOp, TraitRefusalOutcome,
+    VerificationStatus, VerificationTool,
 };
 
 /// Pluggable probe executor invoked per matrix row.
@@ -48,11 +52,7 @@ impl ProbeAdapter for LiveMatrixAdapter {
     fn run_row(&self, spec: &MatrixRowSpec) -> ProbeOutcome {
         match crate::scenario::builtin_scenario_for_row(spec.id) {
             Some(Ok(scenario)) => crate::runner::run_scenario(spec, &scenario),
-            Some(Err(_)) => ProbeOutcome::Executed(ProbeEvidence {
-                subcases: Vec::new(),
-                planted_fault_checks: Vec::new(),
-                executed_tools: Vec::new(),
-            }),
+            Some(Err(detail)) => ProbeOutcome::InvalidScenario { detail },
             None => ProbeOutcome::NotRun {
                 reason: spec.unwired_not_run_reason.to_owned(),
             },
@@ -157,6 +157,10 @@ pub fn derive_verification(
 pub fn evaluate_row(spec: MatrixRowSpec, outcome: ProbeOutcome) -> MatrixRowResult {
     let status = match outcome {
         ProbeOutcome::NotRun { reason } => RowStatus::NotRun { reason },
+        ProbeOutcome::InvalidScenario { detail } => RowStatus::Fail {
+            reason: FailReason::InvalidScenario { detail },
+            executed_tools: Vec::new(),
+        },
         ProbeOutcome::Executed(ev) => score_evidence(&spec, &ev),
     };
     let (verification, unrun_planned_tools) = derive_verification(spec.planned_tools, &status);
@@ -252,7 +256,39 @@ fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
         });
     }
 
-    // 3. Validate planted-fault hook coverage and observed rejections.
+    // 3. Score every required subcase strictly from observed counts, payloads,
+    //    catalog protection mode and wire encoding/Data-ID, recipients,
+    //    refusal causes, replay snapshots, Black-Channel frame equality, and
+    //    real per-hop trait-path / GlobalAlloc / pointer-identity
+    //    instrumentation.
+    let mut totals = SubcaseScoreTotals::default();
+    for req in spec.required_subcases {
+        let obs = observed_subcases[req.id];
+        match score_subcase(*req, obs) {
+            Ok(sub_totals) => {
+                totals.max_hot_alloc_calls = totals
+                    .max_hot_alloc_calls
+                    .max(sub_totals.max_hot_alloc_calls);
+                totals.tx_slot_writes = totals
+                    .tx_slot_writes
+                    .saturating_add(sub_totals.tx_slot_writes);
+                totals.rx_payload_borrows = totals
+                    .rx_payload_borrows
+                    .saturating_add(sub_totals.rx_payload_borrows);
+                totals.rx_copy_out_calls = totals
+                    .rx_copy_out_calls
+                    .saturating_add(sub_totals.rx_copy_out_calls);
+                totals.held_pointer_identities_verified = totals
+                    .held_pointer_identities_verified
+                    .saturating_add(sub_totals.held_pointer_identities_verified);
+                totals.deliveries = totals.deliveries.saturating_add(sub_totals.deliveries);
+                totals.bytes = totals.bytes.saturating_add(sub_totals.bytes);
+            }
+            Err(reason) => return fail(reason),
+        }
+    }
+
+    // 4. Validate planted-fault hook coverage and observed rejections.
     if spec.required_faults.is_empty() || ev.planted_fault_checks.is_empty() {
         return fail(FailReason::MissingFaultHookCoverage {
             missing: spec.required_faults.iter().map(|f| f.fault).collect(),
@@ -287,37 +323,6 @@ fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
         let req = expected_faults[&check.fault];
         if let Err(reason) = score_fault_check(req, check) {
             return fail(reason);
-        }
-    }
-
-    // 4. Score every required subcase strictly from observed counts, payloads,
-    //    recipients, refusal causes, replay snapshots, Black-Channel frame
-    //    equality, and real per-hop trait-path / GlobalAlloc / pointer-identity
-    //    instrumentation.
-    let mut totals = SubcaseScoreTotals::default();
-    for req in spec.required_subcases {
-        let obs = observed_subcases[req.id];
-        match score_subcase(*req, obs) {
-            Ok(sub_totals) => {
-                totals.max_hot_alloc_calls = totals
-                    .max_hot_alloc_calls
-                    .max(sub_totals.max_hot_alloc_calls);
-                totals.tx_slot_writes = totals
-                    .tx_slot_writes
-                    .saturating_add(sub_totals.tx_slot_writes);
-                totals.rx_payload_borrows = totals
-                    .rx_payload_borrows
-                    .saturating_add(sub_totals.rx_payload_borrows);
-                totals.rx_copy_out_calls = totals
-                    .rx_copy_out_calls
-                    .saturating_add(sub_totals.rx_copy_out_calls);
-                totals.held_pointer_identities_verified = totals
-                    .held_pointer_identities_verified
-                    .saturating_add(sub_totals.held_pointer_identities_verified);
-                totals.deliveries = totals.deliveries.saturating_add(sub_totals.deliveries);
-                totals.bytes = totals.bytes.saturating_add(sub_totals.bytes);
-            }
-            Err(reason) => return fail(reason),
         }
     }
 
@@ -438,7 +443,7 @@ fn score_fault_check(
             return Err(FailReason::FalseGreenDetected {
                 fault: check.fault,
                 detail: format!(
-                    "missing trait_path_refusal evidence proving inherent port readiness while trait refused ({})",
+                    "missing trait_path_refusal evidence proving inherent port readiness while armed Rx::poll refused ({})",
                     check.detail
                 ),
             });
@@ -452,18 +457,60 @@ fn score_fault_check(
                 ),
             });
         }
-        if refusal.refused_status_code == 0 {
+        if refusal.failed_op != TraitOp::Poll {
             return Err(FailReason::FalseGreenDetected {
                 fault: check.fault,
                 detail: format!(
-                    "trait_path_refusal recorded OK status code 0 instead of a refusal ({})",
+                    "trait_path_refusal failed at '{}' instead of 'Rx::poll' ({})",
+                    refusal.failed_op.as_str(),
                     check.detail
+                ),
+            });
+        }
+        if refusal.outcome != TraitRefusalOutcome::PollReturnedError {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "trait_path_refusal outcome '{}' is not an armed Rx::poll error ({})",
+                    refusal.outcome.as_str(),
+                    check.detail
+                ),
+            });
+        }
+        if refusal.poll_calls == 0 || refusal.poll_hits != 0 {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "trait_path_refusal requires poll_calls >= 1 and poll_hits == 0, observed poll_calls={} poll_hits={} ({})",
+                    refusal.poll_calls, refusal.poll_hits, check.detail
+                ),
+            });
+        }
+        if refusal.expected_refusal_status_code == 0
+            || refusal.refused_status_code == 0
+            || refusal.refused_status_code != refusal.expected_refusal_status_code
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "trait_path_refusal status mismatch: expected {}, observed {} ({})",
+                    refusal.expected_refusal_status_code, refusal.refused_status_code, check.detail
                 ),
             });
         }
     }
 
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct PositiveSubcaseContract {
+    protection: SubcaseProtection,
+    expected_encoding_id: Option<u16>,
+    expected_recipients: u32,
+    api_pass_expectation: ApiPassExpectation,
+    required_hops: usize,
+    require_black_channel_frame_match: bool,
 }
 
 fn score_subcase(
@@ -478,16 +525,22 @@ fn score_subcase(
 
     match req.kind {
         SubcaseKind::PositiveDelivery {
+            protection,
+            expected_encoding_id,
             expected_recipients,
             api_pass_expectation,
             required_hops,
             require_black_channel_frame_match,
         } => score_positive_subcase(
             obs,
-            expected_recipients,
-            api_pass_expectation,
-            required_hops,
-            require_black_channel_frame_match,
+            PositiveSubcaseContract {
+                protection,
+                expected_encoding_id,
+                expected_recipients,
+                api_pass_expectation,
+                required_hops,
+                require_black_channel_frame_match,
+            },
         ),
         SubcaseKind::NegativeRefusal {
             expected_cause,
@@ -497,12 +550,89 @@ fn score_subcase(
     }
 }
 
+fn validate_protection_contract(
+    obs: &SubcaseObservation,
+    protection: SubcaseProtection,
+    expected_encoding_id: Option<u16>,
+) -> Result<(), FailReason> {
+    let Some(observed_enc) = obs.observed_encoding_id else {
+        return Err(FailReason::ProtectionContractMismatch {
+            subcase_id: obs.subcase_id.clone(),
+            detail: format!(
+                "missing observed_encoding_id for '{}' subcase",
+                protection.as_str()
+            ),
+        });
+    };
+    if let Some(required_enc) = expected_encoding_id
+        && observed_enc != required_enc
+    {
+        return Err(FailReason::ProtectionContractMismatch {
+            subcase_id: obs.subcase_id.clone(),
+            detail: format!(
+                "observed encoding 0x{observed_enc:04x} does not match catalog encoding 0x{required_enc:04x} for '{}'",
+                protection.as_str()
+            ),
+        });
+    }
+    let enc_class = EncodingId(observed_enc).class();
+    match protection {
+        SubcaseProtection::Plain => {
+            if matches!(enc_class, EncodingClass::PrivateUse) {
+                return Err(FailReason::ProtectionContractMismatch {
+                    subcase_id: obs.subcase_id.clone(),
+                    detail: format!(
+                        "plain subcase observed private-use encoding 0x{observed_enc:04x}"
+                    ),
+                });
+            }
+            if obs.observed_data_id.is_some() || obs.expected_data_id.is_some() {
+                return Err(FailReason::ProtectionContractMismatch {
+                    subcase_id: obs.subcase_id.clone(),
+                    detail: format!(
+                        "plain subcase must not carry E2E DataId (expected={:?}, observed={:?})",
+                        obs.expected_data_id, obs.observed_data_id
+                    ),
+                });
+            }
+        }
+        SubcaseProtection::E2eProfile1 => {
+            if !matches!(enc_class, EncodingClass::PrivateUse) {
+                return Err(FailReason::ProtectionContractMismatch {
+                    subcase_id: obs.subcase_id.clone(),
+                    detail: format!(
+                        "e2e_profile1 subcase requires private-use encoding (0xF000..=0xFFFE), observed 0x{observed_enc:04x}"
+                    ),
+                });
+            }
+            let Some(expected_id) = obs.expected_data_id else {
+                return Err(FailReason::ProtectionContractMismatch {
+                    subcase_id: obs.subcase_id.clone(),
+                    detail: "e2e_profile1 subcase missing expected_data_id".to_owned(),
+                });
+            };
+            let Some(observed_id) = obs.observed_data_id else {
+                return Err(FailReason::ProtectionContractMismatch {
+                    subcase_id: obs.subcase_id.clone(),
+                    detail: "e2e_profile1 subcase missing observed_data_id".to_owned(),
+                });
+            };
+            if observed_id != expected_id {
+                return Err(FailReason::ProtectionContractMismatch {
+                    subcase_id: obs.subcase_id.clone(),
+                    detail: format!(
+                        "e2e_profile1 DataId mismatch: expected 0x{expected_id:08x}, observed 0x{observed_id:08x}"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn score_positive_subcase(
     obs: &SubcaseObservation,
-    expected_recipients: u32,
-    api_pass_expectation: ApiPassExpectation,
-    required_hops: usize,
-    require_black_channel_frame_match: bool,
+    contract: PositiveSubcaseContract,
 ) -> Result<SubcaseScoreTotals, FailReason> {
     if obs.deliveries.is_empty() {
         return Err(FailReason::ZeroDeliveriesOnPositiveRow {
@@ -514,6 +644,8 @@ fn score_positive_subcase(
             subcase_id: obs.subcase_id.clone(),
         });
     }
+
+    validate_protection_contract(obs, contract.protection, contract.expected_encoding_id)?;
 
     let mut per_recipient: BTreeMap<&str, u32> = BTreeMap::new();
     let mut verified_bytes: usize = 0;
@@ -555,18 +687,20 @@ fn score_positive_subcase(
         }
     }
 
-    let expected_deliveries = obs.observed_sent.saturating_mul(expected_recipients);
+    let expected_deliveries = obs
+        .observed_sent
+        .saturating_mul(contract.expected_recipients);
     let observed_deliveries = u32::try_from(obs.deliveries.len()).unwrap_or(u32::MAX);
     let distinct_recipients = per_recipient.len();
 
-    if expected_recipients > 1
-        && (distinct_recipients < expected_recipients as usize
+    if contract.expected_recipients > 1
+        && (distinct_recipients < contract.expected_recipients as usize
             || observed_deliveries < expected_deliveries
             || per_recipient.values().any(|&c| c != obs.observed_sent))
     {
         return Err(FailReason::IncompleteFanout {
             subcase_id: obs.subcase_id.clone(),
-            expected_recipients,
+            expected_recipients: contract.expected_recipients,
             observed_distinct_recipients: distinct_recipients,
             expected_deliveries,
             observed_deliveries,
@@ -574,7 +708,7 @@ fn score_positive_subcase(
     }
 
     if observed_deliveries != expected_deliveries
-        || distinct_recipients != expected_recipients as usize
+        || distinct_recipients != contract.expected_recipients as usize
     {
         return Err(FailReason::DeliveryCountMismatch {
             subcase_id: obs.subcase_id.clone(),
@@ -584,16 +718,33 @@ fn score_positive_subcase(
         });
     }
 
+    let Some(expected_wire_len) = obs
+        .expected_payload_bytes
+        .len()
+        .checked_add(contract.protection.envelope_overhead_bytes())
+    else {
+        return Err(FailReason::HeldPointerIdentityMismatch {
+            subcase_id: obs.subcase_id.clone(),
+            hop_id: String::new(),
+            detail: "expected wire frame length overflow".to_owned(),
+        });
+    };
+
     // Require exact per-hop shipping trait-path, allocator, and API-level pass
     // instrumentation with unique non-empty hop IDs and distinct non-zero origins.
     let mut totals = validate_positive_hop_instrumentation(
         &obs.subcase_id,
-        required_hops,
-        api_pass_expectation,
+        HopValidationSpec {
+            required_hops: contract.required_hops,
+            expectation: contract.api_pass_expectation,
+            expected_sent: obs.observed_sent,
+            expected_deliveries,
+            expected_wire_len,
+        },
         &obs.hop_instrumentation,
     )?;
 
-    if require_black_channel_frame_match {
+    if contract.require_black_channel_frame_match {
         let Some(bc) = obs.black_channel_frames.as_ref() else {
             return Err(FailReason::BlackChannelFrameMissingOrMismatch {
                 subcase_id: obs.subcase_id.clone(),
@@ -738,16 +889,24 @@ fn validate_hop_ids<'a>(
     Ok(seen)
 }
 
-fn validate_positive_hop_instrumentation(
-    subcase_id: &str,
+#[derive(Clone, Copy)]
+struct HopValidationSpec {
     required_hops: usize,
     expectation: ApiPassExpectation,
+    expected_sent: u32,
+    expected_deliveries: u32,
+    expected_wire_len: usize,
+}
+
+fn validate_positive_hop_instrumentation(
+    subcase_id: &str,
+    spec: HopValidationSpec,
     hops: &[HopInstrumentation],
 ) -> Result<SubcaseScoreTotals, FailReason> {
-    if hops.len() != required_hops {
+    if hops.len() != spec.required_hops {
         return Err(FailReason::HopInstrumentationCountMismatch {
             subcase_id: subcase_id.to_owned(),
-            expected_hops: required_hops,
+            expected_hops: spec.required_hops,
             observed_hops: hops.len(),
         });
     }
@@ -804,7 +963,7 @@ fn validate_positive_hop_instrumentation(
             });
         }
 
-        let ptr_verified = check_api_pass_expectation(subcase_id, hop, expectation)?;
+        let ptr_verified = check_api_pass_expectation(subcase_id, hop, spec)?;
         totals.max_hot_alloc_calls = totals
             .max_hot_alloc_calls
             .max(hop.tx_hot_alloc_calls)
@@ -827,6 +986,7 @@ fn validate_positive_hop_instrumentation(
 fn require_held_pointer_identity(
     subcase_id: &str,
     hop: &HopInstrumentation,
+    expected_wire_len: usize,
 ) -> Result<(), FailReason> {
     let Some(obs) = hop.held_pointer_identity else {
         return Err(FailReason::HeldPointerIdentityMismatch {
@@ -835,12 +995,12 @@ fn require_held_pointer_identity(
             detail: "missing held_pointer_identity observation".to_owned(),
         });
     };
-    if !obs.matches_held_loan() {
+    if !obs.matches_held_loan_extent(expected_wire_len) {
         return Err(FailReason::HeldPointerIdentityMismatch {
             subcase_id: subcase_id.to_owned(),
             hop_id: hop.hop_id.clone(),
             detail: format!(
-                "borrowed_ptr_addr=0x{:x}, evidence_payload_base=0x{:x}, observed_len={}, evidence_initialized_len={}",
+                "borrowed_ptr_addr=0x{:x}, evidence_payload_base=0x{:x}, observed_len={}, evidence_initialized_len={}, expected_wire_len={expected_wire_len}",
                 obs.borrowed_ptr_addr,
                 obs.evidence_payload_base,
                 obs.observed_len,
@@ -854,9 +1014,9 @@ fn require_held_pointer_identity(
 fn check_api_pass_expectation(
     subcase_id: &str,
     hop: &HopInstrumentation,
-    expectation: ApiPassExpectation,
+    spec: HopValidationSpec,
 ) -> Result<bool, FailReason> {
-    match expectation {
+    match spec.expectation {
         ApiPassExpectation::ZeroCopyHeld => {
             if hop.rx_copy_payload_into_calls > 0 {
                 return Err(FailReason::ApiPassBudgetExceeded {
@@ -875,17 +1035,17 @@ fn check_api_pass_expectation(
                     detail: "ZeroCopyHeld requires >= 1 rx_payload_borrow_calls".to_owned(),
                 });
             }
-            require_held_pointer_identity(subcase_id, hop)?;
+            require_held_pointer_identity(subcase_id, hop, spec.expected_wire_len)?;
             Ok(true)
         }
         ApiPassExpectation::SingleWriteBoundedSlot => {
-            if hop.tx_slot_mut_calls != 1 {
+            if hop.tx_slot_mut_calls != spec.expected_sent {
                 return Err(FailReason::ApiPassCountMismatch {
                     subcase_id: subcase_id.to_owned(),
                     hop_id: hop.hop_id.clone(),
                     detail: format!(
-                        "SingleWriteBoundedSlot requires tx_slot_mut_calls == 1, observed {}",
-                        hop.tx_slot_mut_calls
+                        "SingleWriteBoundedSlot requires tx_slot_mut_calls == {}, observed {}",
+                        spec.expected_sent, hop.tx_slot_mut_calls
                     ),
                 });
             }
@@ -899,15 +1059,17 @@ fn check_api_pass_expectation(
                     ),
                 });
             }
-            if hop.rx_payload_borrow_calls == 0 {
+            if hop.rx_payload_borrow_calls != spec.expected_deliveries {
                 return Err(FailReason::ApiPassCountMismatch {
                     subcase_id: subcase_id.to_owned(),
                     hop_id: hop.hop_id.clone(),
-                    detail: "SingleWriteBoundedSlot requires >= 1 rx_payload_borrow_calls"
-                        .to_owned(),
+                    detail: format!(
+                        "SingleWriteBoundedSlot requires rx_payload_borrow_calls == {}, observed {}",
+                        spec.expected_deliveries, hop.rx_payload_borrow_calls
+                    ),
                 });
             }
-            require_held_pointer_identity(subcase_id, hop)?;
+            require_held_pointer_identity(subcase_id, hop, spec.expected_wire_len)?;
             Ok(true)
         }
         ApiPassExpectation::ExactCopyOut {
@@ -947,7 +1109,7 @@ fn check_api_pass_expectation(
                 });
             }
             if hop.rx_payload_borrow_calls > 0 {
-                require_held_pointer_identity(subcase_id, hop)?;
+                require_held_pointer_identity(subcase_id, hop, spec.expected_wire_len)?;
                 Ok(true)
             } else {
                 Ok(false)
@@ -965,9 +1127,11 @@ mod tests {
     use crate::model::{
         AbortScrubEvidence, BlackChannelFrameEvidence, CapabilityConformanceStatus,
         DeliveryObservation, FaultCheckEvidence, HopInstrumentation, RefusalCause,
-        ReplayWindowSnapshot, RowCategory, STANDING_DISCLOSURES, TraitPathRefusalEvidence,
-        VerificationStatus, VerificationTool,
+        ReplayWindowSnapshot, RowCategory, STANDING_DISCLOSURES, TraitOp, TraitPathRefusalEvidence,
+        TraitRefusalOutcome, VerificationStatus, VerificationTool,
     };
+    use crate::wires::e2e::PROTOBUF_E2E_PROFILE1_ENCODING;
+    use crate::wires::protobuf::PROTOBUF_ENCODING;
 
     fn row_by_id(id: &str) -> MatrixRowSpec {
         matrix_catalog()
@@ -979,9 +1143,9 @@ mod tests {
     fn passing_hop(
         hop_id: String,
         expectation: ApiPassExpectation,
-        payload_len: usize,
+        wire_len: usize,
     ) -> HopInstrumentation {
-        let len_u32 = u32::try_from(payload_len).unwrap_or(u32::MAX);
+        let len_u32 = u32::try_from(wire_len).unwrap_or(u32::MAX);
         match expectation {
             ApiPassExpectation::ExactCopyOut {
                 expected_copy_out_calls,
@@ -1024,7 +1188,7 @@ mod tests {
                 held_pointer_identity: Some(PointerIdentityObservation {
                     borrowed_ptr_addr: 0x7f00_0000_1000,
                     evidence_payload_base: 0x7f00_0000_1000,
-                    observed_len: payload_len,
+                    observed_len: wire_len,
                     evidence_initialized_len: len_u32,
                 }),
             },
@@ -1035,15 +1199,25 @@ mod tests {
         let payload = format!("verified-payload-for-{}", spec.id).into_bytes();
         match spec.kind {
             SubcaseKind::PositiveDelivery {
+                protection,
+                expected_encoding_id,
                 expected_recipients,
                 api_pass_expectation,
                 required_hops,
                 require_black_channel_frame_match,
             } => {
+                let wire_len = payload.len() + protection.envelope_overhead_bytes();
+                let observed_encoding_id = Some(match (expected_encoding_id, protection) {
+                    (Some(enc), _) => enc,
+                    (None, SubcaseProtection::Plain) => PROTOBUF_ENCODING.0,
+                    (None, SubcaseProtection::E2eProfile1) => PROTOBUF_E2E_PROFILE1_ENCODING.0,
+                });
+                let data_id = match protection {
+                    SubcaseProtection::Plain => None,
+                    SubcaseProtection::E2eProfile1 => Some(0x1234_5678),
+                };
                 let hop_instrumentation = (1..=required_hops)
-                    .map(|idx| {
-                        passing_hop(format!("hop-{idx}"), api_pass_expectation, payload.len())
-                    })
+                    .map(|idx| passing_hop(format!("hop-{idx}"), api_pass_expectation, wire_len))
                     .collect();
                 let deliveries = (1..=expected_recipients)
                     .map(|idx| DeliveryObservation {
@@ -1070,6 +1244,9 @@ mod tests {
                     deliveries,
                     hop_instrumentation,
                     observed_egress_bytes: payload.len() * expected_recipients as usize,
+                    observed_encoding_id,
+                    expected_data_id: data_id,
+                    observed_data_id: data_id,
                     observed_refusal_cause: None,
                     replay_window: None,
                     black_channel_frames,
@@ -1086,6 +1263,9 @@ mod tests {
                 deliveries: Vec::new(),
                 hop_instrumentation: Vec::new(),
                 observed_egress_bytes: 0,
+                observed_encoding_id: None,
+                expected_data_id: None,
+                observed_data_id: None,
                 observed_refusal_cause: Some(expected_cause),
                 replay_window: match replay_rule {
                     ReplayWindowRule::NotRequired => None,
@@ -1129,6 +1309,11 @@ mod tests {
                     trait_path_refusal: if req.fault == FaultInjectionKind::TraitPathRefusal {
                         Some(TraitPathRefusalEvidence {
                             inherent_ready_probes: 1,
+                            failed_op: TraitOp::Poll,
+                            outcome: TraitRefusalOutcome::PollReturnedError,
+                            poll_calls: 1,
+                            poll_hits: 0,
+                            expected_refusal_status_code: 14,
                             refused_status_code: 14,
                         })
                     } else {
@@ -1216,50 +1401,7 @@ mod tests {
             }
         ));
 
-        // 5. TraitPathRefusal fault missing inherent readiness or leaking delivery -> FalseGreenDetected.
-        let mut no_inherent = passing_evidence_for(&m03);
-        no_inherent
-            .planted_fault_checks
-            .iter_mut()
-            .find(|c| c.fault == FaultInjectionKind::TraitPathRefusal)
-            .unwrap()
-            .trait_path_refusal
-            .as_mut()
-            .unwrap()
-            .inherent_ready_probes = 0;
-        let res_inherent = evaluate_row(m03.clone(), ProbeOutcome::Executed(no_inherent));
-        assert!(matches!(
-            res_inherent.status,
-            RowStatus::Fail {
-                reason: FailReason::FalseGreenDetected {
-                    fault: FaultInjectionKind::TraitPathRefusal,
-                    ..
-                },
-                ..
-            }
-        ));
-
-        let mut bypass_leaked = passing_evidence_for(&m03);
-        let tr_check = bypass_leaked
-            .planted_fault_checks
-            .iter_mut()
-            .find(|c| c.fault == FaultInjectionKind::TraitPathRefusal)
-            .unwrap();
-        tr_check.observed_deliveries = 1;
-        tr_check.observed_refusal_cause = None;
-        let res_bypass = evaluate_row(m03.clone(), ProbeOutcome::Executed(bypass_leaked));
-        assert!(matches!(
-            res_bypass.status,
-            RowStatus::Fail {
-                reason: FailReason::FalseGreenDetected {
-                    fault: FaultInjectionKind::TraitPathRefusal,
-                    ..
-                },
-                ..
-            }
-        ));
-
-        // 6. Clean instrumented M03 evidence passes.
+        // 5. Clean instrumented M03 evidence passes.
         let ok = passing_evidence_for(&m03);
         let res_ok = evaluate_row(m03, ProbeOutcome::Executed(ok));
         assert!(matches!(
@@ -1274,6 +1416,608 @@ mod tests {
                 verified_fault_hooks: 3,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn break_test_protection_contract_rejects_plain_twice_swapped_and_bad_data_id() {
+        let m03 = row_by_id("M03");
+
+        // 1. Plain wire evidence submitted under `iceoryx2_protobuf_e2e` must fail.
+        let mut plain_on_e2e = passing_evidence_for(&m03);
+        plain_on_e2e.subcases[1].observed_encoding_id = Some(PROTOBUF_ENCODING.0);
+        plain_on_e2e.subcases[1].expected_data_id = None;
+        plain_on_e2e.subcases[1].observed_data_id = None;
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(plain_on_e2e)).status,
+            RowStatus::Fail {
+                reason: FailReason::ProtectionContractMismatch { .. },
+                ..
+            }
+        ));
+
+        // 2. E2E wire evidence submitted under `iceoryx2_protobuf_plain` must fail.
+        let mut e2e_on_plain = passing_evidence_for(&m03);
+        e2e_on_plain.subcases[0].observed_encoding_id = Some(PROTOBUF_E2E_PROFILE1_ENCODING.0);
+        e2e_on_plain.subcases[0].expected_data_id = Some(0x1234_5678);
+        e2e_on_plain.subcases[0].observed_data_id = Some(0x1234_5678);
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(e2e_on_plain)).status,
+            RowStatus::Fail {
+                reason: FailReason::ProtectionContractMismatch { .. },
+                ..
+            }
+        ));
+
+        // 3. E2E subcase with mismatched observed vs expected DataId must fail.
+        let mut wrong_data_id = passing_evidence_for(&m03);
+        wrong_data_id.subcases[1].observed_data_id = Some(0xDEAD_BEEF);
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(wrong_data_id)).status,
+            RowStatus::Fail {
+                reason: FailReason::ProtectionContractMismatch { .. },
+                ..
+            }
+        ));
+
+        // 4. Plain subcase with unexpected DataId must fail.
+        let mut plain_with_data_id = passing_evidence_for(&m03);
+        plain_with_data_id.subcases[0].observed_data_id = Some(0x1234_5678);
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(plain_with_data_id)).status,
+            RowStatus::Fail {
+                reason: FailReason::ProtectionContractMismatch { .. },
+                ..
+            }
+        ));
+
+        // 5. Missing observed_encoding_id must fail.
+        let mut missing_enc = passing_evidence_for(&m03);
+        missing_enc.subcases[0].observed_encoding_id = None;
+        assert!(matches!(
+            evaluate_row(m03, ProbeOutcome::Executed(missing_enc)).status,
+            RowStatus::Fail {
+                reason: FailReason::ProtectionContractMismatch { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn break_test_trait_path_refusal_rejects_pre_poll_empty_poll_post_poll_and_wrong_status() {
+        let m03 = row_by_id("M03");
+        let mutate_refusal = |f: fn(&mut TraitPathRefusalEvidence)| {
+            let mut ev = passing_evidence_for(&m03);
+            let tr = ev
+                .planted_fault_checks
+                .iter_mut()
+                .find(|c| c.fault == FaultInjectionKind::TraitPathRefusal)
+                .unwrap()
+                .trait_path_refusal
+                .as_mut()
+                .unwrap();
+            f(tr);
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(ev)).status
+        };
+
+        // 1. Zero inherent readiness probes -> FalseGreenDetected.
+        assert!(matches!(
+            mutate_refusal(|tr| tr.inherent_ready_probes = 0),
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::TraitPathRefusal,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 2. Pre-poll failure (`drain_profile` returning FAILED_PRECONDITION) -> FalseGreenDetected.
+        assert!(matches!(
+            mutate_refusal(|tr| {
+                tr.failed_op = TraitOp::DrainProfile;
+                tr.outcome = TraitRefusalOutcome::PrePollError;
+                tr.poll_calls = 0;
+                tr.refused_status_code = 9;
+            }),
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::TraitPathRefusal,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 3. Empty `Rx::poll` (`Ok(None)`, even with status 14) -> FalseGreenDetected.
+        assert!(matches!(
+            mutate_refusal(|tr| {
+                tr.failed_op = TraitOp::Poll;
+                tr.outcome = TraitRefusalOutcome::PollReturnedEmpty;
+                tr.poll_calls = 1;
+                tr.poll_hits = 0;
+                tr.refused_status_code = 14;
+            }),
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::TraitPathRefusal,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 4. Post-poll failure (`payload` returning error after poll succeeded) -> FalseGreenDetected.
+        assert!(matches!(
+            mutate_refusal(|tr| {
+                tr.failed_op = TraitOp::Payload;
+                tr.outcome = TraitRefusalOutcome::PostPollError;
+                tr.poll_calls = 1;
+                tr.poll_hits = 1;
+                tr.refused_status_code = 14;
+            }),
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::TraitPathRefusal,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 5. Wrong status code on `Rx::poll` -> FalseGreenDetected.
+        assert!(matches!(
+            mutate_refusal(|tr| tr.refused_status_code = 9),
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::TraitPathRefusal,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 6. Zero `poll_calls` -> FalseGreenDetected.
+        assert!(matches!(
+            mutate_refusal(|tr| tr.poll_calls = 0),
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::TraitPathRefusal,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 7. Leaked delivery on TraitPathRefusal -> FalseGreenDetected.
+        let mut bypass_leaked = passing_evidence_for(&m03);
+        let tr_check = bypass_leaked
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::TraitPathRefusal)
+            .unwrap();
+        tr_check.observed_deliveries = 1;
+        tr_check.observed_refusal_cause = None;
+        assert!(matches!(
+            evaluate_row(m03, ProbeOutcome::Executed(bypass_leaked)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::TraitPathRefusal,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn break_test_held_loan_strict_borrow_count_zero_len_and_wire_extent_checks() {
+        let m03 = row_by_id("M03");
+
+        // 1. Exact borrow count: 4 borrows across 2 deliveries (2 per hop) MUST FAIL.
+        let mut four_borrows = passing_evidence_for(&m03);
+        four_borrows.subcases[0].hop_instrumentation[0].rx_payload_borrow_calls = 2;
+        four_borrows.subcases[1].hop_instrumentation[0].rx_payload_borrow_calls = 2;
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(four_borrows)).status,
+            RowStatus::Fail {
+                reason: FailReason::ApiPassCountMismatch { .. },
+                ..
+            }
+        ));
+
+        // 2. Zero-length pointer evidence (matching nonzero addresses, len == 0) on a 96-byte delivery MUST FAIL.
+        let mut zero_len = passing_evidence_for(&m03);
+        let payload_96 = vec![0x5Au8; 96];
+        zero_len.subcases[0].expected_payload_bytes = payload_96.clone();
+        zero_len.subcases[0].deliveries[0].observed_payload_bytes = payload_96;
+        zero_len.subcases[0].hop_instrumentation[0].held_pointer_identity =
+            Some(PointerIdentityObservation {
+                borrowed_ptr_addr: 0x7f00_0000_1000,
+                evidence_payload_base: 0x7f00_0000_1000,
+                observed_len: 0,
+                evidence_initialized_len: 0,
+            });
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(zero_len)).status,
+            RowStatus::Fail {
+                reason: FailReason::HeldPointerIdentityMismatch { .. },
+                ..
+            }
+        ));
+
+        // 3. Wrong nonzero wire extent on plain hop (missing 1 byte) MUST FAIL.
+        let mut truncated_plain = passing_evidence_for(&m03);
+        let obs_plain = truncated_plain.subcases[0].hop_instrumentation[0]
+            .held_pointer_identity
+            .as_mut()
+            .unwrap();
+        obs_plain.observed_len -= 1;
+        obs_plain.evidence_initialized_len -= 1;
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(truncated_plain)).status,
+            RowStatus::Fail {
+                reason: FailReason::HeldPointerIdentityMismatch { .. },
+                ..
+            }
+        ));
+
+        // 4. E2E hop reporting inner payload length without E2E header overhead MUST FAIL.
+        let mut unframed_e2e = passing_evidence_for(&m03);
+        let inner_len = unframed_e2e.subcases[1].expected_payload_bytes.len();
+        unframed_e2e.subcases[1].hop_instrumentation[0].held_pointer_identity =
+            Some(PointerIdentityObservation {
+                borrowed_ptr_addr: 0x7f00_0000_2000,
+                evidence_payload_base: 0x7f00_0000_2000,
+                observed_len: inner_len,
+                evidence_initialized_len: u32::try_from(inner_len).unwrap(),
+            });
+        assert!(matches!(
+            evaluate_row(m03, ProbeOutcome::Executed(unframed_e2e)).status,
+            RowStatus::Fail {
+                reason: FailReason::HeldPointerIdentityMismatch { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn break_test_payload_mismatch_same_length_single_byte_and_missing_deliveries() {
+        // 1. M03 1-byte-changed SAME-LENGTH ordinary payload mismatch MUST FAIL.
+        let m03 = row_by_id("M03");
+        let mut flipped_m03 = passing_evidence_for(&m03);
+        let expected_len = flipped_m03.subcases[0].expected_payload_bytes.len();
+        flipped_m03.subcases[0].deliveries[0].observed_payload_bytes[0] ^= 0x01;
+        assert_eq!(
+            flipped_m03.subcases[0].deliveries[0]
+                .observed_payload_bytes
+                .len(),
+            expected_len
+        );
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(flipped_m03)).status,
+            RowStatus::Fail {
+                reason: FailReason::PayloadMismatch {
+                    expected_len: exp,
+                    observed_len: obs,
+                    ..
+                },
+                ..
+            } if exp == expected_len && obs == expected_len
+        ));
+
+        // 2. M08 1-byte-changed SAME-LENGTH payload mismatch MUST FAIL.
+        let m08 = row_by_id("M08");
+        let mut flipped_m08 = passing_evidence_for(&m08);
+        flipped_m08.subcases[0].deliveries[0].observed_payload_bytes[0] ^= 0x01;
+        assert!(matches!(
+            evaluate_row(m08, ProbeOutcome::Executed(flipped_m08)).status,
+            RowStatus::Fail {
+                reason: FailReason::PayloadMismatch { .. },
+                ..
+            }
+        ));
+
+        // 3. M02 zero deliveries MUST FAIL.
+        let m02 = row_by_id("M02");
+        let mut zero_deliv = passing_evidence_for(&m02);
+        zero_deliv.subcases[0].deliveries.clear();
+        assert!(matches!(
+            evaluate_row(m02, ProbeOutcome::Executed(zero_deliv)).status,
+            RowStatus::Fail {
+                reason: FailReason::ZeroDeliveriesOnPositiveRow { .. },
+                ..
+            }
+        ));
+
+        // 4. Empty recipient ID and zero sent frames MUST FAIL.
+        let mut empty_recipient = passing_evidence_for(&m03);
+        empty_recipient.subcases[0].deliveries[0].recipient_id = "   ".to_owned();
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(empty_recipient)).status,
+            RowStatus::Fail {
+                reason: FailReason::EmptyRecipientId { .. },
+                ..
+            }
+        ));
+
+        let mut zero_sent = passing_evidence_for(&m03);
+        zero_sent.subcases[0].observed_sent = 0;
+        assert!(matches!(
+            evaluate_row(m03, ProbeOutcome::Executed(zero_sent)).status,
+            RowStatus::Fail {
+                reason: FailReason::ZeroSentAttempted { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn break_test_black_channel_frame_and_outer_metadata_divergence_on_m08_m09_m10() {
+        for bc_id in ["M08", "M09", "M10"] {
+            let spec = row_by_id(bc_id);
+
+            // 1. Missing black_channel_frames fails.
+            let mut missing = passing_evidence_for(&spec);
+            missing.subcases[0].black_channel_frames = None;
+            assert!(
+                matches!(
+                    evaluate_row(spec.clone(), ProbeOutcome::Executed(missing)).status,
+                    RowStatus::Fail {
+                        reason: FailReason::BlackChannelFrameMissingOrMismatch { .. },
+                        ..
+                    }
+                ),
+                "{bc_id} must fail when black_channel_frames is None"
+            );
+
+            // 2. Empty frame slices fail.
+            let mut empty = passing_evidence_for(&spec);
+            empty.subcases[0].black_channel_frames = Some(BlackChannelFrameEvidence {
+                first_shm_egress_bytes: Vec::new(),
+                last_shm_ingress_bytes: Vec::new(),
+                first_outer_metadata_bytes: b"meta".to_vec(),
+                last_outer_metadata_bytes: b"meta".to_vec(),
+            });
+            assert!(
+                matches!(
+                    evaluate_row(spec.clone(), ProbeOutcome::Executed(empty)).status,
+                    RowStatus::Fail {
+                        reason: FailReason::BlackChannelFrameMissingOrMismatch { .. },
+                        ..
+                    }
+                ),
+                "{bc_id} must fail when frame slices are empty"
+            );
+
+            // 3. Empty outer metadata slices fail.
+            let mut empty_meta = passing_evidence_for(&spec);
+            let bc_empty = empty_meta.subcases[0]
+                .black_channel_frames
+                .as_mut()
+                .expect("black_channel_frames");
+            bc_empty.first_outer_metadata_bytes.clear();
+            bc_empty.last_outer_metadata_bytes.clear();
+            assert!(
+                matches!(
+                    evaluate_row(spec.clone(), ProbeOutcome::Executed(empty_meta)).status,
+                    RowStatus::Fail {
+                        reason: FailReason::BlackChannelFrameMissingOrMismatch { .. },
+                        ..
+                    }
+                ),
+                "{bc_id} must fail when outer metadata slices are empty"
+            );
+
+            // 4. 1-byte-changed SAME-LENGTH Black Channel frame divergence MUST FAIL.
+            let mut mutated_frame = passing_evidence_for(&spec);
+            let bc_frame = mutated_frame.subcases[0]
+                .black_channel_frames
+                .as_mut()
+                .expect("black_channel_frames");
+            bc_frame.last_shm_ingress_bytes[0] ^= 0x01;
+            assert_eq!(
+                bc_frame.first_shm_egress_bytes.len(),
+                bc_frame.last_shm_ingress_bytes.len()
+            );
+            assert!(
+                matches!(
+                    evaluate_row(spec.clone(), ProbeOutcome::Executed(mutated_frame)).status,
+                    RowStatus::Fail {
+                        reason: FailReason::BlackChannelFrameMissingOrMismatch { .. },
+                        ..
+                    }
+                ),
+                "{bc_id} must fail on 1-byte same-length frame divergence"
+            );
+
+            // 5. 1-byte-changed SAME-LENGTH outer metadata divergence MUST FAIL.
+            let mut mutated_meta = passing_evidence_for(&spec);
+            let bc_meta = mutated_meta.subcases[0]
+                .black_channel_frames
+                .as_mut()
+                .expect("black_channel_frames");
+            bc_meta.last_outer_metadata_bytes[0] ^= 0x01;
+            assert_eq!(
+                bc_meta.first_outer_metadata_bytes.len(),
+                bc_meta.last_outer_metadata_bytes.len()
+            );
+            assert!(
+                matches!(
+                    evaluate_row(spec, ProbeOutcome::Executed(mutated_meta)).status,
+                    RowStatus::Fail {
+                        reason: FailReason::BlackChannelFrameMissingOrMismatch { .. },
+                        ..
+                    }
+                ),
+                "{bc_id} must fail on 1-byte same-length outer metadata divergence"
+            );
+        }
+    }
+
+    #[test]
+    fn break_test_unrejected_wrong_cause_duplicate_and_unexpected_records() {
+        let m08 = row_by_id("M08");
+
+        // 1. Fault delivered a message instead of dropping -> FalseGreenDetected.
+        let mut leaked_fault = passing_evidence_for(&m08);
+        leaked_fault.planted_fault_checks[0].observed_deliveries = 1;
+        leaked_fault.planted_fault_checks[0].observed_refusal_cause = None;
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(leaked_fault)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::BitFlip,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 2. Fault rejected with wrong refusal cause -> FalseGreenDetected.
+        let mut wrong_cause = passing_evidence_for(&m08);
+        wrong_cause.planted_fault_checks[0].observed_refusal_cause = Some(RefusalCause::ExpiredTtl);
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(wrong_cause)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::BitFlip,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 3. Duplicate fault hook record -> DuplicateFaultHookRecord.
+        let mut dup_fault = passing_evidence_for(&m08);
+        dup_fault
+            .planted_fault_checks
+            .push(dup_fault.planted_fault_checks[0].clone());
+        assert_eq!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(dup_fault)).status,
+            RowStatus::Fail {
+                reason: FailReason::DuplicateFaultHookRecord {
+                    fault: FaultInjectionKind::BitFlip,
+                },
+                executed_tools: vec![VerificationTool::TwoProc],
+            }
+        );
+
+        // 4. Unexpected fault hook record -> UnexpectedFaultHookRecord.
+        let mut unexpected_fault = passing_evidence_for(&m08);
+        let mut extra = unexpected_fault.planted_fault_checks[0].clone();
+        extra.fault = FaultInjectionKind::Replay;
+        unexpected_fault.planted_fault_checks.push(extra);
+        assert_eq!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(unexpected_fault)).status,
+            RowStatus::Fail {
+                reason: FailReason::UnexpectedFaultHookRecord {
+                    fault: FaultInjectionKind::Replay,
+                },
+                executed_tools: vec![VerificationTool::TwoProc],
+            }
+        );
+
+        // 5. Duplicate and unexpected subcase records MUST FAIL.
+        let mut dup_sub = passing_evidence_for(&m08);
+        dup_sub.subcases.push(dup_sub.subcases[0].clone());
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(dup_sub)).status,
+            RowStatus::Fail {
+                reason: FailReason::DuplicateSubcaseRecord { .. },
+                ..
+            }
+        ));
+
+        let mut unexpected_sub = passing_evidence_for(&m08);
+        let mut bad_sub = unexpected_sub.subcases[0].clone();
+        bad_sub.subcase_id = "bogus_subcase".to_owned();
+        unexpected_sub.subcases.push(bad_sub);
+        assert!(matches!(
+            evaluate_row(m08, ProbeOutcome::Executed(unexpected_sub)).status,
+            RowStatus::Fail {
+                reason: FailReason::UnexpectedSubcaseRecord { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn break_test_malformed_hop_instrumentation_on_m08_and_m12() {
+        let m08 = row_by_id("M08");
+
+        // 1. M08 requires 2 SHM hops; submitting only 1 fails with HopInstrumentationCountMismatch.
+        let mut one_hop = passing_evidence_for(&m08);
+        one_hop.subcases[0].hop_instrumentation.pop();
+        assert_eq!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(one_hop)).status,
+            RowStatus::Fail {
+                reason: FailReason::HopInstrumentationCountMismatch {
+                    subcase_id: "black_channel_iceoryx2_zenoh_roundtrip".to_owned(),
+                    expected_hops: 2,
+                    observed_hops: 1,
+                },
+                executed_tools: vec![VerificationTool::TwoProc],
+            }
+        );
+
+        // 2. Empty hop_id fails with EmptyHopId.
+        let mut empty_hop = passing_evidence_for(&m08);
+        empty_hop.subcases[0].hop_instrumentation[1].hop_id = "   ".to_owned();
+        assert_eq!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(empty_hop)).status,
+            RowStatus::Fail {
+                reason: FailReason::EmptyHopId {
+                    subcase_id: "black_channel_iceoryx2_zenoh_roundtrip".to_owned(),
+                },
+                executed_tools: vec![VerificationTool::TwoProc],
+            }
+        );
+
+        // 3. Duplicate hop_id fails with DuplicateHopId.
+        let mut dup_hop = passing_evidence_for(&m08);
+        dup_hop.subcases[0].hop_instrumentation[1].hop_id = "hop-1".to_owned();
+        assert_eq!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(dup_hop)).status,
+            RowStatus::Fail {
+                reason: FailReason::DuplicateHopId {
+                    subcase_id: "black_channel_iceoryx2_zenoh_roundtrip".to_owned(),
+                    hop_id: "hop-1".to_owned(),
+                },
+                executed_tools: vec![VerificationTool::TwoProc],
+            }
+        );
+
+        // 4. Hop 2 exceeding MaxCopyOut budget fails with ApiPassBudgetExceeded naming hop-2.
+        let mut hop2_over = passing_evidence_for(&m08);
+        hop2_over.subcases[0].hop_instrumentation[0].rx_copy_payload_into_calls = 1;
+        hop2_over.subcases[0].hop_instrumentation[1].rx_copy_payload_into_calls = 2;
+        assert!(matches!(
+            evaluate_row(m08, ProbeOutcome::Executed(hop2_over)).status,
+            RowStatus::Fail {
+                reason: FailReason::ApiPassBudgetExceeded { ref hop_id, .. },
+                ..
+            } if hop_id == "hop-2"
+        ));
+
+        // 5. M12 ZeroEgressBytes negative refusal rejects any hop with tx_commit_calls > 0 or copy-out > 0.
+        let m12 = row_by_id("M12");
+        let mut m12_nonzero = passing_evidence_for(&m12);
+        let mut bad_hop = passing_hop(
+            "egress-leg".to_owned(),
+            ApiPassExpectation::MaxCopyOut {
+                max_copy_out_calls: 1,
+            },
+            16,
+        );
+        bad_hop.rx_copy_payload_into_calls = 1;
+        m12_nonzero.subcases[0].hop_instrumentation.push(bad_hop);
+        assert!(matches!(
+            evaluate_row(m12, ProbeOutcome::Executed(m12_nonzero)).status,
+            RowStatus::Fail {
+                reason: FailReason::ApiPassBudgetExceeded { ref hop_id, .. },
+                ..
+            } if hop_id == "egress-leg"
         ));
     }
 
@@ -1376,6 +2120,31 @@ mod tests {
             }
         ));
 
+        let mut wrong_cause = passing_evidence_for(&m12);
+        wrong_cause.subcases[0].observed_refusal_cause = Some(RefusalCause::ExpiredTtl);
+        assert!(matches!(
+            evaluate_row(m12.clone(), ProbeOutcome::Executed(wrong_cause)).status,
+            RowStatus::Fail {
+                reason: FailReason::RefusalCauseMismatch { .. },
+                ..
+            }
+        ));
+
+        let mut leaked_delivery = passing_evidence_for(&m12);
+        leaked_delivery.subcases[0]
+            .deliveries
+            .push(DeliveryObservation {
+                recipient_id: "sub-1".to_owned(),
+                observed_payload_bytes: b"leaked".to_vec(),
+            });
+        assert!(matches!(
+            evaluate_row(m12.clone(), ProbeOutcome::Executed(leaked_delivery)).status,
+            RowStatus::Fail {
+                reason: FailReason::UnexpectedDelivery { .. },
+                ..
+            }
+        ));
+
         let mut leaked = passing_evidence_for(&m12);
         leaked.subcases[0].observed_egress_bytes = 64;
         assert!(matches!(
@@ -1387,6 +2156,16 @@ mod tests {
         ));
 
         let m13 = row_by_id("M13");
+        let mut missing_replay = passing_evidence_for(&m13);
+        missing_replay.subcases[0].replay_window = None;
+        assert!(matches!(
+            evaluate_row(m13.clone(), ProbeOutcome::Executed(missing_replay)).status,
+            RowStatus::Fail {
+                reason: FailReason::ReplayStateMutatedOrUnobserved { .. },
+                ..
+            }
+        ));
+
         let mut mutated_replay = passing_evidence_for(&m13);
         mutated_replay.subcases[0].replay_window = Some(ReplayWindowSnapshot {
             before_high_water: 42,
@@ -1406,6 +2185,8 @@ mod tests {
     #[test]
     fn break_test_executed_tools_guard_and_verification_status_split() {
         let m03 = row_by_id("M03");
+
+        // 1. Empty executed_tools -> EmptyExecutedTools + VerificationStatus::NotRun.
         let mut empty = passing_evidence_for(&m03);
         empty.executed_tools.clear();
         let res_empty = evaluate_row(m03.clone(), ProbeOutcome::Executed(empty));
@@ -1417,11 +2198,57 @@ mod tests {
             }
         );
         assert_eq!(res_empty.verification, VerificationStatus::NotRun);
+        assert_eq!(res_empty.unrun_planned_tools, m03.planned_tools);
 
+        // 2. Duplicate tool (both repeated alone and appended to all planned tools) -> NotRun.
+        let mut dup = passing_evidence_for(&m03);
+        dup.executed_tools = vec![VerificationTool::TwoProc, VerificationTool::TwoProc];
+        let res_dup = evaluate_row(m03.clone(), ProbeOutcome::Executed(dup));
+        assert_eq!(
+            res_dup.status,
+            RowStatus::Fail {
+                reason: FailReason::DuplicateExecutedTool {
+                    tool: VerificationTool::TwoProc,
+                },
+                executed_tools: Vec::new(),
+            }
+        );
+        assert_eq!(res_dup.verification, VerificationStatus::NotRun);
+
+        let mut dup_all = passing_evidence_for(&m03);
+        dup_all.executed_tools = m03.planned_tools.to_vec();
+        dup_all.executed_tools.push(VerificationTool::TwoProc);
+        let res_dup_all = evaluate_row(m03.clone(), ProbeOutcome::Executed(dup_all));
+        assert_eq!(res_dup_all.verification, VerificationStatus::NotRun);
+
+        // 3. Unexpected tool not in planned_tools (both paired with TwoProc and alone) -> NotRun.
+        let mut unexpected = passing_evidence_for(&m03);
+        unexpected.executed_tools = vec![VerificationTool::TwoProc, VerificationTool::Loom];
+        let res_unexpected = evaluate_row(m03.clone(), ProbeOutcome::Executed(unexpected));
+        assert_eq!(
+            res_unexpected.status,
+            RowStatus::Fail {
+                reason: FailReason::UnexpectedExecutedTool {
+                    tool: VerificationTool::Loom,
+                },
+                executed_tools: Vec::new(),
+            }
+        );
+        assert_eq!(res_unexpected.verification, VerificationStatus::NotRun);
+
+        let mut loom_only = passing_evidence_for(&m03);
+        loom_only.executed_tools = vec![VerificationTool::Loom];
+        assert_eq!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(loom_only)).verification,
+            VerificationStatus::NotRun
+        );
+
+        // 4. Missing required TwoProc -> MissingRequiredTool + NotRun.
         let mut missing_two_proc = passing_evidence_for(&m03);
         missing_two_proc.executed_tools = vec![VerificationTool::StaticVectors];
+        let res_missing = evaluate_row(m03.clone(), ProbeOutcome::Executed(missing_two_proc));
         assert!(matches!(
-            evaluate_row(m03.clone(), ProbeOutcome::Executed(missing_two_proc)).status,
+            res_missing.status,
             RowStatus::Fail {
                 reason: FailReason::MissingRequiredTool {
                     tool: VerificationTool::TwoProc
@@ -1429,7 +2256,40 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(res_missing.verification, VerificationStatus::NotRun);
 
+        // 5. Direct derive_verification refuses to credit invalid tool lists.
+        let forged_fail = RowStatus::Fail {
+            reason: FailReason::DuplicateExecutedTool {
+                tool: VerificationTool::TwoProc,
+            },
+            executed_tools: m03.planned_tools.to_vec(),
+        };
+        assert_eq!(
+            derive_verification(m03.planned_tools, &forged_fail),
+            (VerificationStatus::NotRun, m03.planned_tools.to_vec())
+        );
+
+        // 6. InvalidScenario scores Fail + VerificationStatus::NotRun.
+        let res_invalid_scenario = evaluate_row(
+            m03.clone(),
+            ProbeOutcome::InvalidScenario {
+                detail: "duplicate plain protection".to_owned(),
+            },
+        );
+        assert!(matches!(
+            res_invalid_scenario.status,
+            RowStatus::Fail {
+                reason: FailReason::InvalidScenario { .. },
+                ..
+            }
+        ));
+        assert_eq!(
+            res_invalid_scenario.verification,
+            VerificationStatus::NotRun
+        );
+
+        // 7. Full planned toolset yields VerificationStatus::Complete.
         let mut complete = passing_evidence_for(&m03);
         complete.executed_tools = m03.planned_tools.to_vec();
         let res_complete = evaluate_row(m03, ProbeOutcome::Executed(complete));
@@ -1440,6 +2300,40 @@ mod tests {
     #[test]
     fn break_test_codec_abort_after_reserve_requires_zero_readback_and_counter_advance() {
         let m03 = row_by_id("M03");
+
+        // 1. Missing abort_scrub -> FalseGreenDetected.
+        let mut missing = passing_evidence_for(&m03);
+        missing.planted_fault_checks[0].abort_scrub = None;
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(missing)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::CodecAbortAfterReserve,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 2. Empty readback -> FalseGreenDetected.
+        let mut empty_readback = passing_evidence_for(&m03);
+        empty_readback.planted_fault_checks[0].abort_scrub = Some(AbortScrubEvidence {
+            slot_bytes_readback: Vec::new(),
+            sender_counter_before: 7,
+            sender_counter_after: 8,
+        });
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(empty_readback)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::CodecAbortAfterReserve,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 3. Nonzero byte in readback -> FalseGreenDetected.
         let mut nonzero = passing_evidence_for(&m03);
         let mut dirty = vec![0_u8; 64];
         dirty[17] = 0xA5;
@@ -1459,19 +2353,110 @@ mod tests {
             }
         ));
 
-        let mut bad_ctr = passing_evidence_for(&m03);
-        bad_ctr.planted_fault_checks[0].abort_scrub = Some(AbortScrubEvidence {
-            slot_bytes_readback: vec![0_u8; 64],
-            sender_counter_before: 7,
-            sender_counter_after: 7,
-        });
+        // 4. Non-advancing, jumped, or wrapped counter -> FalseGreenDetected.
+        for (before, after) in [(7, 7), (7, 9), (u64::MAX, 0)] {
+            let mut bad_ctr = passing_evidence_for(&m03);
+            bad_ctr.planted_fault_checks[0].abort_scrub = Some(AbortScrubEvidence {
+                slot_bytes_readback: vec![0_u8; 64],
+                sender_counter_before: before,
+                sender_counter_after: after,
+            });
+            assert!(matches!(
+                evaluate_row(m03.clone(), ProbeOutcome::Executed(bad_ctr)).status,
+                RowStatus::Fail {
+                    reason: FailReason::FalseGreenDetected {
+                        fault: FaultInjectionKind::CodecAbortAfterReserve,
+                        ..
+                    },
+                    ..
+                }
+            ));
+        }
+
+        // 5. Leaked egress bytes on MustBeZeroEgress fault -> FalseGreenDetected.
+        let mut leaked_egress = passing_evidence_for(&m03);
+        leaked_egress.planted_fault_checks[0].observed_egress_bytes = 1;
         assert!(matches!(
-            evaluate_row(m03, ProbeOutcome::Executed(bad_ctr)).status,
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(leaked_egress)).status,
             RowStatus::Fail {
                 reason: FailReason::FalseGreenDetected {
                     fault: FaultInjectionKind::CodecAbortAfterReserve,
                     ..
                 },
+                ..
+            }
+        ));
+
+        // 6. M03 BitFlip leaking delivery -> FalseGreenDetected.
+        let mut bitflip_leaked = passing_evidence_for(&m03);
+        let flip_check = bitflip_leaked
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::BitFlip)
+            .expect("M03 BitFlip");
+        flip_check.observed_deliveries = 1;
+        flip_check.observed_refusal_cause = None;
+        assert!(matches!(
+            evaluate_row(m03, ProbeOutcome::Executed(bitflip_leaked)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::BitFlip,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn catalog_enforces_safety_boundary_protection_bindings_and_no_oracle_tags() {
+        let rows = matrix_catalog();
+        assert_eq!(rows.len(), MATRIX_ROW_COUNT);
+        let mut has_direct_safety_serialized_plain = false;
+
+        for (idx, row) in rows.iter().enumerate() {
+            assert_eq!(row.id, format!("M{:02}", idx + 1));
+            assert!(!row.path.contains("iceoryx2(QM)"));
+            assert!(!row.path.contains("LoLa(QM)"));
+            if row.category == RowCategory::DirectSafetyShm
+                && row.wire_and_safety_mode.contains("Serialized")
+                && row.wire_and_safety_mode.contains("Plain")
+            {
+                has_direct_safety_serialized_plain = true;
+            }
+            for tool in row.planned_tools {
+                assert_ne!(tool.as_str(), "Oracle");
+            }
+            let is_black_channel = matches!(row.id, "M08" | "M09" | "M10");
+            for sub in row.required_subcases {
+                if let SubcaseKind::PositiveDelivery {
+                    required_hops,
+                    require_black_channel_frame_match,
+                    ..
+                } = sub.kind
+                {
+                    let expected_hops = if is_black_channel { 2 } else { 1 };
+                    assert_eq!(required_hops, expected_hops);
+                    assert_eq!(require_black_channel_frame_match, is_black_channel);
+                }
+            }
+        }
+        assert!(has_direct_safety_serialized_plain);
+
+        let m03 = row_by_id("M03");
+        assert!(matches!(
+            m03.required_subcases[0].kind,
+            SubcaseKind::PositiveDelivery {
+                protection: SubcaseProtection::Plain,
+                expected_encoding_id: Some(2),
+                ..
+            }
+        ));
+        assert!(matches!(
+            m03.required_subcases[1].kind,
+            SubcaseKind::PositiveDelivery {
+                protection: SubcaseProtection::E2eProfile1,
+                expected_encoding_id: Some(0xF102),
                 ..
             }
         ));
