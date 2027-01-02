@@ -88,6 +88,8 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
         let ptr_obs = PointerIdentityObservation {
             borrowed_ptr_addr: slice.as_ptr().addr(),
             evidence_payload_base: ev.payload_base,
+            evidence_payload_align: ev.payload_align,
+            evidence_extent: ev.extent,
             observed_len: slice.len(),
             evidence_initialized_len: ev.initialized_len,
         };
@@ -110,6 +112,10 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                     PointerIdentityObservation {
                         borrowed_ptr_addr: ptr_obs.borrowed_ptr_addr,
                         evidence_payload_base: ptr_obs.evidence_payload_base,
+                        evidence_payload_align: ptr_obs.evidence_payload_align,
+                        evidence_extent: u32::try_from(e2e_wire_len)
+                            .unwrap()
+                            .max(ptr_obs.evidence_extent),
                         observed_len: e2e_wire_len,
                         evidence_initialized_len: u32::try_from(e2e_wire_len).unwrap(),
                     },
@@ -135,6 +141,8 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                     rx_poll_hits: rx_counts.poll_hits,
                     rx_payload_borrow_calls: rx_counts.payload_borrow_calls,
                     rx_copy_payload_into_calls: rx_counts.copy_payload_into_calls,
+                    rx_held_evidence_calls: rx_counts.lease_evidence_held_calls,
+                    rx_source_access_evidence_calls: rx_counts.lease_evidence_source_access_calls,
                     rx_release_calls: rx_counts.release_calls,
                     tx_hot_alloc_calls: hot_alloc,
                     rx_hot_alloc_calls: 0,
@@ -261,6 +269,8 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
     let zero_len_ptr = PointerIdentityObservation {
         borrowed_ptr_addr: rx_ptr.borrowed_ptr_addr,
         evidence_payload_base: rx_ptr.evidence_payload_base,
+        evidence_payload_align: rx_ptr.evidence_payload_align,
+        evidence_extent: rx_ptr.evidence_extent,
         observed_len: 0,
         evidence_initialized_len: 0,
     };

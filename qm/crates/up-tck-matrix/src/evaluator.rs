@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use up_core::EncodingId;
 use up_core::attributes::EncodingClass;
+use up_core::frame::LoanAccessClass;
 
 use crate::capability::{evaluate_capability_conformance, summarize_capabilities};
 use crate::catalog::matrix_catalog;
@@ -984,7 +985,8 @@ fn validate_positive_hop_instrumentation(
         let rx_ok = hop.rx_prepare_calls >= 1
             && hop.rx_poll_hits >= 1
             && rx_read_ok
-            && hop.rx_release_calls >= 1;
+            && hop.rx_release_calls >= 1
+            && hop.rx_release_calls == hop.rx_poll_hits;
         if !tx_ok || !rx_ok {
             return Err(FailReason::UnverifiedTraitPath {
                 subcase_id: subcase_id.to_owned(),
@@ -1050,11 +1052,43 @@ fn require_held_pointer_identity(
             subcase_id: subcase_id.to_owned(),
             hop_id: hop.hop_id.clone(),
             detail: format!(
-                "borrowed_ptr_addr=0x{:x}, evidence_payload_base=0x{:x}, observed_len={}, evidence_initialized_len={}, expected_wire_len={expected_wire_len}",
+                "borrowed_ptr_addr=0x{:x}, evidence_payload_base=0x{:x}, evidence_payload_align={}, evidence_extent={}, observed_len={}, evidence_initialized_len={}, expected_wire_len={expected_wire_len}",
                 obs.borrowed_ptr_addr,
                 obs.evidence_payload_base,
+                obs.evidence_payload_align,
+                obs.evidence_extent,
                 obs.observed_len,
                 obs.evidence_initialized_len
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn require_rx_access_class(
+    subcase_id: &str,
+    hop: &HopInstrumentation,
+    expected: LoanAccessClass,
+) -> Result<(), FailReason> {
+    let ok = match expected {
+        LoanAccessClass::SourceAccess => {
+            hop.rx_source_access_evidence_calls >= 1 && hop.rx_held_evidence_calls == 0
+        }
+        LoanAccessClass::Held => {
+            hop.rx_held_evidence_calls >= 1 && hop.rx_source_access_evidence_calls == 0
+        }
+    };
+    if !ok {
+        let label = match expected {
+            LoanAccessClass::SourceAccess => "SourceAccess",
+            LoanAccessClass::Held => "Held",
+        };
+        return Err(FailReason::LoanAccessClassMismatch {
+            subcase_id: subcase_id.to_owned(),
+            hop_id: hop.hop_id.clone(),
+            detail: format!(
+                "expected >= 1 {label} lease_evidence call and 0 opposite-class calls, observed held={} source_access={}",
+                hop.rx_held_evidence_calls, hop.rx_source_access_evidence_calls
             ),
         });
     }
@@ -1089,6 +1123,7 @@ fn check_api_pass_expectation(
                     ),
                 });
             }
+            require_rx_access_class(subcase_id, hop, LoanAccessClass::Held)?;
             require_held_pointer_identity(subcase_id, hop, spec.expected_wire_len)?;
             Ok(true)
         }
@@ -1123,6 +1158,7 @@ fn check_api_pass_expectation(
                     ),
                 });
             }
+            require_rx_access_class(subcase_id, hop, LoanAccessClass::Held)?;
             require_held_pointer_identity(subcase_id, hop, spec.expected_wire_len)?;
             Ok(true)
         }
@@ -1149,6 +1185,7 @@ fn check_api_pass_expectation(
                     ),
                 });
             }
+            require_rx_access_class(subcase_id, hop, LoanAccessClass::SourceAccess)?;
             Ok(false)
         }
         ApiPassExpectation::SourceAccessToHeld {
@@ -1175,6 +1212,7 @@ fn check_api_pass_expectation(
                         ),
                     });
                 }
+                require_rx_access_class(subcase_id, hop, LoanAccessClass::SourceAccess)?;
                 Ok(false)
             } else {
                 if hop.rx_copy_payload_into_calls > 0 {
@@ -1197,6 +1235,7 @@ fn check_api_pass_expectation(
                         ),
                     });
                 }
+                require_rx_access_class(subcase_id, hop, LoanAccessClass::Held)?;
                 require_held_pointer_identity(subcase_id, hop, spec.expected_wire_len)?;
                 Ok(true)
             }
@@ -1213,6 +1252,7 @@ fn check_api_pass_expectation(
                 });
             }
             if hop.rx_payload_borrow_calls > 0 {
+                require_rx_access_class(subcase_id, hop, LoanAccessClass::Held)?;
                 require_held_pointer_identity(subcase_id, hop, spec.expected_wire_len)?;
                 Ok(true)
             } else {
@@ -1277,6 +1317,8 @@ mod tests {
                 rx_poll_hits: 1,
                 rx_payload_borrow_calls: 0,
                 rx_copy_payload_into_calls: copy_calls,
+                rx_held_evidence_calls: 0,
+                rx_source_access_evidence_calls: 1,
                 rx_release_calls: 1,
                 tx_hot_alloc_calls: 0,
                 rx_hot_alloc_calls: 0,
@@ -1297,6 +1339,8 @@ mod tests {
                 rx_poll_hits: 1,
                 rx_payload_borrow_calls: expected_deliveries,
                 rx_copy_payload_into_calls: 0,
+                rx_held_evidence_calls: 1,
+                rx_source_access_evidence_calls: 0,
                 rx_release_calls: 1,
                 tx_hot_alloc_calls: 0,
                 rx_hot_alloc_calls: 0,
@@ -1305,6 +1349,8 @@ mod tests {
                 held_pointer_identity: Some(PointerIdentityObservation {
                     borrowed_ptr_addr: 0x7f00_0000_1000,
                     evidence_payload_base: 0x7f00_0000_1000,
+                    evidence_payload_align: 8,
+                    evidence_extent: len_u32,
                     observed_len: wire_len,
                     evidence_initialized_len: len_u32,
                 }),
@@ -1772,6 +1818,8 @@ mod tests {
             Some(PointerIdentityObservation {
                 borrowed_ptr_addr: 0x7f00_0000_1000,
                 evidence_payload_base: 0x7f00_0000_1000,
+                evidence_payload_align: 8,
+                evidence_extent: 96,
                 observed_len: 0,
                 evidence_initialized_len: 0,
             });
@@ -1806,13 +1854,103 @@ mod tests {
             Some(PointerIdentityObservation {
                 borrowed_ptr_addr: 0x7f00_0000_2000,
                 evidence_payload_base: 0x7f00_0000_2000,
+                evidence_payload_align: 8,
+                evidence_extent: u32::try_from(inner_len).unwrap(),
                 observed_len: inner_len,
                 evidence_initialized_len: u32::try_from(inner_len).unwrap(),
             });
         assert!(matches!(
-            evaluate_row(m03, ProbeOutcome::Executed(unframed_e2e)).status,
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(unframed_e2e)).status,
             RowStatus::Fail {
                 reason: FailReason::HeldPointerIdentityMismatch { .. },
+                ..
+            }
+        ));
+
+        // 5. Invalid Held LeaseEvidence (`extent < initialized_len`, e.g., `extent: 0`) MUST FAIL.
+        let mut zero_extent = passing_evidence_for(&m03);
+        zero_extent.subcases[0].hop_instrumentation[0]
+            .held_pointer_identity
+            .as_mut()
+            .unwrap()
+            .evidence_extent = 0;
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(zero_extent)).status,
+            RowStatus::Fail {
+                reason: FailReason::HeldPointerIdentityMismatch { .. },
+                ..
+            }
+        ));
+
+        // 6. Contradictory poll vs release counts (`rx_poll_hits != rx_release_calls`) MUST FAIL.
+        let mut leaked_lease = passing_evidence_for(&m03);
+        leaked_lease.subcases[0].hop_instrumentation[0].rx_poll_hits = 2;
+        leaked_lease.subcases[0].hop_instrumentation[0].rx_release_calls = 1;
+        assert!(matches!(
+            evaluate_row(m03, ProbeOutcome::Executed(leaked_lease)).status,
+            RowStatus::Fail {
+                reason: FailReason::UnverifiedTraitPath { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn break_test_source_access_to_held_rejects_held_ingress_missing_or_wrong_receiver_class() {
+        let m06 = row_by_id("M06");
+        assert!(matches!(
+            evaluate_row(
+                m06.clone(),
+                ProbeOutcome::Executed(passing_evidence_for(&m06))
+            )
+            .status,
+            RowStatus::Pass { .. }
+        ));
+
+        // 1. Hop 0 reporting Held instead of SourceAccess MUST FAIL.
+        let mut held_ingress = passing_evidence_for(&m06);
+        held_ingress.subcases[0].hop_instrumentation[0].rx_held_evidence_calls = 1;
+        held_ingress.subcases[0].hop_instrumentation[0].rx_source_access_evidence_calls = 0;
+        assert!(matches!(
+            evaluate_row(m06.clone(), ProbeOutcome::Executed(held_ingress)).status,
+            RowStatus::Fail {
+                reason: FailReason::LoanAccessClassMismatch { .. },
+                ..
+            }
+        ));
+
+        // 2. Hop 0 with zero lease_evidence reads MUST FAIL.
+        let mut no_ingress_ev = passing_evidence_for(&m06);
+        no_ingress_ev.subcases[0].hop_instrumentation[0].rx_held_evidence_calls = 0;
+        no_ingress_ev.subcases[0].hop_instrumentation[0].rx_source_access_evidence_calls = 0;
+        assert!(matches!(
+            evaluate_row(m06.clone(), ProbeOutcome::Executed(no_ingress_ev)).status,
+            RowStatus::Fail {
+                reason: FailReason::LoanAccessClassMismatch { .. },
+                ..
+            }
+        ));
+
+        // 3. Hop 0 reporting mixed SourceAccess + Held evidence MUST FAIL.
+        let mut mixed_ingress = passing_evidence_for(&m06);
+        mixed_ingress.subcases[0].hop_instrumentation[0].rx_held_evidence_calls = 1;
+        mixed_ingress.subcases[0].hop_instrumentation[0].rx_source_access_evidence_calls = 1;
+        assert!(matches!(
+            evaluate_row(m06.clone(), ProbeOutcome::Executed(mixed_ingress)).status,
+            RowStatus::Fail {
+                reason: FailReason::LoanAccessClassMismatch { .. },
+                ..
+            }
+        ));
+
+        // 4. Receiver hop (hop 1) reporting SourceAccess instead of Held MUST FAIL.
+        let mut sa_receiver = passing_evidence_for(&m06);
+        sa_receiver.subcases[0].hop_instrumentation[1].rx_held_evidence_calls = 0;
+        sa_receiver.subcases[0].hop_instrumentation[1].rx_source_access_evidence_calls = 1;
+        assert!(matches!(
+            evaluate_row(m06, ProbeOutcome::Executed(sa_receiver)).status,
+            RowStatus::Fail {
+                reason: FailReason::LoanAccessClassMismatch { .. },
                 ..
             }
         ));

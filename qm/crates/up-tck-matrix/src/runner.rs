@@ -34,8 +34,8 @@ use crate::roles::endpoint::{
 };
 use crate::roles::streamer::{SafetyStreamerReport, SafetyStreamerSpec, StreamerMode};
 use crate::scenario::{
-    ScenarioConfig, ScenarioFault, ScenarioFaultKind, ScenarioSubcase, TopologyKind, WireKind,
-    load_scenario_file,
+    ProtectionKind, ScenarioConfig, ScenarioFault, ScenarioFaultKind, ScenarioSubcase,
+    TopologyKind, WireKind, load_scenario_file,
 };
 use crate::transports::iceoryx2::prepare_shm_subdir;
 use crate::wires::native::{
@@ -265,6 +265,8 @@ fn build_single_hop_instrumentation(
         rx_poll_hits: rx.rx_counters.poll_hits,
         rx_payload_borrow_calls: rx.rx_counters.payload_borrow_calls,
         rx_copy_payload_into_calls: rx.rx_counters.copy_payload_into_calls,
+        rx_held_evidence_calls: rx.rx_counters.lease_evidence_held_calls,
+        rx_source_access_evidence_calls: rx.rx_counters.lease_evidence_source_access_calls,
         rx_release_calls: rx.rx_counters.release_calls,
         tx_hot_alloc_calls: tx.hot_alloc_calls,
         rx_hot_alloc_calls: rx.hot_alloc_calls,
@@ -820,6 +822,12 @@ fn run_direct_subcase(
                     sub.id
                 ));
             }
+            if scenario.verify_outer_metadata_equality {
+                let (a, b) = (decode_hex(&ex.tx.meta_hex)?, decode_hex(&ex.rx.meta_hex)?);
+                if a.is_empty() || a != b {
+                    return Err(format!("direct native e2e '{}' metadata diverged", sub.id));
+                }
+            }
 
             Ok(SubcaseObservation {
                 subcase_id: sub.id.clone(),
@@ -1063,6 +1071,11 @@ fn run_streamer_subcase(
         rx_poll_hits: ex.streamer.ingress_rx_counters.poll_hits,
         rx_payload_borrow_calls: ex.streamer.ingress_rx_counters.payload_borrow_calls,
         rx_copy_payload_into_calls: ex.streamer.ingress_rx_counters.copy_payload_into_calls,
+        rx_held_evidence_calls: ex.streamer.ingress_rx_counters.lease_evidence_held_calls,
+        rx_source_access_evidence_calls: ex
+            .streamer
+            .ingress_rx_counters
+            .lease_evidence_source_access_calls,
         rx_release_calls: ex.streamer.ingress_rx_counters.release_calls,
         tx_hot_alloc_calls: ex.tx.hot_alloc_calls,
         rx_hot_alloc_calls: ex.streamer.hot_alloc_calls,
@@ -1082,6 +1095,8 @@ fn run_streamer_subcase(
         rx_poll_hits: ex.rx.rx_counters.poll_hits,
         rx_payload_borrow_calls: ex.rx.rx_counters.payload_borrow_calls,
         rx_copy_payload_into_calls: ex.rx.rx_counters.copy_payload_into_calls,
+        rx_held_evidence_calls: ex.rx.rx_counters.lease_evidence_held_calls,
+        rx_source_access_evidence_calls: ex.rx.rx_counters.lease_evidence_source_access_calls,
         rx_release_calls: ex.rx.rx_counters.release_calls,
         tx_hot_alloc_calls: ex.streamer.hot_alloc_calls,
         rx_hot_alloc_calls: ex.rx.hot_alloc_calls,
@@ -1331,6 +1346,9 @@ fn run_direct_native_expired_ttl_fault(
     scenario: &ScenarioConfig,
     fault: &ScenarioFault,
 ) -> Result<FaultCheckEvidence, String> {
+    if scenario.wire != WireKind::Native || fault.protection != ProtectionKind::Plain {
+        return Err("expired_ttl fault requires native + plain route configuration".to_owned());
+    }
     let ex = run_direct_native_plain_exchange(
         bin,
         tmp,
@@ -1546,8 +1564,17 @@ fn run_streamer_midcopy_mutation_fault(
         && ex.streamer.mutation_hook_triggered
         && ex.streamer.kernel_slots_clean
         && ex.streamer.ingress_rx_counters.copy_payload_into_calls == 1
-        && ex.streamer.ingress_rx_counters.payload_borrow_calls == 0;
-    let receiver_rejected = ex.rx.delivered == 0 && ex.rx.refusal == "invalid_e2e_integrity";
+        && ex.streamer.ingress_rx_counters.payload_borrow_calls == 0
+        && ex
+            .streamer
+            .ingress_rx_counters
+            .lease_evidence_source_access_calls
+            >= 1
+        && ex.streamer.ingress_rx_counters.lease_evidence_held_calls == 0;
+    let receiver_held_ok = ex.rx.rx_counters.lease_evidence_held_calls >= 1
+        && ex.rx.rx_counters.lease_evidence_source_access_calls == 0;
+    let receiver_rejected =
+        ex.rx.delivered == 0 && ex.rx.refusal == "invalid_e2e_integrity" && receiver_held_ok;
 
     Ok(FaultCheckEvidence {
         fault: FaultInjectionKind::MidCopySourceMutation,
@@ -1560,10 +1587,15 @@ fn run_streamer_midcopy_mutation_fault(
         trait_path_refusal: None,
         replay_window: None,
         detail: format!(
-            "MidCopySourceMutation streamer_forwarded={} hook_triggered={} copy_out={} rx_refusal={}",
+            "MidCopySourceMutation streamer_forwarded={} hook_triggered={} copy_out={} in_sa={} in_held={} rx_held={} rx_refusal={}",
             ex.streamer.forwarded,
             ex.streamer.mutation_hook_triggered,
             ex.streamer.ingress_rx_counters.copy_payload_into_calls,
+            ex.streamer
+                .ingress_rx_counters
+                .lease_evidence_source_access_calls,
+            ex.streamer.ingress_rx_counters.lease_evidence_held_calls,
+            ex.rx.rx_counters.lease_evidence_held_calls,
             ex.rx.refusal
         ),
     })
@@ -1597,6 +1629,12 @@ fn run_streamer_trait_refusal_fault(
         && ex.streamer.inherent_ready_probes >= 1
         && ex.streamer.refused_op == Some(TraitOp::Poll)
         && ex.streamer.refused_outcome == Some(TraitRefusalOutcome::PollReturnedError)
+        && ex
+            .streamer
+            .ingress_rx_counters
+            .prepare_rx_source_access_calls
+            >= 1
+        && ex.streamer.ingress_rx_counters.prepare_rx_held_calls == 0
         && ex.streamer.ingress_rx_counters.poll_calls >= 1
         && ex.streamer.ingress_rx_counters.poll_hits == 0
         && ex.streamer.expected_refusal_status_code != 0

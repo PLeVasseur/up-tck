@@ -29,6 +29,8 @@ use up_core::frame::{
 use up_core::lease::{LeaseError, ReleaseOutcome, RxLease, TxReservation};
 use up_core::{Rx, Tx, UStatusCode};
 
+use crate::model::TraitOp;
+
 static WINDOW_LOCK: Mutex<()> = Mutex::new(());
 static ALLOCATOR_SEEN: AtomicBool = AtomicBool::new(false);
 static HOT_WINDOW_ARMED: AtomicBool = AtomicBool::new(false);
@@ -179,7 +181,7 @@ pub fn measure_cold_alloc_window<R, F: FnOnce() -> R>(f: F) -> (R, AllocWindowCo
 
 /// Observed pointer-identity check on a `Held` (`LoanAccessClass::Held`)
 /// receive loan comparing `Rx::payload(&lease).as_ptr().addr()` against
-/// `Rx::lease_evidence(&lease).payload_base`.
+/// `Rx::lease_evidence(&lease).payload_base` and validating `LeaseEvidence::is_valid()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointerIdentityObservation {
@@ -187,6 +189,10 @@ pub struct PointerIdentityObservation {
     pub borrowed_ptr_addr: usize,
     /// Raw `payload_base` reported by `Rx::lease_evidence`.
     pub evidence_payload_base: usize,
+    /// Power-of-two alignment reported by `Rx::lease_evidence`.
+    pub evidence_payload_align: u32,
+    /// Total loaned payload capacity (`extent`) reported by `Rx::lease_evidence`.
+    pub evidence_extent: u32,
     /// Length of the borrowed `&[u8]` slice returned by `Rx::payload`.
     pub observed_len: usize,
     /// Initialized payload length reported by `Rx::lease_evidence`.
@@ -195,14 +201,24 @@ pub struct PointerIdentityObservation {
 
 impl PointerIdentityObservation {
     /// Returns `true` when the borrowed payload pointer is non-null, matches
-    /// `LeaseEvidence.payload_base`, has nonzero length, and matches
-    /// `LeaseEvidence.initialized_len`.
+    /// `LeaseEvidence.payload_base`, has nonzero length matching
+    /// `LeaseEvidence.initialized_len`, and satisfies `LeaseEvidence::is_valid()`.
     #[must_use]
     pub fn matches_held_loan(&self) -> bool {
-        self.borrowed_ptr_addr != 0
+        let evidence = LeaseEvidence {
+            payload_base: self.evidence_payload_base,
+            payload_align: self.evidence_payload_align,
+            extent: self.evidence_extent,
+            initialized_len: self.evidence_initialized_len,
+            generation: 0,
+            access_class: LoanAccessClass::Held,
+        };
+        evidence.is_valid()
+            && self.borrowed_ptr_addr != 0
             && self.borrowed_ptr_addr == self.evidence_payload_base
             && self.observed_len > 0
             && usize::try_from(self.evidence_initialized_len).ok() == Some(self.observed_len)
+            && self.evidence_extent >= self.evidence_initialized_len
     }
 
     /// Returns `true` when [`Self::matches_held_loan`] holds and the measured
@@ -221,12 +237,20 @@ pub struct TxApiCounters {
     pub prepare_tx_calls: u32,
     /// Number of successful `Tx::retire_tx` calls.
     pub retire_tx_calls: u32,
+    /// Total `Tx::reserve` calls attempted (successful + refused).
+    pub reserve_attempts: u32,
     /// Number of successful `Tx::reserve` calls.
     pub reserve_calls: u32,
+    /// Number of `Tx::reserve` calls that returned `Err(_)`.
+    pub reserve_refusals: u32,
     /// Number of successful `Tx::slot_mut` calls.
     pub slot_mut_calls: u32,
+    /// Number of `Tx::slot_mut` calls that returned `Err(_)`.
+    pub slot_mut_refusals: u32,
     /// Number of successful `Tx::commit` calls.
     pub commit_calls: u32,
+    /// Number of `Tx::commit` calls that returned `Err(_)`.
+    pub commit_refusals: u32,
     /// Number of successful `Tx::abort` calls.
     pub abort_calls: u32,
     /// Total committed payload bytes passed to `Tx::commit`.
@@ -234,11 +258,13 @@ pub struct TxApiCounters {
 }
 
 /// Pass-through wrapper implementing [`up_core::Tx`] that counts API-level
-/// trait calls and committed payload bytes while delegating strictly to `inner`.
+/// trait calls, refusals, and committed payload bytes while delegating strictly
+/// to `inner`.
 #[derive(Debug)]
 pub struct CountingTx<T> {
     inner: T,
     counters: TxApiCounters,
+    last_refused: Option<(TraitOp, UStatusCode)>,
 }
 
 impl<T> CountingTx<T> {
@@ -250,12 +276,17 @@ impl<T> CountingTx<T> {
             counters: TxApiCounters {
                 prepare_tx_calls: 0,
                 retire_tx_calls: 0,
+                reserve_attempts: 0,
                 reserve_calls: 0,
+                reserve_refusals: 0,
                 slot_mut_calls: 0,
+                slot_mut_refusals: 0,
                 commit_calls: 0,
+                commit_refusals: 0,
                 abort_calls: 0,
                 committed_payload_bytes: 0,
             },
+            last_refused: None,
         }
     }
 
@@ -270,6 +301,13 @@ impl<T> CountingTx<T> {
     #[must_use]
     pub const fn counters(&self) -> TxApiCounters {
         self.counters
+    }
+
+    /// Returns the last observed failing `Tx` data-plane operation (`reserve`,
+    /// `slot_mut`, `commit`, or `abort`) and its returned status code, if any.
+    #[must_use]
+    pub const fn last_refused(&self) -> Option<(TraitOp, UStatusCode)> {
+        self.last_refused
     }
 
     /// Consumes this wrapper and returns the inner transport.
@@ -302,15 +340,32 @@ impl<T: Tx> Tx for CountingTx<T> {
         meta: &FrameMetaRef<'_>,
         encoded_meta: Option<&[u8]>,
     ) -> Result<TxReservation, UStatusCode> {
-        let token = self.inner.reserve(route, meta, encoded_meta)?;
-        self.counters.reserve_calls = self.counters.reserve_calls.saturating_add(1);
-        Ok(token)
+        self.counters.reserve_attempts = self.counters.reserve_attempts.saturating_add(1);
+        match self.inner.reserve(route, meta, encoded_meta) {
+            Ok(token) => {
+                self.counters.reserve_calls = self.counters.reserve_calls.saturating_add(1);
+                Ok(token)
+            }
+            Err(code) => {
+                self.counters.reserve_refusals = self.counters.reserve_refusals.saturating_add(1);
+                self.last_refused = Some((TraitOp::Reserve, code));
+                Err(code)
+            }
+        }
     }
 
     fn slot_mut(&mut self, reservation: &TxReservation) -> Result<&mut [u8], UStatusCode> {
-        let slot = self.inner.slot_mut(reservation)?;
-        self.counters.slot_mut_calls = self.counters.slot_mut_calls.saturating_add(1);
-        Ok(slot)
+        match self.inner.slot_mut(reservation) {
+            Ok(slot) => {
+                self.counters.slot_mut_calls = self.counters.slot_mut_calls.saturating_add(1);
+                Ok(slot)
+            }
+            Err(code) => {
+                self.counters.slot_mut_refusals = self.counters.slot_mut_refusals.saturating_add(1);
+                self.last_refused = Some((TraitOp::SlotMut, code));
+                Err(code)
+            }
+        }
     }
 
     fn commit(
@@ -318,21 +373,36 @@ impl<T: Tx> Tx for CountingTx<T> {
         reservation: TxReservation,
         written: Option<u32>,
     ) -> Result<(), LeaseError<TxReservation>> {
-        self.inner.commit(reservation, written)?;
-        self.counters.commit_calls = self.counters.commit_calls.saturating_add(1);
-        if let Some(len) = written {
-            self.counters.committed_payload_bytes = self
-                .counters
-                .committed_payload_bytes
-                .saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+        match self.inner.commit(reservation, written) {
+            Ok(()) => {
+                self.counters.commit_calls = self.counters.commit_calls.saturating_add(1);
+                if let Some(len) = written {
+                    self.counters.committed_payload_bytes = self
+                        .counters
+                        .committed_payload_bytes
+                        .saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+                }
+                Ok(())
+            }
+            Err(err) => {
+                self.counters.commit_refusals = self.counters.commit_refusals.saturating_add(1);
+                self.last_refused = Some((TraitOp::Commit, err.status()));
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     fn abort(&mut self, reservation: TxReservation) -> Result<(), LeaseError<TxReservation>> {
-        self.inner.abort(reservation)?;
-        self.counters.abort_calls = self.counters.abort_calls.saturating_add(1);
-        Ok(())
+        match self.inner.abort(reservation) {
+            Ok(()) => {
+                self.counters.abort_calls = self.counters.abort_calls.saturating_add(1);
+                Ok(())
+            }
+            Err(err) => {
+                self.last_refused = Some((TraitOp::Abort, err.status()));
+                Err(err)
+            }
+        }
     }
 }
 
@@ -342,6 +412,10 @@ impl<T: Tx> Tx for CountingTx<T> {
 pub struct RxApiCounters {
     /// Number of successful `Rx::prepare_rx` calls.
     pub prepare_rx_calls: u32,
+    /// Number of successful `Rx::prepare_rx` calls configured with `LoanAccessClass::Held`.
+    pub prepare_rx_held_calls: u32,
+    /// Number of successful `Rx::prepare_rx` calls configured with `LoanAccessClass::SourceAccess`.
+    pub prepare_rx_source_access_calls: u32,
     /// Number of successful `Rx::retire_rx` calls.
     pub retire_rx_calls: u32,
     /// Number of successful `Rx::drain_profile` calls.
@@ -358,6 +432,10 @@ pub struct RxApiCounters {
     pub metadata_bytes_calls: u32,
     /// Number of successful `Rx::lease_evidence` calls.
     pub lease_evidence_calls: u32,
+    /// Number of successful `Rx::lease_evidence` calls reporting `LoanAccessClass::Held`.
+    pub lease_evidence_held_calls: u32,
+    /// Number of successful `Rx::lease_evidence` calls reporting `LoanAccessClass::SourceAccess`.
+    pub lease_evidence_source_access_calls: u32,
     /// Number of successful `Rx::payload` zero-copy borrow calls.
     pub payload_borrow_calls: u32,
     /// Number of successful `Rx::copy_payload_into` API-level copy-out calls.
@@ -374,6 +452,8 @@ pub struct RxApiCounters {
 pub struct CountingRx<R> {
     inner: R,
     prepare_rx_calls: std::cell::Cell<u32>,
+    prepare_rx_held_calls: std::cell::Cell<u32>,
+    prepare_rx_source_access_calls: std::cell::Cell<u32>,
     retire_rx_calls: std::cell::Cell<u32>,
     drain_profile_calls: std::cell::Cell<u32>,
     drain_mark_calls: std::cell::Cell<u32>,
@@ -382,6 +462,8 @@ pub struct CountingRx<R> {
     meta_calls: std::cell::Cell<u32>,
     metadata_bytes_calls: std::cell::Cell<u32>,
     lease_evidence_calls: std::cell::Cell<u32>,
+    lease_evidence_held_calls: std::cell::Cell<u32>,
+    lease_evidence_source_access_calls: std::cell::Cell<u32>,
     payload_borrow_calls: std::cell::Cell<u32>,
     copy_payload_into_calls: std::cell::Cell<u32>,
     copied_payload_bytes: std::cell::Cell<usize>,
@@ -395,6 +477,8 @@ impl<R> CountingRx<R> {
         Self {
             inner,
             prepare_rx_calls: std::cell::Cell::new(0),
+            prepare_rx_held_calls: std::cell::Cell::new(0),
+            prepare_rx_source_access_calls: std::cell::Cell::new(0),
             retire_rx_calls: std::cell::Cell::new(0),
             drain_profile_calls: std::cell::Cell::new(0),
             drain_mark_calls: std::cell::Cell::new(0),
@@ -403,6 +487,8 @@ impl<R> CountingRx<R> {
             meta_calls: std::cell::Cell::new(0),
             metadata_bytes_calls: std::cell::Cell::new(0),
             lease_evidence_calls: std::cell::Cell::new(0),
+            lease_evidence_held_calls: std::cell::Cell::new(0),
+            lease_evidence_source_access_calls: std::cell::Cell::new(0),
             payload_borrow_calls: std::cell::Cell::new(0),
             copy_payload_into_calls: std::cell::Cell::new(0),
             copied_payload_bytes: std::cell::Cell::new(0),
@@ -422,6 +508,8 @@ impl<R> CountingRx<R> {
     pub fn counters(&self) -> RxApiCounters {
         RxApiCounters {
             prepare_rx_calls: self.prepare_rx_calls.get(),
+            prepare_rx_held_calls: self.prepare_rx_held_calls.get(),
+            prepare_rx_source_access_calls: self.prepare_rx_source_access_calls.get(),
             retire_rx_calls: self.retire_rx_calls.get(),
             drain_profile_calls: self.drain_profile_calls.get(),
             drain_mark_calls: self.drain_mark_calls.get(),
@@ -430,6 +518,8 @@ impl<R> CountingRx<R> {
             meta_calls: self.meta_calls.get(),
             metadata_bytes_calls: self.metadata_bytes_calls.get(),
             lease_evidence_calls: self.lease_evidence_calls.get(),
+            lease_evidence_held_calls: self.lease_evidence_held_calls.get(),
+            lease_evidence_source_access_calls: self.lease_evidence_source_access_calls.get(),
             payload_borrow_calls: self.payload_borrow_calls.get(),
             copy_payload_into_calls: self.copy_payload_into_calls.get(),
             copied_payload_bytes: self.copied_payload_bytes.get(),
@@ -448,8 +538,13 @@ impl<R: Rx> Rx for CountingRx<R> {
         spec: RouteSpec<'_>,
         setup: RouteSetup,
     ) -> Result<RouteHandle, UStatusCode> {
+        let access_class = setup.loan_access_class();
         let handle = self.inner.prepare_rx(spec, setup)?;
         inc_u32(&self.prepare_rx_calls);
+        match access_class {
+            LoanAccessClass::Held => inc_u32(&self.prepare_rx_held_calls),
+            LoanAccessClass::SourceAccess => inc_u32(&self.prepare_rx_source_access_calls),
+        }
         Ok(handle)
     }
 
@@ -498,6 +593,10 @@ impl<R: Rx> Rx for CountingRx<R> {
     fn lease_evidence(&self, lease: &RxLease) -> Result<LeaseEvidence, UStatusCode> {
         let evidence = self.inner.lease_evidence(lease)?;
         inc_u32(&self.lease_evidence_calls);
+        match evidence.access_class {
+            LoanAccessClass::Held => inc_u32(&self.lease_evidence_held_calls),
+            LoanAccessClass::SourceAccess => inc_u32(&self.lease_evidence_source_access_calls),
+        }
         Ok(evidence)
     }
 
@@ -560,6 +659,11 @@ impl<T> RefusingTx<T> {
     #[must_use]
     pub const fn inner(&self) -> &T {
         &self.inner
+    }
+
+    /// Returns the configured non-OK refusal status injected on `Tx` data-plane calls.
+    pub const fn refusal(&self) -> UStatusCode {
+        self.refusal
     }
 }
 
@@ -860,6 +964,8 @@ mod tests {
         let ptr_obs = PointerIdentityObservation {
             borrowed_ptr_addr: bytes.as_ptr().addr(),
             evidence_payload_base: ev.payload_base,
+            evidence_payload_align: ev.payload_align,
+            evidence_extent: ev.extent,
             observed_len: bytes.len(),
             evidence_initialized_len: ev.initialized_len,
         };
@@ -868,18 +974,36 @@ mod tests {
         let _ = rx.release(lease).expect("release");
         let rx_counts = rx.counters();
         assert_eq!(rx_counts.poll_hits, 1);
+        assert_eq!(rx_counts.lease_evidence_calls, 1);
+        assert_eq!(rx_counts.lease_evidence_held_calls, 1);
+        assert_eq!(rx_counts.lease_evidence_source_access_calls, 0);
         assert_eq!(rx_counts.payload_borrow_calls, 1);
         assert_eq!(rx_counts.copy_payload_into_calls, 0);
         assert_eq!(rx_counts.release_calls, 1);
 
-        // 2. Planted pointer-identity mismatch, zero-length slice, and wrong wire extent fail.
+        // 2. Planted pointer-identity mismatch, zero-length slice, invalid extent, and wrong wire extent fail.
         let mut broken_ptr = ptr_obs;
         broken_ptr.borrowed_ptr_addr = broken_ptr.borrowed_ptr_addr.wrapping_add(8);
         assert!(!broken_ptr.matches_held_loan());
 
+        let invalid_extent_ptr = PointerIdentityObservation {
+            evidence_extent: 0,
+            ..ptr_obs
+        };
+        assert!(!invalid_extent_ptr.matches_held_loan());
+        assert!(!invalid_extent_ptr.matches_held_loan_extent(b"hello-trait".len()));
+
+        let invalid_align_ptr = PointerIdentityObservation {
+            evidence_payload_align: 3,
+            ..ptr_obs
+        };
+        assert!(!invalid_align_ptr.matches_held_loan());
+
         let zero_len_ptr = PointerIdentityObservation {
             borrowed_ptr_addr: ptr_obs.borrowed_ptr_addr,
             evidence_payload_base: ptr_obs.evidence_payload_base,
+            evidence_payload_align: ptr_obs.evidence_payload_align,
+            evidence_extent: ptr_obs.evidence_extent,
             observed_len: 0,
             evidence_initialized_len: 0,
         };
@@ -888,15 +1012,25 @@ mod tests {
         assert!(ptr_obs.matches_held_loan_extent(b"hello-trait".len()));
         assert!(!ptr_obs.matches_held_loan_extent(b"hello-trait".len() + 1));
 
-        // 3. RefusingTx and RefusingRx refuse trait data-plane calls fail-closed.
-        let mut refusing_tx = RefusingTx::new(
+        // 3. RefusingTx wrapped in CountingTx records reserve attempt, refusal count, and exact op/status.
+        let mut refusing_tx = CountingTx::new(RefusingTx::new(
             Loopback::<2, 64, 0, 0>::new(TransportOrigin(11)),
             UStatusCode::UNAVAILABLE,
-        );
+        ));
         let r_tx = refusing_tx
             .prepare_tx(RouteSpec::new(&topic, None, format), setup)
             .expect("prepare_tx");
         assert!(refusing_tx.send(r_tx, &msg, format).is_err());
+        let refused_counts = refusing_tx.counters();
+        assert_eq!(refused_counts.reserve_attempts, 1);
+        assert_eq!(refused_counts.reserve_calls, 0);
+        assert_eq!(refused_counts.reserve_refusals, 1);
+        assert_eq!(refused_counts.slot_mut_calls, 0);
+        assert_eq!(refused_counts.commit_calls, 0);
+        assert_eq!(
+            refusing_tx.last_refused(),
+            Some((TraitOp::Reserve, UStatusCode::UNAVAILABLE))
+        );
 
         let mut refusing_rx = RefusingRx::new(
             Loopback::<2, 64, 0, 0>::new(TransportOrigin(12)),

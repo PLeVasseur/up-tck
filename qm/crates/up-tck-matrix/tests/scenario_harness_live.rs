@@ -14,9 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use up_core::UStatusCode;
 use up_tck_matrix::evaluator::CapabilityBoard;
 use up_tck_matrix::model::{
-    CapabilityConformanceStatus, RowStatus, STANDING_DISCLOSURES, VerificationStatus,
+    CapabilityConformanceStatus, RowStatus, STANDING_DISCLOSURES, TraitOp, VerificationStatus,
     VerificationTool,
 };
 use up_tck_matrix::roles::WORKER_REPORT_PREFIX;
@@ -665,6 +666,45 @@ fn cli_scenario_flag_passes_m01_m02_and_m06_and_rejects_oversize_prefix_before_s
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("OwnedStatus<64>"));
 
+    // M01 declaring expired_ttl as protected (`e2e_profile1`) must be rejected before spawning workers.
+    let m01_raw = fs::read_to_string(scenarios_dir().join("direct-iceoryx2-native-plain.json"))
+        .expect("read m01");
+    let mut protected_ttl: Value = serde_json::from_str(&m01_raw).expect("parse m01");
+    protected_ttl["route"]["protected_encoding_id"] = serde_json::json!("0xF001");
+    protected_ttl["faults"][1]["protection"] = serde_json::json!("e2e_profile1");
+    let protected_ttl_path = tmp.path().join("protected-ttl-m01.json");
+    fs::write(&protected_ttl_path, protected_ttl.to_string()).unwrap();
+    let pttl_out = Command::new(matrix_bin())
+        .args(["--scenario", protected_ttl_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run protected-ttl m01");
+    assert!(!pttl_out.status.success());
+    assert!(String::from_utf8_lossy(&pttl_out.stderr).contains("expired_ttl fault requires"));
+
+    // M02 honoring `verify_outer_metadata_equality: true` must pass cleanly.
+    let m02_raw = fs::read_to_string(scenarios_dir().join("direct-iceoryx2-native-e2e.json"))
+        .expect("read m02");
+    let mut m02_meta: Value = serde_json::from_str(&m02_raw).expect("parse m02");
+    m02_meta["verify_outer_metadata_equality"] = serde_json::json!(true);
+    let m02_meta_path = tmp.path().join("m02-meta-eq.json");
+    fs::write(&m02_meta_path, m02_meta.to_string()).unwrap();
+    let m02_meta_out = Command::new(matrix_bin())
+        .args(["--scenario", m02_meta_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run m02 verify_outer_metadata_equality");
+    assert!(
+        m02_meta_out.status.success(),
+        "M02 verify_outer_metadata_equality=true failed: {}",
+        String::from_utf8_lossy(&m02_meta_out.stderr)
+    );
+    let m02_meta_doc: Value =
+        serde_json::from_slice(&m02_meta_out.stdout).expect("valid m02 meta JSON");
+    assert_eq!(
+        m02_meta_doc["scenario"]["verify_outer_metadata_equality"],
+        true
+    );
+    assert_eq!(m02_meta_doc["compatibility_row"]["compatibility"], "PASS");
+
     // Expired TTL (`ttl_ms: 1`) on M01, M02, and M06 must fail closed with 0 delivery credit
     // and clean up all run-owned `/dev/shm` artifacts cooperatively.
     for (file, row_id) in [
@@ -827,7 +867,32 @@ fn safety_streamer_three_process_refusing_egress_tx_delivers_zero_frames_and_cle
     assert_eq!(tx_rep.committed, 1);
     assert_eq!(st_rep.forwarded, 0);
     assert_eq!(st_rep.refusal, "egress_trait_refused");
+    assert_eq!(st_rep.refused_op, Some(TraitOp::Reserve));
+    assert_eq!(
+        st_rep.expected_refusal_status_code,
+        UStatusCode::UNAVAILABLE.raw_code()
+    );
+    assert_eq!(
+        st_rep.refused_status_code,
+        st_rep.expected_refusal_status_code
+    );
+    assert_eq!(st_rep.egress_tx_counters.reserve_attempts, 1);
+    assert_eq!(st_rep.egress_tx_counters.reserve_refusals, 1);
+    assert_eq!(st_rep.egress_tx_counters.reserve_calls, 0);
+    assert_eq!(st_rep.egress_tx_counters.slot_mut_calls, 0);
     assert_eq!(st_rep.egress_tx_counters.commit_calls, 0);
+    assert_eq!(st_rep.egress_tx_counters.abort_calls, 0);
+    assert_eq!(st_rep.ingress_rx_counters.poll_hits, 1);
+    assert_eq!(
+        st_rep
+            .ingress_rx_counters
+            .lease_evidence_source_access_calls,
+        1
+    );
+    assert_eq!(st_rep.ingress_rx_counters.lease_evidence_held_calls, 0);
+    assert_eq!(st_rep.ingress_rx_counters.copy_payload_into_calls, 0);
+    assert_eq!(st_rep.ingress_rx_counters.payload_borrow_calls, 0);
+    assert_eq!(st_rep.ingress_rx_counters.release_calls, 1);
     assert!(st_rep.kernel_slots_clean);
     assert_eq!(rx_rep.unexpected_deliveries, 0);
     assert_eq!(rx_rep.unexpected_egress_bytes, 0);

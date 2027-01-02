@@ -540,6 +540,8 @@ mod tests {
                             rx_poll_hits: 1,
                             rx_payload_borrow_calls: 1,
                             rx_copy_payload_into_calls: 0,
+                            rx_held_evidence_calls: 1,
+                            rx_source_access_evidence_calls: 0,
                             rx_release_calls: 1,
                             tx_hot_alloc_calls: 0,
                             rx_hot_alloc_calls: 0,
@@ -548,6 +550,8 @@ mod tests {
                             held_pointer_identity: Some(PointerIdentityObservation {
                                 borrowed_ptr_addr: 0x1000,
                                 evidence_payload_base: 0x1000,
+                                evidence_payload_align: 8,
+                                evidence_extent: u32::try_from(NATIVE_VALUE_SIZE).unwrap(),
                                 observed_len: NATIVE_VALUE_SIZE,
                                 evidence_initialized_len: u32::try_from(NATIVE_VALUE_SIZE).unwrap(),
                             }),
@@ -635,6 +639,8 @@ mod tests {
                                         rx_poll_hits: 1,
                                         rx_payload_borrow_calls: 1,
                                         rx_copy_payload_into_calls: 0,
+                                        rx_held_evidence_calls: 1,
+                                        rx_source_access_evidence_calls: 0,
                                         rx_release_calls: 1,
                                         tx_hot_alloc_calls: 0,
                                         rx_hot_alloc_calls: 0,
@@ -643,6 +649,8 @@ mod tests {
                                         held_pointer_identity: Some(PointerIdentityObservation {
                                             borrowed_ptr_addr: 0x2000,
                                             evidence_payload_base: 0x2000,
+                                            evidence_payload_align: 8,
+                                            evidence_extent: u32::try_from(wire_len).unwrap(),
                                             observed_len: wire_len,
                                             evidence_initialized_len: u32::try_from(wire_len)
                                                 .unwrap(),

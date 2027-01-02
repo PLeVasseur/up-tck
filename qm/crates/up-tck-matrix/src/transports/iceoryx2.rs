@@ -299,12 +299,15 @@ pub(crate) fn receive_over_rx_hot<R: Rx>(
                         "Rx::lease_evidence",
                     )
                 })?;
-                if evidence.access_class != LoanAccessClass::Held {
+                if evidence.access_class != LoanAccessClass::Held
+                    || !evidence.is_valid()
+                    || (evidence.initialized_len > 0 && evidence.payload_base == 0)
+                {
                     return Err(RxHotError::new(
                         TraitOp::LeaseEvidence,
                         TraitRefusalOutcome::PostPollError,
                         UStatusCode::FAILED_PRECONDITION,
-                        "expected Held access class",
+                        "invalid Held LeaseEvidence",
                     ));
                 }
                 let payload_slice = rx
@@ -325,6 +328,14 @@ pub(crate) fn receive_over_rx_hot<R: Rx>(
                             "Rx::payload returned None",
                         )
                     })?;
+                if !payload_slice.is_empty() && evidence.payload_base == 0 {
+                    return Err(RxHotError::new(
+                        TraitOp::LeaseEvidence,
+                        TraitRefusalOutcome::PostPollError,
+                        UStatusCode::FAILED_PRECONDITION,
+                        "zero payload_base for non-empty payload",
+                    ));
+                }
 
                 let mut metadata = [0_u8; SHM_MAX_META];
                 let Some(meta_dst) = metadata.get_mut(..raw_meta.len()) else {
@@ -356,6 +367,8 @@ pub(crate) fn receive_over_rx_hot<R: Rx>(
                     pointer_identity: PointerIdentityObservation {
                         borrowed_ptr_addr: payload_slice.as_ptr().addr(),
                         evidence_payload_base: evidence.payload_base,
+                        evidence_payload_align: evidence.payload_align,
+                        evidence_extent: evidence.extent,
                         observed_len: payload_slice.len(),
                         evidence_initialized_len: evidence.initialized_len,
                     },
@@ -475,12 +488,14 @@ where
                 })?;
                 if evidence.access_class != LoanAccessClass::Held
                     || evidence.payload_align < required_align
+                    || !evidence.is_valid()
+                    || (evidence.initialized_len > 0 && evidence.payload_base == 0)
                 {
                     return Err(RxHotError::new(
                         TraitOp::LeaseEvidence,
                         TraitRefusalOutcome::PostPollError,
                         UStatusCode::FAILED_PRECONDITION,
-                        "expected aligned Held access class",
+                        "expected valid aligned Held LeaseEvidence",
                     ));
                 }
                 let payload_slice = rx
@@ -501,6 +516,14 @@ where
                             "Rx::payload returned None",
                         )
                     })?;
+                if !payload_slice.is_empty() && evidence.payload_base == 0 {
+                    return Err(RxHotError::new(
+                        TraitOp::LeaseEvidence,
+                        TraitRefusalOutcome::PostPollError,
+                        UStatusCode::FAILED_PRECONDITION,
+                        "zero payload_base for non-empty payload",
+                    ));
+                }
 
                 let mut metadata = [0_u8; SHM_MAX_META];
                 let Some(meta_dst) = metadata.get_mut(..raw_meta.len()) else {
@@ -516,6 +539,8 @@ where
                 let pointer_identity = PointerIdentityObservation {
                     borrowed_ptr_addr: payload_slice.as_ptr().addr(),
                     evidence_payload_base: evidence.payload_base,
+                    evidence_payload_align: evidence.payload_align,
+                    evidence_extent: evidence.extent,
                     observed_len: payload_slice.len(),
                     evidence_initialized_len: evidence.initialized_len,
                 };
@@ -987,5 +1012,113 @@ mod tests {
         assert_eq!(err_armed.status, UStatusCode::UNAVAILABLE);
         assert_eq!(armed.counters().poll_calls, 1);
         assert_eq!(armed.counters().poll_hits, 0);
+    }
+
+    struct InvalidEvidenceRx<R> {
+        inner: R,
+        zero_extent: bool,
+        zero_base: bool,
+    }
+
+    impl<R: Rx> Rx for InvalidEvidenceRx<R> {
+        fn prepare_rx(
+            &mut self,
+            spec: RouteSpec<'_>,
+            setup: RouteSetup,
+        ) -> Result<RouteHandle, UStatusCode> {
+            self.inner.prepare_rx(spec, setup)
+        }
+
+        fn retire_rx(&mut self, route: RouteHandle) -> Result<(), UStatusCode> {
+            self.inner.retire_rx(route)
+        }
+
+        fn drain_profile(&self, route: RouteHandle) -> Result<DrainProfile, UStatusCode> {
+            self.inner.drain_profile(route)
+        }
+
+        fn drain_mark(&self) -> DrainMark {
+            self.inner.drain_mark()
+        }
+
+        fn poll(
+            &mut self,
+            route: RouteHandle,
+            mark: DrainMark,
+        ) -> Result<Option<RxLease>, UStatusCode> {
+            self.inner.poll(route, mark)
+        }
+
+        fn meta(&self, lease: &RxLease) -> Result<FrameMetaRef<'_>, UStatusCode> {
+            self.inner.meta(lease)
+        }
+
+        fn metadata_bytes(&self, _lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+            Ok(Some(b"meta"))
+        }
+
+        fn lease_evidence(&self, lease: &RxLease) -> Result<LeaseEvidence, UStatusCode> {
+            let mut ev = self.inner.lease_evidence(lease)?;
+            if self.zero_extent {
+                ev.extent = 0;
+            }
+            if self.zero_base {
+                ev.payload_base = 0;
+            }
+            Ok(ev)
+        }
+
+        fn payload(&self, lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+            self.inner.payload(lease)
+        }
+
+        fn copy_payload_into(
+            &self,
+            lease: &RxLease,
+            dst: &mut [u8],
+        ) -> Result<Option<usize>, UStatusCode> {
+            self.inner.copy_payload_into(lease, dst)
+        }
+
+        fn release(&mut self, lease: RxLease) -> Result<ReleaseOutcome, LeaseError<RxLease>> {
+            self.inner.release(lease)
+        }
+    }
+
+    #[test]
+    fn receive_over_rx_hot_rejects_invalid_lease_evidence_extent_and_zero_base() {
+        // 1. extent == 0 (< initialized_len) fails `!evidence.is_valid()` and still releases lease.
+        let (bus1, route1) = seeded_loopback();
+        let mut bad_extent = CountingRx::new(InvalidEvidenceRx {
+            inner: bus1,
+            zero_extent: true,
+            zero_base: false,
+        });
+        let err_ext = match receive_over_rx_hot(&mut bad_extent, route1) {
+            Ok(_) => panic!("extent < initialized_len must fail closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err_ext.op, TraitOp::LeaseEvidence);
+        assert_eq!(err_ext.outcome, TraitRefusalOutcome::PostPollError);
+        assert_eq!(err_ext.status, UStatusCode::FAILED_PRECONDITION);
+        assert_eq!(bad_extent.counters().poll_hits, 1);
+        assert_eq!(bad_extent.counters().release_calls, 1);
+
+        // 2. payload_base == 0 for a non-empty payload fails closed and still releases lease.
+        let (bus2, route2) = seeded_loopback();
+        let mut bad_base = CountingRx::new(InvalidEvidenceRx {
+            inner: bus2,
+            zero_extent: false,
+            zero_base: true,
+        });
+        let err_base = match receive_over_rx_hot(&mut bad_base, route2) {
+            Ok(_) => panic!("zero payload_base on non-empty payload must fail closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err_base.op, TraitOp::LeaseEvidence);
+        assert_eq!(err_base.outcome, TraitRefusalOutcome::PostPollError);
+        assert_eq!(err_base.status, UStatusCode::FAILED_PRECONDITION);
+        assert_eq!(bad_base.counters().poll_hits, 1);
+        assert_eq!(bad_base.counters().release_calls, 1);
     }
 }

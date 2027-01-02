@@ -96,6 +96,20 @@ pub const NATIVE_COVERED_FLIP_VALUE_OFFSET: usize = 24;
 pub const NATIVE_COVERED_FLIP_WIRE_OFFSET: usize =
     FrameKind::Topic.header_size() + NATIVE_COVERED_FLIP_VALUE_OFFSET;
 
+const fn offset_is_covered(offset: usize) -> bool {
+    let mut i = 0;
+    while i < NATIVE_COVERED_SPANS.len() {
+        let span = NATIVE_COVERED_SPANS[i];
+        let start = span.offset as usize;
+        let end = start + (span.size as usize);
+        if offset >= start && offset < end {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 const _: () = {
     assert!(NATIVE_PLAIN_ENCODING.0 == 0);
     assert!(matches!(
@@ -111,6 +125,9 @@ const _: () = {
     assert!(NATIVE_VALUE_SIZE.is_multiple_of(NATIVE_VALUE_ALIGN));
     assert!(NATIVE_PROTECTED_OUTER_LEN == 64);
     assert!(NATIVE_TRUNCATED_PLAIN_LEN < NATIVE_VALUE_SIZE);
+    assert!(offset_is_covered(NATIVE_COVERED_FLIP_VALUE_OFFSET));
+    assert!(!offset_is_covered(NATIVE_PADDING_OFFSET_A));
+    assert!(!offset_is_covered(NATIVE_PADDING_OFFSET_B));
 };
 
 /// Default agreed [`WriterRequirement`] for native routes.
@@ -321,8 +338,16 @@ pub enum NativeAdmissionError {
     ExtentOrAbiMismatch(String),
     /// Derived Publish `DataId` disagreed with declared route `DataId`.
     DataIdMismatch,
-    /// Profile 1 multi-span CRC-64/XZ or protected identity check failed (`DATA_LOSS`).
+    /// Profile 1 multi-span CRC-64/XZ or framing integrity failure (`E2eError::Corrupt` / `DATA_LOSS`).
     InvalidE2eIntegrity(String),
+    /// Non-corrupt Profile 1 wire error carrying its canonical status code (`UndeclaredId`, `IdentityMismatch`, etc.).
+    E2eWireStatus(up_core::UStatusCode),
+    /// Non-wire `BorrowError` returned by `NativeLease::issue_protected`.
+    ProtectedBorrowRefused(String),
+    /// Post-verify `ProtectedLease` DataId or sequence stamp disagreed with expected envelope.
+    VerifiedEnvelopeMismatch,
+    /// Post-verify `ProtectedLease` span count disagreed with route covered spans.
+    VerifiedSpanCountMismatch { expected: usize, observed: usize },
     /// Replayed or zero sequence counter rejected by `ReplayWindow` or Profile 1.
     ReplayViolation,
     /// Unexpected internal native lease state invariant failure.
@@ -340,8 +365,22 @@ impl NativeAdmissionError {
             Self::ExtentOrAbiMismatch(_) => "extent_or_abi_mismatch",
             Self::DataIdMismatch => "data_id_mismatch",
             Self::InvalidE2eIntegrity(_) => "invalid_e2e_integrity",
+            Self::E2eWireStatus(_) => "e2e_wire_status",
+            Self::ProtectedBorrowRefused(_) => "protected_borrow_refused",
+            Self::VerifiedEnvelopeMismatch => "verified_envelope_mismatch",
+            Self::VerifiedSpanCountMismatch { .. } => "verified_span_count_mismatch",
             Self::ReplayViolation => "replay_violation",
             Self::LeaseInvariant(_) => "lease_invariant",
+        }
+    }
+
+    /// Worker refusal tag preserving raw status codes for non-`DATA_LOSS`
+    /// Profile 1 wire errors (`unexpected_status_<code>`, matching M03).
+    #[must_use]
+    pub fn refusal_tag(&self) -> String {
+        match self {
+            Self::E2eWireStatus(code) => format!("unexpected_status_{}", code.raw_code()),
+            other => other.tag().to_owned(),
         }
     }
 }
@@ -355,6 +394,19 @@ impl fmt::Display for NativeAdmissionError {
             Self::ExtentOrAbiMismatch(msg) => write!(f, "native extent/ABI mismatch: {msg}"),
             Self::DataIdMismatch => f.write_str("derived DataId mismatches route DataId"),
             Self::InvalidE2eIntegrity(msg) => write!(f, "native E2E integrity failed: {msg}"),
+            Self::E2eWireStatus(code) => {
+                write!(f, "native E2E wire verification refused: {code:?}")
+            }
+            Self::ProtectedBorrowRefused(msg) => {
+                write!(f, "native protected lease borrow refused: {msg}")
+            }
+            Self::VerifiedEnvelopeMismatch => {
+                f.write_str("verified ProtectedLease DataId or stamp mismatch")
+            }
+            Self::VerifiedSpanCountMismatch { expected, observed } => write!(
+                f,
+                "verified ProtectedLease span_count mismatch: expected {expected}, observed {observed}"
+            ),
             Self::ReplayViolation => f.write_str("native E2E replay violation"),
             Self::LeaseInvariant(msg) => write!(f, "native lease invariant failed: {msg}"),
         }
@@ -594,11 +646,12 @@ pub(crate) fn admit_native_protected_in_place(
     }
 
     let protected = NativeLease::issue_protected(admitted).map_err(|err| match err {
-        BorrowError::Wire(E2eError::CounterOutOfRange) => NativeAdmissionError::ReplayViolation,
-        BorrowError::Wire(e2e_err) => {
-            NativeAdmissionError::InvalidE2eIntegrity(e2e_err.to_string())
+        BorrowError::Wire(E2eError::Corrupt) => {
+            NativeAdmissionError::InvalidE2eIntegrity(E2eError::Corrupt.to_string())
         }
-        other => NativeAdmissionError::InvalidE2eIntegrity(other.to_string()),
+        BorrowError::Wire(E2eError::CounterOutOfRange) => NativeAdmissionError::ReplayViolation,
+        BorrowError::Wire(e2e_err) => NativeAdmissionError::E2eWireStatus(e2e_err.to_status_code()),
+        other => NativeAdmissionError::ProtectedBorrowRefused(other.to_string()),
     })?;
 
     if protected.owner() != ReturnStatus::Held {
@@ -612,15 +665,15 @@ pub(crate) fn admit_native_protected_in_place(
         || protected.stamp() != expected_stamp
     {
         let _ = protected.release(ReturnTiming::Immediate);
-        return Err(NativeAdmissionError::InvalidE2eIntegrity(
-            "verified ProtectedLease DataId or stamp mismatch".to_owned(),
-        ));
+        return Err(NativeAdmissionError::VerifiedEnvelopeMismatch);
     }
     if protected.span_count() != NATIVE_COVERED_SPANS.len() {
+        let observed = protected.span_count();
         let _ = protected.release(ReturnTiming::Immediate);
-        return Err(NativeAdmissionError::InvalidE2eIntegrity(
-            "verified ProtectedLease span_count disagrees with route spans".to_owned(),
-        ));
+        return Err(NativeAdmissionError::VerifiedSpanCountMismatch {
+            expected: NATIVE_COVERED_SPANS.len(),
+            observed,
+        });
     }
 
     if let Some(window) = replay_window
@@ -884,5 +937,242 @@ mod tests {
         );
         assert_eq!(window.high().get(), before_high);
         assert_eq!(window.seen_mask(), before_mask);
+    }
+
+    #[test]
+    fn native_protected_does_not_classify_non_corrupt_refusals_as_invalid_e2e_integrity() {
+        let topic = test_topic();
+        let route_cfg =
+            ProtectedRouteConfig::for_publish_topic(topic.clone(), NATIVE_E2E_PROFILE1_ENCODING)
+                .expect("route cfg");
+        let declared = [route_cfg.declared_data_id];
+        let wire = build_native_protected_wire(&declared).expect("protected wire");
+        let nonce = 0x0044_5566_7788_99BB_u64;
+        let created_ms = 1_798_851_970_454_u64;
+        let uuid = uuid_v7_at_ms(created_ms, nonce);
+        let expected_stamp = e2e_stamp_for_nonce(nonce).expect("expected stamp");
+        let other_stamp = e2e_stamp_for_nonce(nonce ^ 1).expect("other stamp");
+        let attrs = build_publish_attributes(uuid, &topic, NATIVE_E2E_PROFILE1_ENCODING, 5_000)
+            .expect("attrs");
+
+        // 0. Fault injector sanity: flip_covered_span mutates strictly the covered wire offset
+        //    and fails with InvalidE2eIntegrity.
+        let clean = seal_native_protected_frame(
+            &wire,
+            route_cfg.declared_data_id,
+            expected_stamp,
+            nonce,
+            false,
+            false,
+        )
+        .expect("seal clean");
+        let flipped = Aligned(
+            seal_native_protected_frame(
+                &wire,
+                route_cfg.declared_data_id,
+                expected_stamp,
+                nonce,
+                false,
+                true,
+            )
+            .expect("seal flipped"),
+        );
+        let diff_offsets: Vec<usize> = clean
+            .iter()
+            .zip(flipped.0.iter())
+            .enumerate()
+            .filter_map(|(idx, (a, b))| (a != b).then_some(idx))
+            .collect();
+        assert_eq!(diff_offsets, vec![NATIVE_COVERED_FLIP_WIRE_OFFSET]);
+        let flipped_ev = LeaseEvidence {
+            payload_base: flipped.0.as_ptr().addr(),
+            payload_align: 8,
+            extent: 64,
+            initialized_len: 64,
+            generation: 1,
+            access_class: LoanAccessClass::Held,
+        };
+        let flip_err = admit_native_protected_in_place(
+            &wire,
+            &route_cfg,
+            uuid,
+            expected_stamp,
+            None,
+            &attrs.as_attributes_ref(),
+            flipped_ev,
+            &flipped.0,
+            EpochMs::from_millis(created_ms),
+        )
+        .expect_err("covered bitflip must fail");
+        assert!(matches!(
+            flip_err,
+            NativeAdmissionError::InvalidE2eIntegrity(_)
+        ));
+        assert_eq!(flip_err.refusal_tag(), "invalid_e2e_integrity");
+
+        // 1. CRC-valid frame sealed with another stamp must NOT report InvalidE2eIntegrity.
+        let other_stamp_frame = Aligned(
+            seal_native_protected_frame(
+                &wire,
+                route_cfg.declared_data_id,
+                other_stamp,
+                nonce,
+                false,
+                false,
+            )
+            .expect("seal other stamp"),
+        );
+        let other_stamp_ev = LeaseEvidence {
+            payload_base: other_stamp_frame.0.as_ptr().addr(),
+            payload_align: 8,
+            extent: 64,
+            initialized_len: 64,
+            generation: 2,
+            access_class: LoanAccessClass::Held,
+        };
+        let stamp_err = admit_native_protected_in_place(
+            &wire,
+            &route_cfg,
+            uuid,
+            expected_stamp,
+            None,
+            &attrs.as_attributes_ref(),
+            other_stamp_ev,
+            &other_stamp_frame.0,
+            EpochMs::from_millis(created_ms),
+        )
+        .expect_err("other stamp must fail");
+        assert_eq!(stamp_err, NativeAdmissionError::VerifiedEnvelopeMismatch);
+        assert_ne!(stamp_err.refusal_tag(), "invalid_e2e_integrity");
+        assert_eq!(stamp_err.refusal_tag(), "verified_envelope_mismatch");
+
+        // 2. CRC-valid frame from an undeclared DataId must NOT report InvalidE2eIntegrity.
+        let undeclared_id = DataId::new(route_cfg.declared_data_id.raw ^ 0x0001_0000);
+        assert_ne!(undeclared_id, route_cfg.declared_data_id);
+        let undeclared_frame = Aligned(
+            seal_native_protected_frame(&wire, undeclared_id, expected_stamp, nonce, false, false)
+                .expect("seal undeclared data id"),
+        );
+        let undeclared_ev = LeaseEvidence {
+            payload_base: undeclared_frame.0.as_ptr().addr(),
+            payload_align: 8,
+            extent: 64,
+            initialized_len: 64,
+            generation: 3,
+            access_class: LoanAccessClass::Held,
+        };
+        let undeclared_err = admit_native_protected_in_place(
+            &wire,
+            &route_cfg,
+            uuid,
+            expected_stamp,
+            None,
+            &attrs.as_attributes_ref(),
+            undeclared_ev,
+            &undeclared_frame.0,
+            EpochMs::from_millis(created_ms),
+        )
+        .expect_err("undeclared DataId must fail");
+        assert_eq!(
+            undeclared_err,
+            NativeAdmissionError::E2eWireStatus(up_core::UStatusCode::PERMISSION_DENIED)
+        );
+        assert_ne!(undeclared_err.refusal_tag(), "invalid_e2e_integrity");
+        assert_eq!(
+            undeclared_err.refusal_tag(),
+            format!(
+                "unexpected_status_{}",
+                up_core::UStatusCode::PERMISSION_DENIED.raw_code()
+            )
+        );
+
+        // 3. CRC-valid frame from a declared-but-different DataId must NOT report InvalidE2eIntegrity.
+        let two_declared = [route_cfg.declared_data_id, undeclared_id];
+        let two_sender_wire =
+            build_native_protected_wire(&two_declared).expect("two sender protected wire");
+        let id_mismatch_err = admit_native_protected_in_place(
+            &two_sender_wire,
+            &route_cfg,
+            uuid,
+            expected_stamp,
+            None,
+            &attrs.as_attributes_ref(),
+            undeclared_ev,
+            &undeclared_frame.0,
+            EpochMs::from_millis(created_ms),
+        )
+        .expect_err("declared non-expected DataId must fail");
+        assert_eq!(
+            id_mismatch_err,
+            NativeAdmissionError::E2eWireStatus(up_core::UStatusCode::INVALID_ARGUMENT)
+        );
+        assert_ne!(id_mismatch_err.refusal_tag(), "invalid_e2e_integrity");
+        assert_eq!(
+            id_mismatch_err.refusal_tag(),
+            format!(
+                "unexpected_status_{}",
+                up_core::UStatusCode::INVALID_ARGUMENT.raw_code()
+            )
+        );
+
+        // 4. Two-span wire (omitting Span 2) must return VerifiedSpanCountMismatch, NOT InvalidE2eIntegrity.
+        let two_span_setup = WireSetup {
+            route: NativeProfile::Topic,
+            ceiling: ExtentCeiling::V1,
+            value_layout: LayoutEvidence {
+                value: native_value_layout().expect("layout"),
+                agreement: LayoutAgreement::Matching,
+                declaration: DeclarationCheck::Flattened,
+                spans: Some(&NATIVE_COVERED_SPANS[..2]),
+            },
+            encoding: EncodingEvidence {
+                encoding_id: NATIVE_E2E_PROFILE1_ENCODING.0,
+                registry: RegistryState::Registered(NATIVE_E2E_PROFILE1_ENCODING.0),
+            },
+            access: native_direct_access(),
+            writer: native_writer_requirement(),
+            declared_senders: &declared,
+        };
+        let two_span_wire = NativeWire::setup(&two_span_setup).expect("two-span wire");
+        let two_span_frame = Aligned(
+            seal_native_protected_frame(
+                &two_span_wire,
+                route_cfg.declared_data_id,
+                expected_stamp,
+                nonce,
+                false,
+                true,
+            )
+            .expect("seal two-span frame with uncovered span-2 flip"),
+        );
+        let two_span_ev = LeaseEvidence {
+            payload_base: two_span_frame.0.as_ptr().addr(),
+            payload_align: 8,
+            extent: 64,
+            initialized_len: 64,
+            generation: 4,
+            access_class: LoanAccessClass::Held,
+        };
+        let span_err = admit_native_protected_in_place(
+            &two_span_wire,
+            &route_cfg,
+            uuid,
+            expected_stamp,
+            None,
+            &attrs.as_attributes_ref(),
+            two_span_ev,
+            &two_span_frame.0,
+            EpochMs::from_millis(created_ms),
+        )
+        .expect_err("two-span wire must fail span count check");
+        assert_eq!(
+            span_err,
+            NativeAdmissionError::VerifiedSpanCountMismatch {
+                expected: NATIVE_COVERED_SPANS.len(),
+                observed: 2,
+            }
+        );
+        assert_ne!(span_err.refusal_tag(), "invalid_e2e_integrity");
+        assert_eq!(span_err.refusal_tag(), "verified_span_count_mismatch");
     }
 }

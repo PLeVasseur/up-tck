@@ -1428,7 +1428,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                     Err(NativeAdmissionError::ReplayViolation) => {
                         (0_u32, "replay_violation".to_owned())
                     }
-                    Err(other) => (0_u32, other.tag().to_owned()),
+                    Err(other) => (0_u32, other.refusal_tag()),
                     Ok(_) => (1_u32, "none".to_owned()),
                 };
                 emit_worker_report(&SafetyReceiverReport {
@@ -1463,7 +1463,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                     Err(NativeAdmissionError::InvalidE2eIntegrity(_)) => {
                         (0_u32, "invalid_e2e_integrity".to_owned())
                     }
-                    Err(other) => (0_u32, other.tag().to_owned()),
+                    Err(other) => (0_u32, other.refusal_tag()),
                     Ok(_) => (1_u32, "none".to_owned()),
                 };
                 emit_worker_report(&SafetyReceiverReport {

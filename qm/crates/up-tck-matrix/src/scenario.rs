@@ -425,10 +425,18 @@ impl ScenarioConfig {
                     }
                     uses_plain = true;
                 }
-                ScenarioFaultKind::ExpiredTtl => match fault.protection {
-                    ProtectionKind::Plain => uses_plain = true,
-                    ProtectionKind::E2eProfile1 => uses_e2e = true,
-                },
+                ScenarioFaultKind::ExpiredTtl => {
+                    if self.topology != TopologyKind::DirectTwoProcess
+                        || self.wire != WireKind::Native
+                        || fault.protection != ProtectionKind::Plain
+                    {
+                        return Err(
+                            "expired_ttl fault requires direct_two_process + native + plain"
+                                .to_owned(),
+                        );
+                    }
+                    uses_plain = true;
+                }
                 ScenarioFaultKind::CodecAbortAfterReserve => {
                     if self.topology != TopologyKind::DirectTwoProcess
                         || self.wire != WireKind::Protobuf
@@ -770,5 +778,14 @@ mod tests {
         let err_swapped = ScenarioConfig::parse_json(&swapped.to_string())
             .expect_err("swapped protection modes must be rejected");
         assert!(err_swapped.contains("M03 FAIL"));
+
+        // M01 declaring `expired_ttl` fault as `e2e_profile1` must be rejected before spawn.
+        let mut protected_ttl_m01: serde_json::Value =
+            serde_json::from_str(DIRECT_ICEORYX2_NATIVE_PLAIN_JSON).expect("m01");
+        protected_ttl_m01["route"]["protected_encoding_id"] = serde_json::json!("0xF001");
+        protected_ttl_m01["faults"][1]["protection"] = serde_json::json!("e2e_profile1");
+        let err_ttl = ScenarioConfig::parse_json(&protected_ttl_m01.to_string())
+            .expect_err("M01 protected expired_ttl must be rejected");
+        assert!(err_ttl.contains("expired_ttl fault requires"));
     }
 }

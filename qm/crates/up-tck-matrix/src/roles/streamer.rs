@@ -20,10 +20,10 @@ use serde::{Deserialize, Serialize};
 use up_core::frame::{AdmissionPath, TransportOrigin};
 use up_core::{Rx, Tx, UCode, UStatusCode, UUri};
 use up_streamer_core::{
-    CarrierLeg, CoverageChange, DriverError, ForwardDriver, ForwardStep, ForwardingBinding,
-    LoanAccess, MetadataEvidence, NativeIdentity, OverflowStrategy, PayloadPolicy, ProtectionClaim,
-    QueuePolicy, RetryCodes, RetryPolicy, RouteDescriptor, RouteLimits, RoutePath, StepFault,
-    UStreamerKernel, ValidatedStreamerConfig,
+    CarrierLeg, CoverageChange, DriverError, ForwardDriver, ForwardError, ForwardStep,
+    ForwardingBinding, LoanAccess, MetadataEvidence, NativeIdentity, OverflowStrategy,
+    PayloadPolicy, ProtectionClaim, QueuePolicy, RetryCodes, RetryPolicy, RouteDescriptor,
+    RouteLimits, RoutePath, StepFault, UStreamerKernel, ValidatedStreamerConfig,
 };
 
 use crate::instrumentation::{
@@ -806,6 +806,7 @@ pub(crate) fn run_safety_streamer(spec_json: &str) -> Result<(), String> {
             )?;
 
             let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), Some(cancel), timeout)?;
+            let expected_refusal = egress_tx.inner().refusal();
             let now_ms = current_epoch_ms()?.as_millis();
             let binding = make_binding(in_route, out_route);
             let mark = ingress_rx.drain_mark();
@@ -813,11 +814,61 @@ pub(crate) fn run_safety_streamer(spec_json: &str) -> Result<(), String> {
                 let mut driver = ForwardDriver::new(&mut kernel, &mut ingress_rx, &mut egress_tx);
                 driver.forward_one(binding, mark, Some(now_ms))
             };
-            let (forwarded, refusal) = match step_res {
-                Ok(ForwardStep::Discarded { .. }) => (0_u32, "egress_trait_refused".to_owned()),
-                Ok(ForwardStep::Forwarded { .. }) => (1_u32, "none".to_owned()),
-                Ok(other) => (0_u32, format!("unexpected_step_{other:?}")),
-                Err(err) => (0_u32, format!("driver_err_{err}")),
+            let observed_tx_refusal = egress_tx.last_refused();
+            let tx_counts_after = egress_tx.counters();
+            let (forwarded, refusal, refused_op, refused_status_code) = match step_res {
+                Ok(ForwardStep::Discarded {
+                    route,
+                    attempts,
+                    cause: ForwardError::Failed { status },
+                    ..
+                }) => {
+                    let observed_code = status.to_status_code();
+                    let observed_op = observed_tx_refusal.map(|(op, _)| op);
+                    let tx_observed_matching_reserve_refusal = observed_tx_refusal
+                        == Some((TraitOp::Reserve, observed_code))
+                        && tx_counts_after.reserve_attempts == 1
+                        && tx_counts_after.reserve_refusals == 1
+                        && tx_counts_after.reserve_calls == 0
+                        && tx_counts_after.slot_mut_calls == 0
+                        && tx_counts_after.commit_calls == 0
+                        && tx_counts_after.abort_calls == 0;
+                    let tag = if route == STREAMER_ROUTE_ID
+                        && attempts == 1
+                        && observed_code == expected_refusal
+                        && tx_observed_matching_reserve_refusal
+                    {
+                        "egress_trait_refused".to_owned()
+                    } else if observed_code != expected_refusal {
+                        format!("egress_discard_wrong_status_{}", observed_code.raw_code())
+                    } else if !tx_observed_matching_reserve_refusal {
+                        format!("egress_discard_wrong_op_{observed_op:?}")
+                    } else {
+                        format!("egress_discard_unexpected_route_{route}_attempts_{attempts}")
+                    };
+                    (0_u32, tag, observed_op, observed_code.raw_code())
+                }
+                Ok(ForwardStep::Discarded {
+                    attempts, cause, ..
+                }) => (
+                    0_u32,
+                    format!("egress_discard_non_failed_cause_{cause}_attempts_{attempts}"),
+                    observed_tx_refusal.map(|(op, _)| op),
+                    observed_tx_refusal.map_or(0_i32, |(_, code)| code.raw_code()),
+                ),
+                Ok(ForwardStep::Forwarded { .. }) => (1_u32, "none".to_owned(), None, 0_i32),
+                Ok(other) => (
+                    0_u32,
+                    format!("unexpected_step_{other:?}"),
+                    observed_tx_refusal.map(|(op, _)| op),
+                    observed_tx_refusal.map_or(0_i32, |(_, code)| code.raw_code()),
+                ),
+                Err(err) => (
+                    0_u32,
+                    format!("driver_err_{err}"),
+                    observed_tx_refusal.map(|(op, _)| op),
+                    observed_tx_refusal.map_or(0_i32, |(_, code)| code.raw_code()),
+                ),
             };
 
             write_ready_file_atomic(Path::new(&spec.forwarded_file), &format!("pid={pid}\n"))?;
@@ -846,8 +897,9 @@ pub(crate) fn run_safety_streamer(spec_json: &str) -> Result<(), String> {
                 hot_alloc_calls: 0,
                 cold_alloc_calls: cold1.alloc_calls.saturating_add(cold2.alloc_calls),
                 refusal,
-                expected_refusal_status_code: injected_status.raw_code(),
-                refused_status_code: injected_status.raw_code(),
+                refused_op,
+                expected_refusal_status_code: expected_refusal.raw_code(),
+                refused_status_code,
                 ..Default::default()
             })?;
             drop(egress_tx);

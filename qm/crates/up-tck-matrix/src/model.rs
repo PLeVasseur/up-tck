@@ -382,10 +382,19 @@ impl SubcaseProtection {
     }
 }
 
-/// Exact shipping `up_core::Rx` trait operation where a receive path failed or refused.
+/// Exact shipping `up_core::{Tx, Rx}` trait operation where a data-plane path
+/// failed or refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TraitOp {
+    /// `Tx::reserve`.
+    Reserve,
+    /// `Tx::slot_mut`.
+    SlotMut,
+    /// `Tx::commit`.
+    Commit,
+    /// `Tx::abort`.
+    Abort,
     /// `Rx::prepare_rx`.
     PrepareRx,
     /// `Rx::drain_profile` (pre-poll).
@@ -415,6 +424,10 @@ impl TraitOp {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Reserve => "Tx::reserve",
+            Self::SlotMut => "Tx::slot_mut",
+            Self::Commit => "Tx::commit",
+            Self::Abort => "Tx::abort",
             Self::PrepareRx => "Rx::prepare_rx",
             Self::DrainProfile => "Rx::drain_profile",
             Self::DrainMark => "Rx::drain_mark",
@@ -591,6 +604,10 @@ pub struct HopInstrumentation {
     pub rx_payload_borrow_calls: u32,
     /// Observed successful `up_core::Rx::copy_payload_into` API copy-out calls.
     pub rx_copy_payload_into_calls: u32,
+    /// Observed successful `up_core::Rx::lease_evidence` calls returning `LoanAccessClass::Held`.
+    pub rx_held_evidence_calls: u32,
+    /// Observed successful `up_core::Rx::lease_evidence` calls returning `LoanAccessClass::SourceAccess`.
+    pub rx_source_access_evidence_calls: u32,
     /// Observed successful `up_core::Rx::release` calls.
     pub rx_release_calls: u32,
     /// Rust `GlobalAlloc` calls observed strictly inside the connected `Tx` hot window.
@@ -860,6 +877,12 @@ pub enum FailReason {
         hop_id: String,
         detail: String,
     },
+    /// Observed runtime `LeaseEvidence::access_class` disagreed with the hop's expected loan class.
+    LoanAccessClassMismatch {
+        subcase_id: String,
+        hop_id: String,
+        detail: String,
+    },
     /// Measured API-level pass count exceeded the subcase's budget.
     ApiPassBudgetExceeded {
         subcase_id: String,
@@ -1079,6 +1102,14 @@ impl fmt::Display for FailReason {
             } => write!(
                 f,
                 "Held pointer identity check failed in '{subcase_id}' hop '{hop_id}': {detail}"
+            ),
+            Self::LoanAccessClassMismatch {
+                subcase_id,
+                hop_id,
+                detail,
+            } => write!(
+                f,
+                "LoanAccessClass check failed in '{subcase_id}' hop '{hop_id}': {detail}"
             ),
             Self::ApiPassBudgetExceeded {
                 subcase_id,
