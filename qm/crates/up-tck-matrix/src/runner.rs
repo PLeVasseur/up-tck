@@ -410,6 +410,8 @@ fn failed_subcase(id: &str) -> SubcaseObservation {
         expected_payload_bytes: Vec::new(),
         deliveries: Vec::new(),
         hop_instrumentation: Vec::new(),
+        frame_observations: Vec::new(),
+        qm_restart: None,
         observed_egress_bytes: 0,
         observed_encoding_id: None,
         expected_data_id: None,
@@ -430,6 +432,8 @@ fn failed_fault(fault: FaultInjectionKind, err: String) -> FaultCheckEvidence {
         abort_scrub: None,
         trait_path_refusal: None,
         replay_window: None,
+        replay_restart: None,
+        wrong_data_id: None,
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,
@@ -842,6 +846,8 @@ fn run_direct_subcase(
                     expected_payload_bytes: expected,
                     deliveries: Vec::new(),
                     hop_instrumentation,
+                    frame_observations: Vec::new(),
+                    qm_restart: None,
                     observed_egress_bytes: 0,
                     observed_encoding_id: ex.rx.encoding,
                     expected_data_id: ex.expected_data_id,
@@ -879,6 +885,8 @@ fn run_direct_subcase(
                     observed_payload_bytes: decode_hex(&ex.rx.inner_hex)?,
                 }],
                 hop_instrumentation,
+                frame_observations: Vec::new(),
+                qm_restart: None,
                 observed_egress_bytes: expected.len(),
                 observed_encoding_id: ex.rx.encoding,
                 expected_data_id: ex.expected_data_id,
@@ -914,6 +922,8 @@ fn run_direct_subcase(
                     expected_payload_bytes: expected,
                     deliveries: Vec::new(),
                     hop_instrumentation,
+                    frame_observations: Vec::new(),
+                    qm_restart: None,
                     observed_egress_bytes: 0,
                     observed_encoding_id: ex.rx.encoding,
                     expected_data_id: None,
@@ -958,6 +968,8 @@ fn run_direct_subcase(
                     observed_payload_bytes: decode_hex(&ex.rx.inner_hex)?,
                 }],
                 hop_instrumentation,
+                frame_observations: Vec::new(),
+                qm_restart: None,
                 observed_egress_bytes: expected.len(),
                 observed_encoding_id: ex.rx.encoding,
                 expected_data_id: None,
@@ -994,6 +1006,8 @@ fn run_direct_subcase(
                     expected_payload_bytes: expected,
                     deliveries: Vec::new(),
                     hop_instrumentation,
+                    frame_observations: Vec::new(),
+                    qm_restart: None,
                     observed_egress_bytes: 0,
                     observed_encoding_id: ex.rx.encoding,
                     expected_data_id: ex.expected_data_id,
@@ -1037,6 +1051,8 @@ fn run_direct_subcase(
                     observed_payload_bytes: decode_hex(&ex.rx.inner_hex)?,
                 }],
                 hop_instrumentation,
+                frame_observations: Vec::new(),
+                qm_restart: None,
                 observed_egress_bytes: expected_wire_len,
                 observed_encoding_id: ex.rx.encoding,
                 expected_data_id: ex.expected_data_id,
@@ -1353,6 +1369,8 @@ fn run_streamer_subcase(
             observed_payload_bytes: decode_hex(&ex.rx.inner_hex)?,
         }],
         hop_instrumentation: vec![ingress_hop, egress_hop],
+        frame_observations: Vec::new(),
+        qm_restart: None,
         observed_egress_bytes: expected_wire_len,
         observed_encoding_id: ex.rx.encoding,
         expected_data_id: Some(ex.expected_data_id),
@@ -1846,6 +1864,8 @@ fn run_black_channel_subcase(
             expected_payload_bytes: expected,
             deliveries: Vec::new(),
             hop_instrumentation: vec![ingress_hop, egress_hop],
+            frame_observations: Vec::new(),
+            qm_restart: None,
             observed_egress_bytes: 0,
             observed_encoding_id: ex.rx.encoding,
             expected_data_id: Some(ex.expected_data_id),
@@ -1868,6 +1888,14 @@ fn run_black_channel_subcase(
             .prepare_rx_source_access_calls
             == 0
         || ex.ingress.ingress_rx_counters.prepare_rx_held_calls != 0
+        || ex.ingress.ingress_rx_counters.copy_payload_into_calls != 1
+        || ex.ingress.ingress_rx_counters.payload_borrow_calls != 0
+        || ex
+            .ingress
+            .ingress_rx_counters
+            .lease_evidence_source_access_calls
+            == 0
+        || ex.ingress.ingress_rx_counters.lease_evidence_held_calls != 0
         || ex.egress.forwarded != 1
         || ex.egress.processed != 1
         || ex.egress.inbox_received != 1
@@ -1877,6 +1905,10 @@ fn run_black_channel_subcase(
         || !ex.egress.kernel_slots_clean
         || ex.rx.delivered != 1
         || ex.rx.refusal != "none"
+        || ex.rx.rx_counters.copy_payload_into_calls != 0
+        || ex.rx.rx_counters.payload_borrow_calls != 1
+        || ex.rx.rx_counters.lease_evidence_held_calls == 0
+        || ex.rx.rx_counters.lease_evidence_source_access_calls != 0
         || ex.tx.encoding != ex.encoding_id
         || ex.rx.encoding != Some(ex.encoding_id)
         || ex.tx.data_id != Some(ex.expected_data_id)
@@ -1955,6 +1987,8 @@ fn run_black_channel_subcase(
             observed_payload_bytes: decode_hex(&ex.rx.inner_hex)?,
         }],
         hop_instrumentation: vec![ingress_hop, egress_hop],
+        frame_observations: Vec::new(),
+        qm_restart: None,
         observed_egress_bytes: expected_wire_len,
         observed_encoding_id: ex.rx.encoding,
         expected_data_id: Some(ex.expected_data_id),
@@ -2236,6 +2270,8 @@ fn run_black_channel_fault(
                 abort_scrub: None,
                 trait_path_refusal: None,
                 replay_window: None,
+                replay_restart: None,
+                wrong_data_id: None,
                 cancel_recovery: None,
                 key_mutation: None,
                 bit_flip: Some(BitFlipEvidence {
@@ -2405,6 +2441,8 @@ fn run_black_channel_fault(
                 abort_scrub: None,
                 trait_path_refusal: None,
                 replay_window: None,
+                replay_restart: None,
+                wrong_data_id: None,
                 cancel_recovery: None,
                 key_mutation: key_evidence,
                 bit_flip: None,
@@ -2490,6 +2528,8 @@ fn run_black_channel_fault(
                 abort_scrub: None,
                 trait_path_refusal: None,
                 replay_window: None,
+                replay_restart: None,
+                wrong_data_id: None,
                 cancel_recovery: None,
                 key_mutation: None,
                 bit_flip: None,
@@ -2571,6 +2611,8 @@ fn run_black_channel_fault(
                 abort_scrub: None,
                 trait_path_refusal: None,
                 replay_window: None,
+                replay_restart: None,
+                wrong_data_id: None,
                 cancel_recovery: None,
                 key_mutation: None,
                 bit_flip: None,
@@ -2704,6 +2746,8 @@ fn run_black_channel_fault(
                 abort_scrub: None,
                 trait_path_refusal: None,
                 replay_window: None,
+                replay_restart: None,
+                wrong_data_id: None,
                 cancel_recovery: Some(CancelRecoveryEvidence {
                     uncertain_exposure: observed_uncertain,
                     cancelled_frame_attempts: ex.ingress.cancelled_frame_attempts,
@@ -2880,6 +2924,8 @@ fn run_black_channel_fault(
                 abort_scrub: None,
                 trait_path_refusal: None,
                 replay_window: None,
+                replay_restart: None,
+                wrong_data_id: None,
                 cancel_recovery: Some(CancelRecoveryEvidence {
                     uncertain_exposure: observed_uncertain,
                     cancelled_frame_attempts: ex.ingress.cancelled_frame_attempts,
@@ -2982,6 +3028,8 @@ fn run_black_channel_fault(
                 abort_scrub: None,
                 trait_path_refusal: None,
                 replay_window: None,
+                replay_restart: None,
+                wrong_data_id: None,
                 cancel_recovery: None,
                 key_mutation: None,
                 bit_flip: None,
@@ -3085,6 +3133,8 @@ fn run_black_channel_fault(
                 abort_scrub: None,
                 trait_path_refusal,
                 replay_window: None,
+                replay_restart: None,
+                wrong_data_id: None,
                 cancel_recovery: None,
                 key_mutation: None,
                 bit_flip: None,
@@ -3199,6 +3249,8 @@ fn run_direct_abort_fault(
         }),
         trait_path_refusal: None,
         replay_window: None,
+        replay_restart: None,
+        wrong_data_id: None,
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,
@@ -3273,6 +3325,8 @@ fn run_direct_bitflip_fault(
                 abort_scrub: None,
                 trait_path_refusal: None,
                 replay_window: None,
+                replay_restart: None,
+                wrong_data_id: None,
                 cancel_recovery: None,
                 key_mutation: None,
                 bit_flip: Some(BitFlipEvidence {
@@ -3353,6 +3407,8 @@ fn run_direct_bitflip_fault(
                 abort_scrub: None,
                 trait_path_refusal: None,
                 replay_window: None,
+                replay_restart: None,
+                wrong_data_id: None,
                 cancel_recovery: None,
                 key_mutation: None,
                 bit_flip: None,
@@ -3394,6 +3450,8 @@ fn run_direct_native_extent_fault(
         abort_scrub: None,
         trait_path_refusal: None,
         replay_window: None,
+        replay_restart: None,
+        wrong_data_id: None,
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,
@@ -3433,6 +3491,8 @@ fn run_direct_native_expired_ttl_fault(
         abort_scrub: None,
         trait_path_refusal: None,
         replay_window: None,
+        replay_restart: None,
+        wrong_data_id: None,
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,
@@ -3472,6 +3532,8 @@ fn run_direct_native_replay_fault(
         abort_scrub: None,
         trait_path_refusal: None,
         replay_window: ex.rx.replay_window,
+        replay_restart: None,
+        wrong_data_id: None,
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,
@@ -3624,6 +3686,8 @@ fn run_direct_trait_refusal_fault(
         abort_scrub: None,
         trait_path_refusal,
         replay_window: None,
+        replay_restart: None,
+        wrong_data_id: None,
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,
@@ -3767,6 +3831,8 @@ fn run_streamer_midcopy_mutation_fault(
         abort_scrub: None,
         trait_path_refusal: None,
         replay_window: None,
+        replay_restart: None,
+        wrong_data_id: None,
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,
@@ -3858,6 +3924,8 @@ fn run_streamer_trait_refusal_fault(
         abort_scrub: None,
         trait_path_refusal,
         replay_window: None,
+        replay_restart: None,
+        wrong_data_id: None,
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,

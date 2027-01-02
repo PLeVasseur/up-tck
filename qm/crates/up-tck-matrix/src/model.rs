@@ -830,6 +830,113 @@ pub struct MidCopySourceMutationEvidence {
     pub observed_outer_metadata_bytes: Vec<u8>,
 }
 
+/// Observed per-frame delivery, per-hop API-level / `GlobalAlloc` /
+/// pointer-identity instrumentation, and optional Black-Channel wire and outer
+/// `UAttributes` metadata evidence for one transmitted frame inside a
+/// multi-frame positive subcase (`M09`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameObservation {
+    /// Reference plaintext payload bytes transmitted for this frame.
+    pub expected_payload_bytes: Vec<u8>,
+    /// Concrete receiver-side deliveries observed for this frame.
+    pub deliveries: Vec<DeliveryObservation>,
+    /// Observed per-hop instrumentation strictly for this frame (`required_hops` entries).
+    pub hop_instrumentation: Vec<HopInstrumentation>,
+    /// Observed Black-Channel egress/ingress frame and outer metadata bytes for this frame.
+    pub black_channel_frames: Option<BlackChannelFrameEvidence>,
+}
+
+/// Observed QM streamer worker restart and persistent safety-receiver replay
+/// window progression evidence across a Black-Channel restart (`M09`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QmRestartEvidence {
+    /// Persistent safety-receiver OS PID that stays live across QM restart.
+    pub persistent_receiver_pid: u32,
+    /// Persistent safety-sender OS PID that stays live across QM restart.
+    pub persistent_sender_pid: u32,
+    /// Pre-restart `qm-streamer-ingress` worker OS PID.
+    pub pre_restart_ingress_pid: u32,
+    /// Pre-restart `qm-streamer-egress` worker OS PID.
+    pub pre_restart_egress_pid: u32,
+    /// Replacement post-restart `qm-streamer-ingress` worker OS PID (`!= pre_restart_ingress_pid`).
+    pub post_restart_ingress_pid: u32,
+    /// Replacement post-restart `qm-streamer-egress` worker OS PID (`!= pre_restart_egress_pid`).
+    pub post_restart_egress_pid: u32,
+    /// Whether both pre-restart QM streamer workers retired and exited with status 0 before replacement spawn.
+    pub pre_restart_workers_exited_cleanly: bool,
+    /// Persistent receiver `ReplayWindow::floor()` after pre-restart admission.
+    pub pre_restart_window_floor: u64,
+    /// Persistent receiver `ReplayWindow::high()` after pre-restart admission.
+    pub pre_restart_window_high: u64,
+    /// Persistent receiver `ReplayWindow::floor()` after post-restart judgment (must equal `pre_restart_window_floor`).
+    pub post_restart_window_floor: u64,
+    /// Persistent receiver `ReplayWindow::high()` after post-restart judgment.
+    pub post_restart_window_high: u64,
+}
+
+/// Observed post-restart `Replay` fault evidence across a restarted QM
+/// Black-Channel chain (`M09`), proving the replayed frame was valid and
+/// unexpired at judgment time, traversed restarted QM workers with strictly
+/// distinct new PIDs, left the seeded replay window unchanged, and allowed a
+/// subsequent valid follow-up frame to advance the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayRestartEvidence {
+    /// Verified QM restart PID and persistent window-floor evidence.
+    pub qm_restart: QmRestartEvidence,
+    /// UUIDv7 creation timestamp (ms) of the replayed frame.
+    pub replayed_frame_created_ms: u64,
+    /// TTL (ms) declared on the replayed frame.
+    pub replayed_frame_ttl_ms: u32,
+    /// Wall-clock timestamp (ms) when the persistent safety receiver judged replay (`<= created_ms + ttl_ms`).
+    pub receiver_judged_at_ms: u64,
+    /// Wire frame bytes observed at the persistent safety receiver (`== pre_fault_e2e.frame_bytes`).
+    pub observed_receiver_frame_bytes: Vec<u8>,
+    /// Outer `UAttributes` metadata bytes observed at the persistent safety receiver (`== pre_fault_e2e.outer_metadata_bytes`).
+    pub observed_outer_metadata_bytes: Vec<u8>,
+    /// Whether a subsequent valid follow-up frame advanced the seeded replay window after replay refusal.
+    pub followup_valid_admitted: bool,
+    /// Persistent receiver `ReplayWindow::high()` after the valid follow-up frame was admitted.
+    pub followup_after_high_water: u64,
+}
+
+/// Observed `WrongDataId` fault evidence (`M09`), proving a frame validly sealed
+/// under an unexpected `DataId` (with valid CRC-64/XZ, valid extent, unexpired
+/// TTL, and canonical outer `UAttributes` naming the legitimate route) was
+/// refused specifically as `WrongDataId` with zero deliveries and an unchanged
+/// seeded replay window, followed by clean admission of a valid frame at the
+/// same sequence counter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrongDataIdEvidence {
+    /// Verified QM restart PID and persistent window-floor evidence when executed across QM restart.
+    pub qm_restart: Option<QmRestartEvidence>,
+    /// Legitimate E2E Profile 1 `DataId` derived from the configured Publish route.
+    pub expected_data_id: u32,
+    /// Distinct wrong E2E Profile 1 `DataId` used to seal the faulted frame (`!= expected_data_id`).
+    pub wrong_data_id: u32,
+    /// 48-bit E2E Profile 1 sender sequence counter sealed into the wrong-Data-ID frame (`>= 1`).
+    pub expected_sender_counter: u64,
+    /// Plaintext inner payload bytes sealed inside the wrong-Data-ID frame.
+    pub expected_payload_bytes: Vec<u8>,
+    /// Complete wire frame bytes committed by the sender (validly sealed under `wrong_data_id`).
+    pub frame_bytes: Vec<u8>,
+    /// Wire frame bytes observed at the safety receiver (`== frame_bytes`).
+    pub observed_receiver_frame_bytes: Vec<u8>,
+    /// Canonical outer Publish `UAttributes` metadata bytes committed by the sender.
+    pub outer_metadata_bytes: Vec<u8>,
+    /// Outer `UAttributes` metadata bytes observed at the safety receiver (`== outer_metadata_bytes`).
+    pub observed_outer_metadata_bytes: Vec<u8>,
+    /// UUIDv7 creation timestamp (ms) of the wrong-Data-ID frame.
+    pub frame_created_ms: u64,
+    /// TTL (ms) declared on the wrong-Data-ID frame.
+    pub frame_ttl_ms: u32,
+    /// Wall-clock timestamp (ms) when the safety receiver judged the wrong-Data-ID frame (`<= created_ms + ttl_ms`).
+    pub receiver_judged_at_ms: u64,
+    /// Whether a subsequent valid follow-up frame carrying `expected_data_id` at `expected_sender_counter` was admitted.
+    pub followup_valid_admitted: bool,
+    /// Persistent receiver `ReplayWindow::high()` after admitting the valid follow-up frame.
+    pub followup_after_high_water: u64,
+}
+
 /// Raw observed evidence and API-level / `GlobalAlloc` instrumentation for one
 /// named subcase (no self-reported pass boolean).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -843,8 +950,14 @@ pub struct SubcaseObservation {
     /// Concrete receiver-side deliveries observed.
     pub deliveries: Vec<DeliveryObservation>,
     /// Observed trait-path, API-level pass, pointer-identity, and allocator
-    /// instrumentation per transport/SHM hop.
+    /// instrumentation per transport/SHM hop (used on single-frame subcases).
     pub hop_instrumentation: Vec<HopInstrumentation>,
+    /// Per-frame observed deliveries, per-hop instrumentation, and Black-Channel
+    /// frame evidence required whenever `observed_sent > 1` so copy-out budgets
+    /// and custody counts are scored strictly per frame and per hop.
+    pub frame_observations: Vec<FrameObservation>,
+    /// Observed QM worker restart and persistent replay-window progression evidence (`M09`).
+    pub qm_restart: Option<QmRestartEvidence>,
     /// Raw egress bytes observed on the protected leg (enforced `== 0` on zero-egress refusals).
     pub observed_egress_bytes: usize,
     /// Observed wire `payloadEncodingId` admitted at the receiver on positive subcases.
@@ -885,9 +998,18 @@ pub struct FaultCheckEvidence {
     /// Required for `FaultInjectionKind::TraitPathRefusal`: proof that inherent
     /// port readiness worked while the SDK trait call refused.
     pub trait_path_refusal: Option<TraitPathRefusalEvidence>,
-    /// Required for `FaultInjectionKind::Replay`: before/after replay-window
-    /// snapshot proving the rejected duplicate did not mutate replay state.
+    /// Required for `FaultInjectionKind::Replay` (and `M09` `WrongDataId`):
+    /// before/after replay-window snapshot proving the rejected frame did not
+    /// mutate replay state.
     pub replay_window: Option<ReplayWindowSnapshot>,
+    /// Required for `M09` cross-restart `FaultInjectionKind::Replay`: verified
+    /// QM restart PIDs, unexpired TTL proof, wire/metadata preservation, and
+    /// post-refusal follow-up proof.
+    pub replay_restart: Option<ReplayRestartEvidence>,
+    /// Required for `M09` `FaultInjectionKind::WrongDataId`: validly sealed
+    /// wrong-Data-ID frame verification, unexpired TTL proof, unchanged seeded
+    /// replay window, and follow-up admission proof.
+    pub wrong_data_id: Option<WrongDataIdEvidence>,
     /// Required for `FaultInjectionKind::CancelBeforeExposure` and
     /// `FaultInjectionKind::CancelAfterExposure`: settlement and slot-recovery evidence.
     pub cancel_recovery: Option<CancelRecoveryEvidence>,
@@ -898,9 +1020,9 @@ pub struct FaultCheckEvidence {
     /// E2E Profile 1 verification, post-flip length/1-bit XOR/CRC-failure
     /// verification, and unchanged canonical outer metadata evidence.
     pub bit_flip: Option<BitFlipEvidence>,
-    /// Required for non-`BitFlip` Black-Channel `M08` faults: pre-fault E2E
-    /// Profile 1 frame and outer metadata evidence proving the baseline frame
-    /// was valid before the single intended fault took effect.
+    /// Required for non-`BitFlip` Black-Channel faults (`M08`, `M09` `Replay`):
+    /// pre-fault E2E Profile 1 frame and outer metadata evidence proving the
+    /// baseline frame was valid before the single intended fault took effect.
     pub pre_fault_e2e: Option<PreFaultE2eFrameEvidence>,
     /// Required for `FaultInjectionKind::MidCopySourceMutation` (`M06`): pre-
     /// and post-mutation `/dev/shm` source-frame verification evidence.
@@ -1083,6 +1205,17 @@ pub enum FailReason {
         subcase_id: String,
         observed_bytes: usize,
     },
+    /// Multi-frame subcase omitted per-frame observations or reported a frame count
+    /// disagreeing with `observed_sent`.
+    PerFrameObservationMismatch {
+        subcase_id: String,
+        expected_frames: u32,
+        observed_frames: usize,
+    },
+    /// QM worker restart subcase violated distinct pre/post worker PIDs, clean
+    /// pre-restart worker exit, persistent safety receiver identity, or replay-window
+    /// survival across restart (`M09`).
+    QmRestartInvariantViolated { subcase_id: String, detail: String },
     /// Negative drop/refusal subcase delivered one or more messages.
     UnexpectedDelivery {
         subcase_id: String,
@@ -1331,6 +1464,18 @@ impl fmt::Display for FailReason {
             } => write!(
                 f,
                 "refusal violated in '{subcase_id}': observed {observed_bytes} egress bytes (expected 0)"
+            ),
+            Self::PerFrameObservationMismatch {
+                subcase_id,
+                expected_frames,
+                observed_frames,
+            } => write!(
+                f,
+                "per-frame observation count mismatch in '{subcase_id}': expected {expected_frames} frame record(s), observed {observed_frames}"
+            ),
+            Self::QmRestartInvariantViolated { subcase_id, detail } => write!(
+                f,
+                "QM restart invariant violated in '{subcase_id}': {detail}"
             ),
             Self::UnexpectedDelivery {
                 subcase_id,

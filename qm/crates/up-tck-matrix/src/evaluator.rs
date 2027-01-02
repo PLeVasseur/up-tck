@@ -15,17 +15,18 @@ use up_core::frame::LoanAccessClass;
 use up_core::wire::WireCodec;
 use up_core::{EncodingId, UAttributes, UMessageType, UStatusCode};
 use up_transport_zenoh::build_publish_key_expr;
-use up_wire_e2e::{DataId, E2eError, E2eProfile1, FrameKind};
+use up_wire_e2e::{DataId, E2eError, E2eProfile1, FrameKind, SequenceStamp};
 use up_wire_protobuf_core::ProtobufAttributesCodec;
 
 use crate::capability::{evaluate_capability_conformance, summarize_capabilities};
 use crate::catalog::matrix_catalog;
 use crate::model::{
-    ApiPassExpectation, BoardSummary, CapabilityConformanceRow, FailReason, FaultEgressRule,
-    FaultInjectionKind, HopInstrumentation, MatrixRowResult, MatrixRowSpec,
-    PreFaultE2eFrameEvidence, ProbeEvidence, ProbeOutcome, RefusalEgressRule, ReplayWindowRule,
-    RequiredFaultSpec, RowCategory, RowStatus, SubcaseKind, SubcaseObservation, SubcaseProtection,
-    SubcaseSpec, TraitOp, TraitRefusalOutcome, VerificationStatus, VerificationTool,
+    ApiPassExpectation, BlackChannelFrameEvidence, BoardSummary, CapabilityConformanceRow,
+    FailReason, FaultEgressRule, FaultInjectionKind, HopInstrumentation, MatrixRowResult,
+    MatrixRowSpec, PreFaultE2eFrameEvidence, ProbeEvidence, ProbeOutcome, QmRestartEvidence,
+    RefusalEgressRule, ReplayWindowRule, RequiredFaultSpec, RowCategory, RowStatus, SubcaseKind,
+    SubcaseObservation, SubcaseProtection, SubcaseSpec, TraitOp, TraitRefusalOutcome,
+    VerificationStatus, VerificationTool,
 };
 use crate::wires::e2e::derive_publish_data_id;
 use crate::wires::native::{
@@ -275,7 +276,7 @@ fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
     let mut totals = SubcaseScoreTotals::default();
     for req in spec.required_subcases {
         let obs = observed_subcases[req.id];
-        match score_subcase(*req, obs) {
+        match score_subcase(spec.id, spec.category, *req, obs) {
             Ok(sub_totals) => {
                 totals.max_hot_alloc_calls = totals
                     .max_hot_alloc_calls
@@ -332,8 +333,13 @@ fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
 
     for check in &ev.planted_fault_checks {
         let req = expected_faults[&check.fault];
-        if let Err(reason) = score_fault_check(spec.category, spec.api_pass_expectation, req, check)
-        {
+        if let Err(reason) = score_fault_check(
+            spec.id,
+            spec.category,
+            spec.api_pass_expectation,
+            req,
+            check,
+        ) {
             return fail(reason);
         }
     }
@@ -353,6 +359,7 @@ fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
 }
 
 fn score_fault_check(
+    row_id: &str,
     row_category: RowCategory,
     row_expectation: ApiPassExpectation,
     req: RequiredFaultSpec,
@@ -542,7 +549,8 @@ fn score_fault_check(
     let require_pre_fault_e2e = row_category == RowCategory::CrossDomainBlackChannel
         && matches!(
             req.fault,
-            FaultInjectionKind::KeyMutation
+            FaultInjectionKind::Replay
+                | FaultInjectionKind::KeyMutation
                 | FaultInjectionKind::UnknownMetadata
                 | FaultInjectionKind::WithheldRelease
                 | FaultInjectionKind::CancelBeforeExposure
@@ -1299,8 +1307,440 @@ fn score_fault_check(
                 ),
             });
         }
+        if row_category == RowCategory::CrossDomainBlackChannel || check.replay_restart.is_some() {
+            let Some(rr) = check.replay_restart.as_ref() else {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "missing replay_restart evidence for Black-Channel Replay fault on {row_id} ({})",
+                        check.detail
+                    ),
+                });
+            };
+            validate_qm_restart_pids(&rr.qm_restart).map_err(|detail| {
+                FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "replay_restart QM restart check failed: {detail} ({})",
+                        check.detail
+                    ),
+                }
+            })?;
+            if rr.qm_restart.post_restart_window_floor != rr.qm_restart.pre_restart_window_floor
+                || rr.qm_restart.pre_restart_window_high != snap.before_high_water
+                || rr.qm_restart.post_restart_window_high != snap.after_high_water
+            {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "replay_restart persistent window mismatch: pre=({},{}) post=({},{}) snap=({},{}) ({})",
+                        rr.qm_restart.pre_restart_window_floor,
+                        rr.qm_restart.pre_restart_window_high,
+                        rr.qm_restart.post_restart_window_floor,
+                        rr.qm_restart.post_restart_window_high,
+                        snap.before_high_water,
+                        snap.after_high_water,
+                        check.detail
+                    ),
+                });
+            }
+            let Some(pre) = check.pre_fault_e2e.as_ref() else {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "missing pre_fault_e2e for replay_restart ({})",
+                        check.detail
+                    ),
+                });
+            };
+            let Some(pre_meta) = pre_fault_meta.as_ref() else {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "missing verified pre-fault metadata for replay_restart ({})",
+                        check.detail
+                    ),
+                });
+            };
+            let pre_attrs = pre_meta.as_attributes_ref();
+            let created_ms = pre_attrs.id.map_or(0, |id| id.timestamp_ms());
+            if rr.replayed_frame_ttl_ms == 0
+                || rr.replayed_frame_created_ms != created_ms
+                || rr.replayed_frame_ttl_ms != pre_attrs.ttl
+                || rr.receiver_judged_at_ms < rr.replayed_frame_created_ms
+                || rr.receiver_judged_at_ms
+                    > rr.replayed_frame_created_ms
+                        .saturating_add(u64::from(rr.replayed_frame_ttl_ms))
+            {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "replay_restart frame expired or TTL mismatch at judgment time: created={} (meta={}), ttl={} (meta={}), judged_at={} ({})",
+                        rr.replayed_frame_created_ms,
+                        created_ms,
+                        rr.replayed_frame_ttl_ms,
+                        pre_attrs.ttl,
+                        rr.receiver_judged_at_ms,
+                        check.detail
+                    ),
+                });
+            }
+            if rr.observed_receiver_frame_bytes != pre.frame_bytes
+                || rr.observed_outer_metadata_bytes != pre.outer_metadata_bytes
+            {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "replay_restart receiver wire frame or outer metadata diverged from pre-fault baseline ({})",
+                        check.detail
+                    ),
+                });
+            }
+            if pre.expected_sender_counter > snap.before_high_water {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "replay_restart counter {} is not inside seeded window high_water={} ({})",
+                        pre.expected_sender_counter, snap.before_high_water, check.detail
+                    ),
+                });
+            }
+            if !rr.followup_valid_admitted || rr.followup_after_high_water <= snap.after_high_water
+            {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "replay_restart follow-up valid frame failed to advance seeded window: admitted={}, after_high={} (prior={}) ({})",
+                        rr.followup_valid_admitted,
+                        rr.followup_after_high_water,
+                        snap.after_high_water,
+                        check.detail
+                    ),
+                });
+            }
+        }
     }
 
+    if req.fault == FaultInjectionKind::WrongDataId
+        && (row_category == RowCategory::CrossDomainBlackChannel || check.wrong_data_id.is_some())
+    {
+        let Some(wd) = check.wrong_data_id.as_ref() else {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "missing wrong_data_id evidence for WrongDataId fault on {row_id} ({})",
+                    check.detail
+                ),
+            });
+        };
+        let Some(snap) = check.replay_window else {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "missing replay_window snapshot for WrongDataId fault ({})",
+                    check.detail
+                ),
+            });
+        };
+        if snap.before_high_water == 0
+            || snap.before_high_water != snap.after_high_water
+            || snap.before_bitmap != snap.after_bitmap
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "replay_window mutated or uninitialized on WrongDataId fault: before=({},{:#x}) after=({},{:#x}) ({})",
+                    snap.before_high_water,
+                    snap.before_bitmap,
+                    snap.after_high_water,
+                    snap.after_bitmap,
+                    check.detail
+                ),
+            });
+        }
+        if wd.expected_data_id == wd.wrong_data_id
+            || wd.expected_sender_counter == 0
+            || wd.expected_payload_bytes.is_empty()
+            || wd.frame_bytes.is_empty()
+            || wd.outer_metadata_bytes.is_empty()
+            || wd.observed_receiver_frame_bytes != wd.frame_bytes
+            || wd.observed_outer_metadata_bytes != wd.outer_metadata_bytes
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "wrong_data_id evidence malformed or diverged across transit: expected_id=0x{:08x} wrong_id=0x{:08x} counter={} ({})",
+                    wd.expected_data_id, wd.wrong_data_id, wd.expected_sender_counter, check.detail
+                ),
+            });
+        }
+        let mut decoded_meta = UAttributes::<0, 0>::EMPTY;
+        if let Err(code) = ProtobufAttributesCodec::<0, 0>::CURRENT
+            .decode_into(&wd.outer_metadata_bytes, &mut decoded_meta)
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "wrong_data_id outer metadata decode failed ({code:?}; {})",
+                    check.detail
+                ),
+            });
+        }
+        let attrs_ref = decoded_meta.as_attributes_ref();
+        if let Err(err) = attrs_ref.validate(true) {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "wrong_data_id outer metadata invalid ({err:?}; {})",
+                    check.detail
+                ),
+            });
+        }
+        if attrs_ref.kind != Some(UMessageType::Publish)
+            || !attrs_ref
+                .encoding
+                .is_some_and(|enc| matches!(enc.class(), EncodingClass::PrivateUse))
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "wrong_data_id outer metadata must be Publish with private-use E2E encoding (kind={:?}, enc={:?}; {})",
+                    attrs_ref.kind, attrs_ref.encoding, check.detail
+                ),
+            });
+        }
+        let Some(source_uri) = attrs_ref.source else {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "wrong_data_id outer metadata missing source topic ({})",
+                    check.detail
+                ),
+            });
+        };
+        let expected_id = DataId::new(wd.expected_data_id);
+        let wrong_id = DataId::new(wd.wrong_data_id);
+        match derive_publish_data_id(source_uri, source_uri.resource_id()) {
+            Ok(derived) if derived == expected_id => {}
+            Ok(derived) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "wrong_data_id outer metadata source derived 0x{:08x} != expected 0x{:08x} ({})",
+                        derived.raw, expected_id.raw, check.detail
+                    ),
+                });
+            }
+            Err(err) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "wrong_data_id DataId derivation failed ({err}; {})",
+                        check.detail
+                    ),
+                });
+            }
+        }
+        match encode_attributes_wire(&decoded_meta) {
+            Ok(canonical) if canonical == wd.outer_metadata_bytes => {}
+            Ok(canonical) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "wrong_data_id outer metadata is non-canonical (observed={}, canonical={}; {})",
+                        wd.outer_metadata_bytes.len(),
+                        canonical.len(),
+                        check.detail
+                    ),
+                });
+            }
+            Err(err) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "wrong_data_id canonical metadata re-encode failed ({err}; {})",
+                        check.detail
+                    ),
+                });
+            }
+        }
+        let created_ms = attrs_ref.id.map_or(0, |id| id.timestamp_ms());
+        if wd.frame_ttl_ms == 0
+            || wd.frame_created_ms != created_ms
+            || wd.frame_ttl_ms != attrs_ref.ttl
+            || wd.receiver_judged_at_ms < wd.frame_created_ms
+            || wd.receiver_judged_at_ms
+                > wd.frame_created_ms
+                    .saturating_add(u64::from(wd.frame_ttl_ms))
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "wrong_data_id frame expired or TTL mismatch at judgment time: created={} (meta={}), ttl={} (meta={}), judged_at={} ({})",
+                    wd.frame_created_ms,
+                    created_ms,
+                    wd.frame_ttl_ms,
+                    attrs_ref.ttl,
+                    wd.receiver_judged_at_ms,
+                    check.detail
+                ),
+            });
+        }
+        // Frame must be validly E2E-protected (valid extent, valid CRC-64/XZ, exact counter/payload)
+        // under `wrong_id`, so CRC corruption cannot masquerade as WrongDataId.
+        let wrong_declared = [wrong_id];
+        let verified_under_wrong = match E2eProfile1::verify_serialized(
+            FrameKind::Topic,
+            wrong_id,
+            &wrong_declared,
+            &wd.frame_bytes,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "wrong_data_id frame failed E2eProfile1::verify_serialized under wrong_data_id 0x{:08x} with {err:?} ({})",
+                        wrong_id.raw, check.detail
+                    ),
+                });
+            }
+        };
+        if verified_under_wrong.data_id() != wrong_id
+            || verified_under_wrong.stamp().counter.get() != wd.expected_sender_counter
+            || verified_under_wrong.payload() != wd.expected_payload_bytes.as_slice()
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "wrong_data_id verified counter/payload mismatch under wrong_data_id ({})",
+                    check.detail
+                ),
+            });
+        }
+        // Under the legitimate route's `expected_id`, the frame MUST fail specifically with `UndeclaredId`.
+        let expected_declared = [expected_id];
+        match E2eProfile1::verify_serialized(
+            FrameKind::Topic,
+            expected_id,
+            &expected_declared,
+            &wd.frame_bytes,
+        ) {
+            Err(E2eError::UndeclaredId) => {}
+            other => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "wrong_data_id frame under expected_data_id returned {other:?} instead of Err(UndeclaredId) ({})",
+                        check.detail
+                    ),
+                });
+            }
+        }
+        if row_category == RowCategory::CrossDomainBlackChannel {
+            let Some(restart) = wd.qm_restart else {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "missing qm_restart evidence on Black-Channel WrongDataId fault ({})",
+                        check.detail
+                    ),
+                });
+            };
+            validate_qm_restart_pids(&restart).map_err(|detail| {
+                FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "wrong_data_id QM restart check failed: {detail} ({})",
+                        check.detail
+                    ),
+                }
+            })?;
+            if restart.post_restart_window_floor != restart.pre_restart_window_floor
+                || restart.pre_restart_window_high != snap.before_high_water
+                || restart.post_restart_window_high != snap.after_high_water
+            {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "wrong_data_id persistent window mismatch: pre=({},{}) post=({},{}) snap=({},{}) ({})",
+                        restart.pre_restart_window_floor,
+                        restart.pre_restart_window_high,
+                        restart.post_restart_window_floor,
+                        restart.post_restart_window_high,
+                        snap.before_high_water,
+                        snap.after_high_water,
+                        check.detail
+                    ),
+                });
+            }
+            if wd.expected_sender_counter <= snap.before_high_water {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "wrong_data_id frame counter {} must exceed seeded high_water {} to test window non-mutation ({})",
+                        wd.expected_sender_counter, snap.before_high_water, check.detail
+                    ),
+                });
+            }
+            if !wd.followup_valid_admitted
+                || wd.followup_after_high_water != wd.expected_sender_counter
+            {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "wrong_data_id follow-up valid frame at counter {} failed: admitted={}, after_high={} ({})",
+                        wd.expected_sender_counter,
+                        wd.followup_valid_admitted,
+                        wd.followup_after_high_water,
+                        check.detail
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_qm_restart_pids(restart: &QmRestartEvidence) -> Result<(), String> {
+    if !restart.pre_restart_workers_exited_cleanly {
+        return Err(
+            "pre-restart QM streamer workers did not retire cleanly before respawn".to_owned(),
+        );
+    }
+    let pids = [
+        ("persistent_receiver_pid", restart.persistent_receiver_pid),
+        ("persistent_sender_pid", restart.persistent_sender_pid),
+        ("pre_restart_ingress_pid", restart.pre_restart_ingress_pid),
+        ("pre_restart_egress_pid", restart.pre_restart_egress_pid),
+        ("post_restart_ingress_pid", restart.post_restart_ingress_pid),
+        ("post_restart_egress_pid", restart.post_restart_egress_pid),
+    ];
+    let mut seen = BTreeSet::new();
+    for (name, pid) in pids {
+        if pid == 0 {
+            return Err(format!("{name} must be non-zero"));
+        }
+        if !seen.insert(pid) {
+            return Err(format!(
+                "reused or duplicate OS PID {pid} detected at '{name}' across QM worker restart"
+            ));
+        }
+    }
+    if restart.pre_restart_window_floor == 0
+        || restart.pre_restart_window_high < restart.pre_restart_window_floor
+        || restart.post_restart_window_floor == 0
+        || restart.post_restart_window_high < restart.post_restart_window_floor
+    {
+        return Err(format!(
+            "uninitialized replay window bounds across restart: pre=({},{}) post=({},{})",
+            restart.pre_restart_window_floor,
+            restart.pre_restart_window_high,
+            restart.post_restart_window_floor,
+            restart.post_restart_window_high
+        ));
+    }
     Ok(())
 }
 
@@ -1522,7 +1962,9 @@ fn verify_pre_fault_e2e_slices(
 }
 
 #[derive(Clone, Copy)]
-struct PositiveSubcaseContract {
+struct PositiveSubcaseContract<'a> {
+    row_id: &'a str,
+    row_category: RowCategory,
     protection: SubcaseProtection,
     expected_encoding_id: Option<u16>,
     expected_wire_extent: Option<usize>,
@@ -1533,6 +1975,8 @@ struct PositiveSubcaseContract {
 }
 
 fn score_subcase(
+    row_id: &str,
+    row_category: RowCategory,
     req: SubcaseSpec,
     obs: &SubcaseObservation,
 ) -> Result<SubcaseScoreTotals, FailReason> {
@@ -1554,6 +1998,8 @@ fn score_subcase(
         } => score_positive_subcase(
             obs,
             PositiveSubcaseContract {
+                row_id,
+                row_category,
                 protection,
                 expected_encoding_id,
                 expected_wire_extent,
@@ -1651,9 +2097,198 @@ fn validate_protection_contract(
     Ok(())
 }
 
+fn compute_expected_wire_len(
+    subcase_id: &str,
+    expected_payload_bytes: &[u8],
+    contract: PositiveSubcaseContract<'_>,
+) -> Result<usize, FailReason> {
+    match contract.expected_wire_extent {
+        Some(fixed_extent) => Ok(fixed_extent),
+        None => expected_payload_bytes
+            .len()
+            .checked_add(contract.protection.envelope_overhead_bytes())
+            .ok_or_else(|| FailReason::HeldPointerIdentityMismatch {
+                subcase_id: subcase_id.to_owned(),
+                hop_id: String::new(),
+                detail: "expected wire frame length overflow".to_owned(),
+            }),
+    }
+}
+
+fn validate_black_channel_frame(
+    obs: &SubcaseObservation,
+    expected_payload_bytes: &[u8],
+    expected_wire_len: usize,
+    contract: PositiveSubcaseContract<'_>,
+    bc_opt: Option<&BlackChannelFrameEvidence>,
+) -> Result<Option<SequenceStamp>, FailReason> {
+    let Some(bc) = bc_opt else {
+        return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+            subcase_id: obs.subcase_id.clone(),
+            detail: "missing black_channel_frames evidence".to_owned(),
+        });
+    };
+    if bc.first_shm_egress_bytes.len() != expected_wire_len
+        || bc.last_shm_ingress_bytes.len() != expected_wire_len
+    {
+        return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+            subcase_id: obs.subcase_id.clone(),
+            detail: format!(
+                "black_channel_frames wire length mismatch: expected {expected_wire_len}, first_shm_egress_len={}, last_shm_ingress_len={}",
+                bc.first_shm_egress_bytes.len(),
+                bc.last_shm_ingress_bytes.len()
+            ),
+        });
+    }
+    if bc.first_shm_egress_bytes != bc.last_shm_ingress_bytes {
+        return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+            subcase_id: obs.subcase_id.clone(),
+            detail: format!(
+                "first SHM egress ({} bytes) does not match last SHM ingress ({} bytes)",
+                bc.first_shm_egress_bytes.len(),
+                bc.last_shm_ingress_bytes.len()
+            ),
+        });
+    }
+    if contract.expected_wire_extent.is_none() {
+        let overhead = contract.protection.envelope_overhead_bytes();
+        let frame_payload = bc.first_shm_egress_bytes.get(overhead..);
+        if frame_payload != Some(expected_payload_bytes) {
+            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                detail: format!(
+                    "black_channel_frames payload slice after {overhead}-byte envelope does not match expected {} application payload bytes",
+                    expected_payload_bytes.len()
+                ),
+            });
+        }
+    }
+    if bc.first_outer_metadata_bytes.is_empty() || bc.last_outer_metadata_bytes.is_empty() {
+        return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+            subcase_id: obs.subcase_id.clone(),
+            detail: format!(
+                "black_channel_frames outer metadata slices must be non-empty (first_outer_metadata_len={}, last_outer_metadata_len={})",
+                bc.first_outer_metadata_bytes.len(),
+                bc.last_outer_metadata_bytes.len()
+            ),
+        });
+    }
+    if bc.first_outer_metadata_bytes != bc.last_outer_metadata_bytes {
+        return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+            subcase_id: obs.subcase_id.clone(),
+            detail: format!(
+                "first outer metadata ({} bytes) does not match last outer metadata ({} bytes)",
+                bc.first_outer_metadata_bytes.len(),
+                bc.last_outer_metadata_bytes.len()
+            ),
+        });
+    }
+    let mut decoded_meta = UAttributes::<0, 0>::EMPTY;
+    if let Err(code) = ProtobufAttributesCodec::<0, 0>::CURRENT
+        .decode_into(&bc.first_outer_metadata_bytes, &mut decoded_meta)
+    {
+        return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+            subcase_id: obs.subcase_id.clone(),
+            detail: format!(
+                "black_channel_frames outer metadata failed ProtobufAttributesCodec decode ({code:?})"
+            ),
+        });
+    }
+    let attrs_ref = decoded_meta.as_attributes_ref();
+    if let Err(err) = attrs_ref.validate(true) {
+        return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+            subcase_id: obs.subcase_id.clone(),
+            detail: format!("black_channel_frames decoded UAttributes invalid ({err:?})"),
+        });
+    }
+    match encode_attributes_wire(&decoded_meta) {
+        Ok(canonical) if canonical == bc.first_outer_metadata_bytes => {}
+        Ok(canonical) => {
+            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                detail: format!(
+                    "black_channel_frames outer metadata is non-canonical (observed={}, canonical={})",
+                    bc.first_outer_metadata_bytes.len(),
+                    canonical.len()
+                ),
+            });
+        }
+        Err(err) => {
+            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                detail: format!("black_channel_frames canonical metadata re-encode failed ({err})"),
+            });
+        }
+    }
+    if attrs_ref.encoding.map(|e| e.0) != obs.observed_encoding_id {
+        return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+            subcase_id: obs.subcase_id.clone(),
+            detail: format!(
+                "black_channel_frames decoded metadata encoding {:?} does not match observed_encoding_id {:?}",
+                attrs_ref.encoding.map(|e| e.0),
+                obs.observed_encoding_id
+            ),
+        });
+    }
+    if contract.protection == SubcaseProtection::E2eProfile1
+        && contract.expected_wire_extent.is_none()
+    {
+        let expected_id = DataId::new(obs.expected_data_id.unwrap_or(0));
+        if let Some(source_uri) = attrs_ref.source {
+            match derive_publish_data_id(source_uri, source_uri.resource_id()) {
+                Ok(derived) if derived == expected_id => {}
+                Ok(derived) => {
+                    return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                        subcase_id: obs.subcase_id.clone(),
+                        detail: format!(
+                            "black_channel_frames metadata source derived DataId 0x{:08x} != expected 0x{:08x}",
+                            derived.raw, expected_id.raw
+                        ),
+                    });
+                }
+                Err(err) => {
+                    return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                        subcase_id: obs.subcase_id.clone(),
+                        detail: format!("black_channel_frames DataId derivation failed ({err})"),
+                    });
+                }
+            }
+        }
+        let declared = [expected_id];
+        let verified = match E2eProfile1::verify_serialized(
+            FrameKind::Topic,
+            expected_id,
+            &declared,
+            &bc.first_shm_egress_bytes,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                    subcase_id: obs.subcase_id.clone(),
+                    detail: format!(
+                        "black_channel_frames failed E2eProfile1::verify_serialized ({err:?})"
+                    ),
+                });
+            }
+        };
+        if verified.data_id() != expected_id
+            || verified.stamp().counter.get() == 0
+            || verified.payload() != expected_payload_bytes
+        {
+            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                detail: "black_channel_frames verified E2E DataId, counter, or plaintext payload mismatch"
+                    .to_owned(),
+            });
+        }
+        return Ok(Some(verified.stamp()));
+    }
+    Ok(None)
+}
+
 fn score_positive_subcase(
     obs: &SubcaseObservation,
-    contract: PositiveSubcaseContract,
+    contract: PositiveSubcaseContract<'_>,
 ) -> Result<SubcaseScoreTotals, FailReason> {
     if obs.deliveries.is_empty() {
         return Err(FailReason::ZeroDeliveriesOnPositiveRow {
@@ -1674,33 +2309,230 @@ fn score_positive_subcase(
 
     validate_protection_contract(obs, contract.protection, contract.expected_encoding_id)?;
 
+    let require_qm_restart =
+        obs.subcase_id == "black_channel_replay_survives_qm_restart" || obs.qm_restart.is_some();
+    if require_qm_restart && obs.observed_sent < 2 {
+        return Err(FailReason::QmRestartInvariantViolated {
+            subcase_id: obs.subcase_id.clone(),
+            detail: format!(
+                "QM restart subcase requires at least 2 transmitted frames (pre-restart + post-restart), observed_sent={}",
+                obs.observed_sent
+            ),
+        });
+    }
+
+    let require_held_egress = contract.row_category == RowCategory::CrossDomainBlackChannel
+        && matches!(contract.row_id, "M08" | "M09");
+    let use_per_frame = obs.observed_sent > 1 || !obs.frame_observations.is_empty();
+    let mut totals = SubcaseScoreTotals::default();
     let mut per_recipient: BTreeMap<&str, u32> = BTreeMap::new();
     let mut verified_bytes: usize = 0;
+    let mut verified_stamps: Vec<Option<SequenceStamp>> = Vec::new();
 
-    for delivery in &obs.deliveries {
-        if delivery.recipient_id.trim().is_empty() {
-            return Err(FailReason::EmptyRecipientId {
+    if use_per_frame {
+        if obs.frame_observations.len() != usize::try_from(obs.observed_sent).unwrap_or(usize::MAX)
+        {
+            return Err(FailReason::PerFrameObservationMismatch {
                 subcase_id: obs.subcase_id.clone(),
+                expected_frames: obs.observed_sent,
+                observed_frames: obs.frame_observations.len(),
             });
         }
-        if delivery.observed_payload_bytes.is_empty() {
-            return Err(FailReason::ZeroBytesOnPositiveRow {
-                subcase_id: obs.subcase_id.clone(),
-            });
-        }
-        if delivery.observed_payload_bytes != obs.expected_payload_bytes {
+        if obs.expected_payload_bytes != obs.frame_observations[0].expected_payload_bytes {
             return Err(FailReason::PayloadMismatch {
                 subcase_id: obs.subcase_id.clone(),
-                recipient_id: delivery.recipient_id.clone(),
+                recipient_id: "frame-0".to_owned(),
                 expected_len: obs.expected_payload_bytes.len(),
-                observed_len: delivery.observed_payload_bytes.len(),
+                observed_len: obs.frame_observations[0].expected_payload_bytes.len(),
             });
         }
-        let count = per_recipient
-            .entry(delivery.recipient_id.as_str())
-            .or_insert(0);
-        *count = count.saturating_add(1);
-        verified_bytes = verified_bytes.saturating_add(delivery.observed_payload_bytes.len());
+        if contract.require_black_channel_frame_match
+            && (obs.black_channel_frames.is_none()
+                || obs.black_channel_frames != obs.frame_observations[0].black_channel_frames)
+        {
+            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                detail: "top-level black_channel_frames missing or inconsistent with frame 0"
+                    .to_owned(),
+            });
+        }
+
+        let mut canonical_hop_ids: Option<Vec<&str>> = None;
+        let mut flat_delivery_idx = 0_usize;
+        for (frame_idx, frame) in obs.frame_observations.iter().enumerate() {
+            if frame.expected_payload_bytes.is_empty() {
+                return Err(FailReason::ZeroBytesOnPositiveRow {
+                    subcase_id: obs.subcase_id.clone(),
+                });
+            }
+            if frame.deliveries.is_empty() {
+                return Err(FailReason::ZeroDeliveriesOnPositiveRow {
+                    subcase_id: obs.subcase_id.clone(),
+                });
+            }
+            let mut frame_recipients: BTreeSet<&str> = BTreeSet::new();
+            for delivery in &frame.deliveries {
+                if delivery.recipient_id.trim().is_empty() {
+                    return Err(FailReason::EmptyRecipientId {
+                        subcase_id: obs.subcase_id.clone(),
+                    });
+                }
+                if delivery.observed_payload_bytes.is_empty() {
+                    return Err(FailReason::ZeroBytesOnPositiveRow {
+                        subcase_id: obs.subcase_id.clone(),
+                    });
+                }
+                if delivery.observed_payload_bytes != frame.expected_payload_bytes {
+                    return Err(FailReason::PayloadMismatch {
+                        subcase_id: obs.subcase_id.clone(),
+                        recipient_id: delivery.recipient_id.clone(),
+                        expected_len: frame.expected_payload_bytes.len(),
+                        observed_len: delivery.observed_payload_bytes.len(),
+                    });
+                }
+                if obs.deliveries.get(flat_delivery_idx) != Some(delivery) {
+                    return Err(FailReason::DeliveryCountMismatch {
+                        subcase_id: obs.subcase_id.clone(),
+                        sent: obs.observed_sent,
+                        expected_deliveries: obs
+                            .observed_sent
+                            .saturating_mul(contract.expected_recipients),
+                        delivered: u32::try_from(obs.deliveries.len()).unwrap_or(u32::MAX),
+                    });
+                }
+                flat_delivery_idx = flat_delivery_idx.saturating_add(1);
+                if !frame_recipients.insert(delivery.recipient_id.as_str()) {
+                    return Err(FailReason::DuplicateRecipientDelivery {
+                        subcase_id: obs.subcase_id.clone(),
+                        recipient_id: delivery.recipient_id.clone(),
+                        expected_per_recipient: 1,
+                        observed_for_recipient: 2,
+                    });
+                }
+                let count = per_recipient
+                    .entry(delivery.recipient_id.as_str())
+                    .or_insert(0);
+                *count = count.saturating_add(1);
+                verified_bytes =
+                    verified_bytes.saturating_add(delivery.observed_payload_bytes.len());
+            }
+
+            let frame_delivered = u32::try_from(frame.deliveries.len()).unwrap_or(u32::MAX);
+            if frame_delivered != contract.expected_recipients
+                || frame_recipients.len() != contract.expected_recipients as usize
+            {
+                return Err(FailReason::DeliveryCountMismatch {
+                    subcase_id: obs.subcase_id.clone(),
+                    sent: 1,
+                    expected_deliveries: contract.expected_recipients,
+                    delivered: frame_delivered,
+                });
+            }
+
+            let expected_wire_len = compute_expected_wire_len(
+                &obs.subcase_id,
+                &frame.expected_payload_bytes,
+                contract,
+            )?;
+            let frame_hop_ids: Vec<&str> = frame
+                .hop_instrumentation
+                .iter()
+                .map(|h| h.hop_id.trim())
+                .collect();
+            if let Some(ref expected_ids) = canonical_hop_ids {
+                if &frame_hop_ids != expected_ids {
+                    return Err(FailReason::ApiPassCountMismatch {
+                        subcase_id: obs.subcase_id.clone(),
+                        hop_id: frame_hop_ids
+                            .first()
+                            .copied()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        detail: format!(
+                            "frame {frame_idx} hop_ids {frame_hop_ids:?} disagree with frame 0 hop_ids {expected_ids:?}"
+                        ),
+                    });
+                }
+            } else {
+                canonical_hop_ids = Some(frame_hop_ids);
+            }
+
+            let frame_totals = validate_positive_hop_instrumentation(
+                &obs.subcase_id,
+                HopValidationSpec {
+                    row_category: contract.row_category,
+                    require_held_egress,
+                    required_hops: contract.required_hops,
+                    expectation: contract.api_pass_expectation,
+                    expected_sent: 1,
+                    expected_deliveries: contract.expected_recipients,
+                    expected_wire_len,
+                },
+                &frame.hop_instrumentation,
+            )?;
+            totals.max_hot_alloc_calls = totals
+                .max_hot_alloc_calls
+                .max(frame_totals.max_hot_alloc_calls);
+            totals.tx_slot_writes = totals
+                .tx_slot_writes
+                .saturating_add(frame_totals.tx_slot_writes);
+            totals.rx_payload_borrows = totals
+                .rx_payload_borrows
+                .saturating_add(frame_totals.rx_payload_borrows);
+            totals.rx_copy_out_calls = totals
+                .rx_copy_out_calls
+                .saturating_add(frame_totals.rx_copy_out_calls);
+            totals.held_pointer_identities_verified = totals
+                .held_pointer_identities_verified
+                .saturating_add(frame_totals.held_pointer_identities_verified);
+
+            if contract.require_black_channel_frame_match {
+                let stamp = validate_black_channel_frame(
+                    obs,
+                    &frame.expected_payload_bytes,
+                    expected_wire_len,
+                    contract,
+                    frame.black_channel_frames.as_ref(),
+                )?;
+                verified_stamps.push(stamp);
+            }
+        }
+        if flat_delivery_idx != obs.deliveries.len() {
+            return Err(FailReason::DeliveryCountMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                sent: obs.observed_sent,
+                expected_deliveries: obs
+                    .observed_sent
+                    .saturating_mul(contract.expected_recipients),
+                delivered: u32::try_from(obs.deliveries.len()).unwrap_or(u32::MAX),
+            });
+        }
+    } else {
+        for delivery in &obs.deliveries {
+            if delivery.recipient_id.trim().is_empty() {
+                return Err(FailReason::EmptyRecipientId {
+                    subcase_id: obs.subcase_id.clone(),
+                });
+            }
+            if delivery.observed_payload_bytes.is_empty() {
+                return Err(FailReason::ZeroBytesOnPositiveRow {
+                    subcase_id: obs.subcase_id.clone(),
+                });
+            }
+            if delivery.observed_payload_bytes != obs.expected_payload_bytes {
+                return Err(FailReason::PayloadMismatch {
+                    subcase_id: obs.subcase_id.clone(),
+                    recipient_id: delivery.recipient_id.clone(),
+                    expected_len: obs.expected_payload_bytes.len(),
+                    observed_len: delivery.observed_payload_bytes.len(),
+                });
+            }
+            let count = per_recipient
+                .entry(delivery.recipient_id.as_str())
+                .or_insert(0);
+            *count = count.saturating_add(1);
+            verified_bytes = verified_bytes.saturating_add(delivery.observed_payload_bytes.len());
+        }
     }
 
     for (&recipient, &count) in &per_recipient {
@@ -1745,178 +2577,107 @@ fn score_positive_subcase(
         });
     }
 
-    let expected_wire_len = match contract.expected_wire_extent {
-        Some(fixed_extent) => fixed_extent,
-        None => match obs
-            .expected_payload_bytes
-            .len()
-            .checked_add(contract.protection.envelope_overhead_bytes())
-        {
-            Some(len) => len,
-            None => {
-                return Err(FailReason::HeldPointerIdentityMismatch {
-                    subcase_id: obs.subcase_id.clone(),
-                    hop_id: String::new(),
-                    detail: "expected wire frame length overflow".to_owned(),
-                });
-            }
-        },
-    };
+    if !use_per_frame {
+        let expected_wire_len =
+            compute_expected_wire_len(&obs.subcase_id, &obs.expected_payload_bytes, contract)?;
+        totals = validate_positive_hop_instrumentation(
+            &obs.subcase_id,
+            HopValidationSpec {
+                row_category: contract.row_category,
+                require_held_egress,
+                required_hops: contract.required_hops,
+                expectation: contract.api_pass_expectation,
+                expected_sent: obs.observed_sent,
+                expected_deliveries,
+                expected_wire_len,
+            },
+            &obs.hop_instrumentation,
+        )?;
+        if contract.require_black_channel_frame_match {
+            let stamp = validate_black_channel_frame(
+                obs,
+                &obs.expected_payload_bytes,
+                expected_wire_len,
+                contract,
+                obs.black_channel_frames.as_ref(),
+            )?;
+            verified_stamps.push(stamp);
+        }
+    }
 
-    // Require exact per-hop shipping trait-path, allocator, and API-level pass
-    // instrumentation with unique non-empty hop IDs and distinct non-zero origins.
-    let mut totals = validate_positive_hop_instrumentation(
-        &obs.subcase_id,
-        HopValidationSpec {
-            required_hops: contract.required_hops,
-            expectation: contract.api_pass_expectation,
-            expected_sent: obs.observed_sent,
-            expected_deliveries,
-            expected_wire_len,
-        },
-        &obs.hop_instrumentation,
-    )?;
-
-    if contract.require_black_channel_frame_match {
-        let Some(bc) = obs.black_channel_frames.as_ref() else {
-            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+    if require_qm_restart {
+        let Some(restart) = obs.qm_restart else {
+            return Err(FailReason::QmRestartInvariantViolated {
                 subcase_id: obs.subcase_id.clone(),
-                detail: "missing black_channel_frames evidence".to_owned(),
+                detail: "missing qm_restart evidence for QM restart subcase".to_owned(),
             });
         };
-        if bc.first_shm_egress_bytes.len() != expected_wire_len
-            || bc.last_shm_ingress_bytes.len() != expected_wire_len
-        {
-            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+        validate_qm_restart_pids(&restart).map_err(|detail| {
+            FailReason::QmRestartInvariantViolated {
                 subcase_id: obs.subcase_id.clone(),
-                detail: format!(
-                    "black_channel_frames wire length mismatch: expected {expected_wire_len}, first_shm_egress_len={}, last_shm_ingress_len={}",
-                    bc.first_shm_egress_bytes.len(),
-                    bc.last_shm_ingress_bytes.len()
-                ),
-            });
-        }
-        if bc.first_shm_egress_bytes != bc.last_shm_ingress_bytes {
-            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
-                subcase_id: obs.subcase_id.clone(),
-                detail: format!(
-                    "first SHM egress ({} bytes) does not match last SHM ingress ({} bytes)",
-                    bc.first_shm_egress_bytes.len(),
-                    bc.last_shm_ingress_bytes.len()
-                ),
-            });
-        }
-        if contract.expected_wire_extent.is_none() {
-            let overhead = contract.protection.envelope_overhead_bytes();
-            let frame_payload = bc.first_shm_egress_bytes.get(overhead..);
-            if frame_payload != Some(obs.expected_payload_bytes.as_slice()) {
-                return Err(FailReason::BlackChannelFrameMissingOrMismatch {
-                    subcase_id: obs.subcase_id.clone(),
-                    detail: format!(
-                        "black_channel_frames payload slice after {overhead}-byte envelope does not match expected {} application payload bytes",
-                        obs.expected_payload_bytes.len()
-                    ),
-                });
+                detail,
             }
-        }
-        if bc.first_outer_metadata_bytes.is_empty() || bc.last_outer_metadata_bytes.is_empty() {
-            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
-                subcase_id: obs.subcase_id.clone(),
-                detail: format!(
-                    "black_channel_frames outer metadata slices must be non-empty (first_outer_metadata_len={}, last_outer_metadata_len={})",
-                    bc.first_outer_metadata_bytes.len(),
-                    bc.last_outer_metadata_bytes.len()
-                ),
-            });
-        }
-        if bc.first_outer_metadata_bytes != bc.last_outer_metadata_bytes {
-            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
-                subcase_id: obs.subcase_id.clone(),
-                detail: format!(
-                    "first outer metadata ({} bytes) does not match last outer metadata ({} bytes)",
-                    bc.first_outer_metadata_bytes.len(),
-                    bc.last_outer_metadata_bytes.len()
-                ),
-            });
-        }
-        let mut decoded_meta = UAttributes::<0, 0>::EMPTY;
-        if let Err(code) = ProtobufAttributesCodec::<0, 0>::CURRENT
-            .decode_into(&bc.first_outer_metadata_bytes, &mut decoded_meta)
+        })?;
+        if restart.post_restart_window_floor != restart.pre_restart_window_floor
+            || restart.post_restart_window_high <= restart.pre_restart_window_high
         {
-            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+            return Err(FailReason::QmRestartInvariantViolated {
                 subcase_id: obs.subcase_id.clone(),
                 detail: format!(
-                    "black_channel_frames outer metadata failed ProtobufAttributesCodec decode ({code:?})"
+                    "persistent replay window reset or failed to advance across QM restart: pre=({},{}) post=({},{})",
+                    restart.pre_restart_window_floor,
+                    restart.pre_restart_window_high,
+                    restart.post_restart_window_floor,
+                    restart.post_restart_window_high
                 ),
             });
         }
-        let attrs_ref = decoded_meta.as_attributes_ref();
-        if let Err(err) = attrs_ref.validate(true) {
-            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
-                subcase_id: obs.subcase_id.clone(),
-                detail: format!("black_channel_frames decoded UAttributes invalid ({err:?})"),
-            });
-        }
-        if attrs_ref.encoding.map(|e| e.0) != obs.observed_encoding_id {
-            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
-                subcase_id: obs.subcase_id.clone(),
-                detail: format!(
-                    "black_channel_frames decoded metadata encoding {:?} does not match observed_encoding_id {:?}",
-                    attrs_ref.encoding.map(|e| e.0),
-                    obs.observed_encoding_id
-                ),
-            });
-        }
-        if contract.protection == SubcaseProtection::E2eProfile1
-            && contract.expected_wire_extent.is_none()
+        let expected_recipient = format!("sub-pid-{}", restart.persistent_receiver_pid);
+        if obs
+            .deliveries
+            .iter()
+            .any(|d| d.recipient_id != expected_recipient)
         {
-            let expected_id = DataId::new(obs.expected_data_id.unwrap_or(0));
-            if let Some(source_uri) = attrs_ref.source {
-                match derive_publish_data_id(source_uri, source_uri.resource_id()) {
-                    Ok(derived) if derived == expected_id => {}
-                    Ok(derived) => {
-                        return Err(FailReason::BlackChannelFrameMissingOrMismatch {
-                            subcase_id: obs.subcase_id.clone(),
-                            detail: format!(
-                                "black_channel_frames metadata source derived DataId 0x{:08x} != expected 0x{:08x}",
-                                derived.raw, expected_id.raw
-                            ),
-                        });
-                    }
-                    Err(err) => {
-                        return Err(FailReason::BlackChannelFrameMissingOrMismatch {
-                            subcase_id: obs.subcase_id.clone(),
-                            detail: format!(
-                                "black_channel_frames DataId derivation failed ({err})"
-                            ),
-                        });
-                    }
+            return Err(FailReason::QmRestartInvariantViolated {
+                subcase_id: obs.subcase_id.clone(),
+                detail: format!(
+                    "delivery recipient_id did not match persistent safety receiver '{expected_recipient}'"
+                ),
+            });
+        }
+        match (
+            verified_stamps.first().and_then(|s| *s),
+            verified_stamps.get(1).and_then(|s| *s),
+        ) {
+            (Some(pre_stamp), Some(post_stamp)) => {
+                if pre_stamp.incarnation != post_stamp.incarnation {
+                    return Err(FailReason::QmRestartInvariantViolated {
+                        subcase_id: obs.subcase_id.clone(),
+                        detail:
+                            "pre-restart and post-restart frames carried different E2E incarnations"
+                                .to_owned(),
+                    });
                 }
-            }
-            let declared = [expected_id];
-            let verified = match E2eProfile1::verify_serialized(
-                FrameKind::Topic,
-                expected_id,
-                &declared,
-                &bc.first_shm_egress_bytes,
-            ) {
-                Ok(v) => v,
-                Err(err) => {
-                    return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                if pre_stamp.counter.get() != restart.pre_restart_window_high
+                    || post_stamp.counter.get() != restart.post_restart_window_high
+                    || post_stamp.counter.get() <= pre_stamp.counter.get()
+                {
+                    return Err(FailReason::QmRestartInvariantViolated {
                         subcase_id: obs.subcase_id.clone(),
                         detail: format!(
-                            "black_channel_frames failed E2eProfile1::verify_serialized ({err:?})"
+                            "pre/post E2E frame counters ({}, {}) disagree with persistent replay window high marks ({}, {})",
+                            pre_stamp.counter.get(),
+                            post_stamp.counter.get(),
+                            restart.pre_restart_window_high,
+                            restart.post_restart_window_high
                         ),
                     });
                 }
-            };
-            if verified.data_id() != expected_id
-                || verified.stamp().counter.get() == 0
-                || verified.payload() != obs.expected_payload_bytes.as_slice()
-            {
-                return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+            }
+            _ => {
+                return Err(FailReason::QmRestartInvariantViolated {
                     subcase_id: obs.subcase_id.clone(),
-                    detail: "black_channel_frames verified E2E DataId, counter, or plaintext payload mismatch"
+                    detail: "missing verified E2E stamps on pre-restart and post-restart frames"
                         .to_owned(),
                 });
             }
@@ -2021,6 +2782,8 @@ fn validate_hop_ids<'a>(
 
 #[derive(Clone, Copy)]
 struct HopValidationSpec {
+    row_category: RowCategory,
+    require_held_egress: bool,
     required_hops: usize,
     expectation: ApiPassExpectation,
     expected_sent: u32,
@@ -2056,10 +2819,11 @@ fn validate_positive_hop_instrumentation(
                 receiver_origin: hop.receiver_origin,
             });
         }
-        if matches!(
+        if (matches!(
             spec.expectation,
             ApiPassExpectation::SourceAccessToHeld { .. }
-        ) && (!all_origins.insert(hop.sender_origin) || !all_origins.insert(hop.receiver_origin))
+        ) || spec.row_category == RowCategory::CrossDomainBlackChannel)
+            && (!all_origins.insert(hop.sender_origin) || !all_origins.insert(hop.receiver_origin))
         {
             return Err(FailReason::DuplicateOrInvalidOrigin {
                 subcase_id: subcase_id.to_owned(),
@@ -2073,11 +2837,16 @@ fn validate_positive_hop_instrumentation(
         let tx_ok = hop.tx_prepare_calls >= 1
             && hop.tx_reserve_calls >= 1
             && hop.tx_slot_mut_calls >= 1
-            && hop.tx_commit_calls >= 1
+            && hop.tx_commit_calls == spec.expected_sent
             && tx_disposed == Some(hop.tx_reserve_calls);
         let rx_read_ok = hop.rx_payload_borrow_calls >= 1 || hop.rx_copy_payload_into_calls >= 1;
+        let rx_poll_ok = if spec.expected_deliveries == 1 {
+            hop.rx_poll_hits == 1
+        } else {
+            hop.rx_poll_hits >= 1
+        };
         let rx_ok = hop.rx_prepare_calls >= 1
-            && hop.rx_poll_hits >= 1
+            && rx_poll_ok
             && rx_read_ok
             && hop.rx_release_calls >= 1
             && hop.rx_release_calls == hop.rx_poll_hits;
@@ -2315,16 +3084,64 @@ fn check_api_pass_expectation(
                     subcase_id: subcase_id.to_owned(),
                     hop_id: hop.hop_id.clone(),
                     detail: format!(
-                        "observed {} rx_copy_payload_into_calls, max allowed {max_copy_out_calls}",
+                        "observed {} rx_copy_payload_into_calls, max allowed {max_copy_out_calls} per frame per hop",
                         hop.rx_copy_payload_into_calls
                     ),
                 });
             }
+            if spec.require_held_egress && hop_idx == 1 {
+                if hop.rx_copy_payload_into_calls > 0 {
+                    return Err(FailReason::ApiPassBudgetExceeded {
+                        subcase_id: subcase_id.to_owned(),
+                        hop_id: hop.hop_id.clone(),
+                        detail: format!(
+                            "Black-Channel Held safety egress hop requires 0 rx_copy_payload_into_calls, observed {}",
+                            hop.rx_copy_payload_into_calls
+                        ),
+                    });
+                }
+                if hop.rx_payload_borrow_calls != spec.expected_deliveries {
+                    return Err(FailReason::ApiPassCountMismatch {
+                        subcase_id: subcase_id.to_owned(),
+                        hop_id: hop.hop_id.clone(),
+                        detail: format!(
+                            "Black-Channel Held safety egress hop requires rx_payload_borrow_calls == {}, observed {}",
+                            spec.expected_deliveries, hop.rx_payload_borrow_calls
+                        ),
+                    });
+                }
+                require_rx_access_class(subcase_id, hop, LoanAccessClass::Held)?;
+                require_held_pointer_identity(subcase_id, hop, spec.expected_wire_len)?;
+                return Ok(true);
+            }
             if hop.rx_payload_borrow_calls > 0 {
+                if hop.rx_copy_payload_into_calls > 0 {
+                    return Err(FailReason::ApiPassBudgetExceeded {
+                        subcase_id: subcase_id.to_owned(),
+                        hop_id: hop.hop_id.clone(),
+                        detail: format!(
+                            "Held hop borrowed payload {} time(s) and also invoked rx_copy_payload_into {} time(s) (expected 0 copy-outs on Held hop)",
+                            hop.rx_payload_borrow_calls, hop.rx_copy_payload_into_calls
+                        ),
+                    });
+                }
+                if hop.rx_payload_borrow_calls != spec.expected_deliveries {
+                    return Err(FailReason::ApiPassCountMismatch {
+                        subcase_id: subcase_id.to_owned(),
+                        hop_id: hop.hop_id.clone(),
+                        detail: format!(
+                            "Held hop requires rx_payload_borrow_calls == {}, observed {}",
+                            spec.expected_deliveries, hop.rx_payload_borrow_calls
+                        ),
+                    });
+                }
                 require_rx_access_class(subcase_id, hop, LoanAccessClass::Held)?;
                 require_held_pointer_identity(subcase_id, hop, spec.expected_wire_len)?;
                 Ok(true)
             } else {
+                if spec.row_category == RowCategory::CrossDomainBlackChannel && hop_idx == 0 {
+                    require_rx_access_class(subcase_id, hop, LoanAccessClass::SourceAccess)?;
+                }
                 Ok(false)
             }
         }
@@ -2339,10 +3156,11 @@ mod tests {
     use crate::instrumentation::PointerIdentityObservation;
     use crate::model::{
         AbortScrubEvidence, BitFlipEvidence, BlackChannelFrameEvidence, CancelRecoveryEvidence,
-        CapabilityConformanceStatus, DeliveryObservation, FaultCheckEvidence, HopInstrumentation,
-        KeyMutationEvidence, MidCopySourceMutationEvidence, RefusalCause, ReplayWindowSnapshot,
-        RowCategory, STANDING_DISCLOSURES, TraitOp, TraitPathRefusalEvidence, TraitRefusalOutcome,
-        VerificationStatus, VerificationTool,
+        CapabilityConformanceStatus, DeliveryObservation, FaultCheckEvidence, FrameObservation,
+        HopInstrumentation, KeyMutationEvidence, MidCopySourceMutationEvidence, QmRestartEvidence,
+        RefusalCause, ReplayRestartEvidence, ReplayWindowSnapshot, RowCategory,
+        STANDING_DISCLOSURES, TraitOp, TraitPathRefusalEvidence, TraitRefusalOutcome,
+        VerificationStatus, VerificationTool, WrongDataIdEvidence,
     };
     use crate::wires::e2e::{
         PROTOBUF_E2E_PROFILE1_ENCODING, derive_publish_data_id, topic_payload_flip_offset,
@@ -2397,6 +3215,24 @@ mod tests {
         expected_deliveries: u32,
         wire_len: usize,
     ) -> HopInstrumentation {
+        passing_hop_for_category(
+            RowCategory::DirectSafetyShm,
+            hop_idx,
+            hop_id,
+            expectation,
+            expected_deliveries,
+            wire_len,
+        )
+    }
+
+    fn passing_hop_for_category(
+        row_category: RowCategory,
+        hop_idx: usize,
+        hop_id: String,
+        expectation: ApiPassExpectation,
+        expected_deliveries: u32,
+        wire_len: usize,
+    ) -> HopInstrumentation {
         let len_u32 = u32::try_from(wire_len).unwrap_or(u32::MAX);
         let sender_origin = u32::try_from(hop_idx.saturating_mul(2).saturating_add(1)).unwrap_or(1);
         let receiver_origin =
@@ -2405,6 +3241,11 @@ mod tests {
             ApiPassExpectation::SourceAccessToHeld {
                 expected_copy_out_calls,
             } if hop_idx == 0 => Some(expected_copy_out_calls),
+            ApiPassExpectation::MaxCopyOut { max_copy_out_calls }
+                if row_category == RowCategory::CrossDomainBlackChannel && hop_idx == 0 =>
+            {
+                Some(max_copy_out_calls)
+            }
             _ => None,
         };
         if let Some(copy_calls) = is_source_access {
@@ -2463,7 +3304,39 @@ mod tests {
         }
     }
 
-    fn passing_subcase_for(spec: SubcaseSpec) -> SubcaseObservation {
+    fn passing_qm_restart_for_subcase() -> QmRestartEvidence {
+        QmRestartEvidence {
+            persistent_receiver_pid: 4001,
+            persistent_sender_pid: 4002,
+            pre_restart_ingress_pid: 4003,
+            pre_restart_egress_pid: 4004,
+            post_restart_ingress_pid: 4005,
+            post_restart_egress_pid: 4006,
+            pre_restart_workers_exited_cleanly: true,
+            pre_restart_window_floor: 1,
+            pre_restart_window_high: 1,
+            post_restart_window_floor: 1,
+            post_restart_window_high: 2,
+        }
+    }
+
+    fn passing_qm_restart_for_fault() -> QmRestartEvidence {
+        QmRestartEvidence {
+            persistent_receiver_pid: 5001,
+            persistent_sender_pid: 5002,
+            pre_restart_ingress_pid: 5003,
+            pre_restart_egress_pid: 5004,
+            post_restart_ingress_pid: 5005,
+            post_restart_egress_pid: 5006,
+            pre_restart_workers_exited_cleanly: true,
+            pre_restart_window_floor: 1,
+            pre_restart_window_high: 1,
+            post_restart_window_floor: 1,
+            post_restart_window_high: 1,
+        }
+    }
+
+    fn passing_subcase_for(row_category: RowCategory, spec: SubcaseSpec) -> SubcaseObservation {
         let payload = format!("verified-payload-for-{}", spec.id).into_bytes();
         match spec.kind {
             SubcaseKind::PositiveDelivery {
@@ -2488,9 +3361,102 @@ mod tests {
                     SubcaseProtection::Plain => None,
                     SubcaseProtection::E2eProfile1 => Some(default_data_id.raw),
                 };
+
+                if spec.id == "black_channel_replay_survives_qm_restart" {
+                    let restart = passing_qm_restart_for_subcase();
+                    let recipient_id = format!("sub-pid-{}", restart.persistent_receiver_pid);
+                    let payload_pre = format!("verified-pre-restart-{}", spec.id).into_bytes();
+                    let payload_post = format!("verified-post-restart-{}", spec.id).into_bytes();
+                    let wire_len_pre = payload_pre.len() + protection.envelope_overhead_bytes();
+                    let wire_len_post = payload_post.len() + protection.envelope_overhead_bytes();
+                    let frame_pre = test_sealed_e2e_topic_frame(default_data_id, 1, &payload_pre);
+                    let frame_post = test_sealed_e2e_topic_frame(default_data_id, 2, &payload_post);
+                    let meta_pre = test_publish_metadata_bytes(0x8001, encoding);
+                    let topic = build_topic_uri(b"veh.tck", 0x10AB, 1, 1, 0x8001).expect("topic");
+                    let uuid_post = uuid_v7_at_ms(1_798_851_970_500, 0x43);
+                    let attrs_post =
+                        build_publish_attributes(uuid_post, &topic, EncodingId(encoding), 5_000)
+                            .expect("post attrs");
+                    let meta_post = encode_attributes_wire(&attrs_post).expect("post meta");
+                    let bc_pre = BlackChannelFrameEvidence {
+                        first_shm_egress_bytes: frame_pre.clone(),
+                        last_shm_ingress_bytes: frame_pre,
+                        first_outer_metadata_bytes: meta_pre.clone(),
+                        last_outer_metadata_bytes: meta_pre,
+                    };
+                    let bc_post = BlackChannelFrameEvidence {
+                        first_shm_egress_bytes: frame_post.clone(),
+                        last_shm_ingress_bytes: frame_post,
+                        first_outer_metadata_bytes: meta_post.clone(),
+                        last_outer_metadata_bytes: meta_post,
+                    };
+                    let deliv_pre = DeliveryObservation {
+                        recipient_id: recipient_id.clone(),
+                        observed_payload_bytes: payload_pre.clone(),
+                    };
+                    let deliv_post = DeliveryObservation {
+                        recipient_id,
+                        observed_payload_bytes: payload_post.clone(),
+                    };
+                    let hops_pre: Vec<HopInstrumentation> = (0..required_hops)
+                        .map(|idx| {
+                            passing_hop_for_category(
+                                row_category,
+                                idx,
+                                format!("hop-{}", idx + 1),
+                                api_pass_expectation,
+                                expected_recipients,
+                                wire_len_pre,
+                            )
+                        })
+                        .collect();
+                    let hops_post: Vec<HopInstrumentation> = (0..required_hops)
+                        .map(|idx| {
+                            passing_hop_for_category(
+                                row_category,
+                                idx,
+                                format!("hop-{}", idx + 1),
+                                api_pass_expectation,
+                                expected_recipients,
+                                wire_len_post,
+                            )
+                        })
+                        .collect();
+                    return SubcaseObservation {
+                        subcase_id: spec.id.to_owned(),
+                        observed_sent: 2,
+                        expected_payload_bytes: payload_pre.clone(),
+                        deliveries: vec![deliv_pre.clone(), deliv_post.clone()],
+                        hop_instrumentation: hops_pre.clone(),
+                        frame_observations: vec![
+                            FrameObservation {
+                                expected_payload_bytes: payload_pre,
+                                deliveries: vec![deliv_pre],
+                                hop_instrumentation: hops_pre,
+                                black_channel_frames: Some(bc_pre.clone()),
+                            },
+                            FrameObservation {
+                                expected_payload_bytes: payload_post,
+                                deliveries: vec![deliv_post],
+                                hop_instrumentation: hops_post,
+                                black_channel_frames: Some(bc_post),
+                            },
+                        ],
+                        qm_restart: Some(restart),
+                        observed_egress_bytes: wire_len_pre + wire_len_post,
+                        observed_encoding_id,
+                        expected_data_id: data_id,
+                        observed_data_id: data_id,
+                        observed_refusal_cause: None,
+                        replay_window: None,
+                        black_channel_frames: Some(bc_pre),
+                    };
+                }
+
                 let hop_instrumentation = (0..required_hops)
                     .map(|idx| {
-                        passing_hop(
+                        passing_hop_for_category(
+                            row_category,
                             idx,
                             format!("hop-{}", idx + 1),
                             api_pass_expectation,
@@ -2530,6 +3496,8 @@ mod tests {
                     expected_payload_bytes: payload.clone(),
                     deliveries,
                     hop_instrumentation,
+                    frame_observations: Vec::new(),
+                    qm_restart: None,
                     observed_egress_bytes: payload.len() * expected_recipients as usize,
                     observed_encoding_id,
                     expected_data_id: data_id,
@@ -2549,6 +3517,8 @@ mod tests {
                 expected_payload_bytes: Vec::new(),
                 deliveries: Vec::new(),
                 hop_instrumentation: Vec::new(),
+                frame_observations: Vec::new(),
+                qm_restart: None,
                 observed_egress_bytes: 0,
                 observed_encoding_id: None,
                 expected_data_id: None,
@@ -2573,7 +3543,7 @@ mod tests {
             subcases: spec
                 .required_subcases
                 .iter()
-                .map(|&s| passing_subcase_for(s))
+                .map(|&s| passing_subcase_for(spec.category, s))
                 .collect(),
             planted_fault_checks: spec
                 .required_faults
@@ -2614,12 +3584,65 @@ mod tests {
                     } else {
                         None
                     },
-                    replay_window: if req.fault == FaultInjectionKind::Replay {
+                    replay_window: if req.fault == FaultInjectionKind::Replay
+                        || (req.fault == FaultInjectionKind::WrongDataId
+                            && spec.category == RowCategory::CrossDomainBlackChannel)
+                    {
                         Some(ReplayWindowSnapshot {
                             before_high_water: 1,
                             after_high_water: 1,
                             before_bitmap: u64::MAX,
                             after_bitmap: u64::MAX,
+                        })
+                    } else {
+                        None
+                    },
+                    replay_restart: if req.fault == FaultInjectionKind::Replay
+                        && spec.category == RowCategory::CrossDomainBlackChannel
+                    {
+                        let data_id = test_default_data_id(0x8001);
+                        let inner = format!("up-tck-m08-{}-0000000000000001", req.fault.as_str())
+                            .into_bytes();
+                        let frame_bytes = test_sealed_e2e_topic_frame(data_id, 1, &inner);
+                        let outer_metadata_bytes =
+                            test_publish_metadata_bytes(0x8001, PROTOBUF_E2E_PROFILE1_ENCODING.0);
+                        Some(ReplayRestartEvidence {
+                            qm_restart: passing_qm_restart_for_fault(),
+                            replayed_frame_created_ms: 1_798_851_970_000,
+                            replayed_frame_ttl_ms: 5_000,
+                            receiver_judged_at_ms: 1_798_851_970_250,
+                            observed_receiver_frame_bytes: frame_bytes,
+                            observed_outer_metadata_bytes: outer_metadata_bytes,
+                            followup_valid_admitted: true,
+                            followup_after_high_water: 2,
+                        })
+                    } else {
+                        None
+                    },
+                    wrong_data_id: if req.fault == FaultInjectionKind::WrongDataId
+                        && spec.category == RowCategory::CrossDomainBlackChannel
+                    {
+                        let expected_id = test_default_data_id(0x8001);
+                        let wrong_id = test_default_data_id(0x8002);
+                        let inner = b"up-tck-m09-wrong-did-0000000000000002".to_vec();
+                        let frame_bytes = test_sealed_e2e_topic_frame(wrong_id, 2, &inner);
+                        let outer_metadata_bytes =
+                            test_publish_metadata_bytes(0x8001, PROTOBUF_E2E_PROFILE1_ENCODING.0);
+                        Some(WrongDataIdEvidence {
+                            qm_restart: Some(passing_qm_restart_for_fault()),
+                            expected_data_id: expected_id.raw,
+                            wrong_data_id: wrong_id.raw,
+                            expected_sender_counter: 2,
+                            expected_payload_bytes: inner,
+                            frame_bytes: frame_bytes.clone(),
+                            observed_receiver_frame_bytes: frame_bytes,
+                            outer_metadata_bytes: outer_metadata_bytes.clone(),
+                            observed_outer_metadata_bytes: outer_metadata_bytes,
+                            frame_created_ms: 1_798_851_970_000,
+                            frame_ttl_ms: 5_000,
+                            receiver_judged_at_ms: 1_798_851_970_200,
+                            followup_valid_admitted: true,
+                            followup_after_high_water: 2,
                         })
                     } else {
                         None
@@ -2722,7 +3745,8 @@ mod tests {
                     pre_fault_e2e: if spec.category == RowCategory::CrossDomainBlackChannel
                         && matches!(
                             req.fault,
-                            FaultInjectionKind::KeyMutation
+                            FaultInjectionKind::Replay
+                                | FaultInjectionKind::KeyMutation
                                 | FaultInjectionKind::UnknownMetadata
                                 | FaultInjectionKind::WithheldRelease
                                 | FaultInjectionKind::CancelBeforeExposure
@@ -5172,6 +6196,461 @@ mod tests {
             RowStatus::Fail {
                 reason: FailReason::FalseGreenDetected {
                     fault: FaultInjectionKind::MidCopySourceMutation,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn break_test_per_frame_per_hop_copy_budget_rejects_summed_hide_and_third_copy() {
+        let m09 = row_by_id("M09");
+        assert!(matches!(
+            evaluate_row(
+                m09.clone(),
+                ProbeOutcome::Executed(passing_evidence_for(&m09))
+            )
+            .status,
+            RowStatus::Pass {
+                verified_subcases: 1,
+                total_tx_slot_writes: 4,
+                total_rx_payload_borrows: 2,
+                total_rx_copy_out_calls: 2,
+                held_pointer_identities_verified: 2,
+                total_observed_deliveries: 2,
+                verified_fault_hooks: 2,
+                ..
+            }
+        ));
+
+        // 1. Multi-frame subcase omitting frame_observations (attempting to hide 2 frames in a summed total) MUST FAIL.
+        let mut summed_only = passing_evidence_for(&m09);
+        summed_only.subcases[0].frame_observations.clear();
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(summed_only)).status,
+            RowStatus::Fail {
+                reason: FailReason::PerFrameObservationMismatch {
+                    expected_frames: 2,
+                    observed_frames: 0,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 2. Third copy across two frames on Hop 0 (frame 0 = 1 copy, frame 1 = 2 copies) MUST FAIL.
+        let mut third_copy_hop0 = passing_evidence_for(&m09);
+        third_copy_hop0.subcases[0].frame_observations[1].hop_instrumentation[0]
+            .rx_copy_payload_into_calls = 2;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(third_copy_hop0)).status,
+            RowStatus::Fail {
+                reason: FailReason::ApiPassBudgetExceeded { ref hop_id, .. },
+                ..
+            } if hop_id == "hop-1"
+        ));
+
+        // 3. Extra copy hidden behind a summed total of 2 (frame 0 = 0 copies/borrow, frame 1 = 2 copies on Hop 0) MUST FAIL.
+        let mut hidden_zero_two = passing_evidence_for(&m09);
+        let wire_len0 = hidden_zero_two.subcases[0].frame_observations[0]
+            .black_channel_frames
+            .as_ref()
+            .unwrap()
+            .first_shm_egress_bytes
+            .len();
+        let f0_hop0 = &mut hidden_zero_two.subcases[0].frame_observations[0].hop_instrumentation[0];
+        f0_hop0.rx_copy_payload_into_calls = 0;
+        f0_hop0.rx_payload_borrow_calls = 1;
+        f0_hop0.rx_held_evidence_calls = 1;
+        f0_hop0.rx_source_access_evidence_calls = 0;
+        f0_hop0.held_pointer_identity = Some(PointerIdentityObservation {
+            borrowed_ptr_addr: 0x7f00_0000_3000,
+            evidence_payload_base: 0x7f00_0000_3000,
+            evidence_payload_align: 8,
+            evidence_extent: u32::try_from(wire_len0).unwrap(),
+            observed_len: wire_len0,
+            evidence_initialized_len: u32::try_from(wire_len0).unwrap(),
+        });
+        hidden_zero_two.subcases[0].frame_observations[1].hop_instrumentation[0]
+            .rx_copy_payload_into_calls = 2;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(hidden_zero_two)).status,
+            RowStatus::Fail {
+                reason: FailReason::ApiPassBudgetExceeded { ref hop_id, .. },
+                ..
+            } if hop_id == "hop-1"
+        ));
+
+        // 4. Third copy across two frames on Held egress Hop 1 (frame 1 Hop 1 adds 1 copy) MUST FAIL.
+        let mut third_copy_hop1 = passing_evidence_for(&m09);
+        third_copy_hop1.subcases[0].frame_observations[1].hop_instrumentation[1]
+            .rx_copy_payload_into_calls = 1;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(third_copy_hop1)).status,
+            RowStatus::Fail {
+                reason: FailReason::ApiPassBudgetExceeded { ref hop_id, .. },
+                ..
+            } if hop_id == "hop-2"
+        ));
+
+        // 5. Surplus TX commit on one frame (2 commits for 1 frame) MUST FAIL exact custody.
+        let mut surplus_commit = passing_evidence_for(&m09);
+        let f1_hop0 = &mut surplus_commit.subcases[0].frame_observations[1].hop_instrumentation[0];
+        f1_hop0.tx_reserve_calls = 2;
+        f1_hop0.tx_commit_calls = 2;
+        assert!(matches!(
+            evaluate_row(m09, ProbeOutcome::Executed(surplus_commit)).status,
+            RowStatus::Fail {
+                reason: FailReason::UnverifiedTraitPath { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn break_test_m09_replay_restart_rejects_window_reset_reused_pid_expired_ttl_and_altered_bytes()
+    {
+        let m09 = row_by_id("M09");
+
+        // 1. Replay window reset on restart in positive subcase (`post_restart_window_floor = 2`).
+        let mut reset_win = passing_evidence_for(&m09);
+        reset_win.subcases[0]
+            .qm_restart
+            .as_mut()
+            .unwrap()
+            .post_restart_window_floor = 2;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(reset_win)).status,
+            RowStatus::Fail {
+                reason: FailReason::QmRestartInvariantViolated { .. },
+                ..
+            }
+        ));
+
+        // 2. Reused pre-restart ingress PID in positive subcase.
+        let mut reused_in = passing_evidence_for(&m09);
+        let pre_in = reused_in.subcases[0]
+            .qm_restart
+            .as_ref()
+            .unwrap()
+            .pre_restart_ingress_pid;
+        reused_in.subcases[0]
+            .qm_restart
+            .as_mut()
+            .unwrap()
+            .post_restart_ingress_pid = pre_in;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(reused_in)).status,
+            RowStatus::Fail {
+                reason: FailReason::QmRestartInvariantViolated { ref detail, .. },
+                ..
+            } if detail.contains("reused or duplicate OS PID")
+        ));
+
+        // 3. Reused pre-restart egress PID in positive subcase.
+        let mut reused_eg = passing_evidence_for(&m09);
+        let pre_eg = reused_eg.subcases[0]
+            .qm_restart
+            .as_ref()
+            .unwrap()
+            .pre_restart_egress_pid;
+        reused_eg.subcases[0]
+            .qm_restart
+            .as_mut()
+            .unwrap()
+            .post_restart_egress_pid = pre_eg;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(reused_eg)).status,
+            RowStatus::Fail {
+                reason: FailReason::QmRestartInvariantViolated { ref detail, .. },
+                ..
+            } if detail.contains("reused or duplicate OS PID")
+        ));
+
+        // 4. Pre-restart QM workers not retired cleanly before replacement spawn.
+        let mut dirty_retire = passing_evidence_for(&m09);
+        dirty_retire.subcases[0]
+            .qm_restart
+            .as_mut()
+            .unwrap()
+            .pre_restart_workers_exited_cleanly = false;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(dirty_retire)).status,
+            RowStatus::Fail {
+                reason: FailReason::QmRestartInvariantViolated { .. },
+                ..
+            }
+        ));
+
+        // 5. Non-persistent safety receiver (different recipient PID on frame 1).
+        let mut changed_rx = passing_evidence_for(&m09);
+        changed_rx.subcases[0].deliveries[1].recipient_id = "sub-pid-9999".to_owned();
+        changed_rx.subcases[0].frame_observations[1].deliveries[0].recipient_id =
+            "sub-pid-9999".to_owned();
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(changed_rx)).status,
+            RowStatus::Fail {
+                reason: FailReason::DeliveryCountMismatch { .. },
+                ..
+            }
+        ));
+
+        // 6. One altered protected payload byte on post-restart frame 1.
+        let mut altered_payload_f1 = passing_evidence_for(&m09);
+        altered_payload_f1.subcases[0].frame_observations[1]
+            .black_channel_frames
+            .as_mut()
+            .unwrap()
+            .last_shm_ingress_bytes[FrameKind::Topic.header_size()] ^= 0x01;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(altered_payload_f1)).status,
+            RowStatus::Fail {
+                reason: FailReason::BlackChannelFrameMissingOrMismatch { .. },
+                ..
+            }
+        ));
+
+        // 7. One altered outer metadata byte on post-restart frame 1.
+        let mut altered_meta_f1 = passing_evidence_for(&m09);
+        altered_meta_f1.subcases[0].frame_observations[1]
+            .black_channel_frames
+            .as_mut()
+            .unwrap()
+            .last_outer_metadata_bytes[0] ^= 0x01;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(altered_meta_f1)).status,
+            RowStatus::Fail {
+                reason: FailReason::BlackChannelFrameMissingOrMismatch { .. },
+                ..
+            }
+        ));
+
+        // 8. Replay fault: expired TTL at judgment time MUST FAIL (expiry cannot masquerade as Replay).
+        let mut expired_replay = passing_evidence_for(&m09);
+        let rr = expired_replay
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::Replay)
+            .unwrap()
+            .replay_restart
+            .as_mut()
+            .unwrap();
+        rr.receiver_judged_at_ms =
+            rr.replayed_frame_created_ms + u64::from(rr.replayed_frame_ttl_ms) + 1;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(expired_replay)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::Replay,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("expired")
+        ));
+
+        // 9. Replay fault: reused pre-restart PID MUST FAIL.
+        let mut reused_replay_pid = passing_evidence_for(&m09);
+        let rr_pid = reused_replay_pid
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::Replay)
+            .unwrap()
+            .replay_restart
+            .as_mut()
+            .unwrap();
+        rr_pid.qm_restart.post_restart_ingress_pid = rr_pid.qm_restart.pre_restart_ingress_pid;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(reused_replay_pid)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::Replay,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 10. Replay fault: pre-corrupted E2E frame masquerading as Replay MUST FAIL.
+        let mut corrupt_replay = passing_evidence_for(&m09);
+        let replay_check = corrupt_replay
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::Replay)
+            .unwrap();
+        replay_check.pre_fault_e2e.as_mut().unwrap().frame_bytes[24] ^= 0x01;
+        replay_check
+            .replay_restart
+            .as_mut()
+            .unwrap()
+            .observed_receiver_frame_bytes[24] ^= 0x01;
+        assert!(matches!(
+            evaluate_row(m09, ProbeOutcome::Executed(corrupt_replay)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::Replay,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn break_test_m09_wrong_data_id_rejects_acceptance_corrupt_expired_reused_pid_and_window_mutation()
+     {
+        let m09 = row_by_id("M09");
+
+        // 1. Wrong Data-ID accepted (`observed_deliveries == 1`, no refusal) MUST FAIL.
+        let mut accepted = passing_evidence_for(&m09);
+        let check = accepted
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::WrongDataId)
+            .unwrap();
+        check.observed_deliveries = 1;
+        check.observed_refusal_cause = None;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(accepted)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::WrongDataId,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 2. Corrupted CRC frame masquerading as WrongDataId MUST FAIL.
+        let mut corrupt_wd = passing_evidence_for(&m09);
+        let wd = corrupt_wd
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::WrongDataId)
+            .unwrap()
+            .wrong_data_id
+            .as_mut()
+            .unwrap();
+        wd.frame_bytes[24] ^= 0x01;
+        wd.observed_receiver_frame_bytes[24] ^= 0x01;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(corrupt_wd)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::WrongDataId,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 3. Expired TTL frame masquerading as WrongDataId MUST FAIL.
+        let mut expired_wd = passing_evidence_for(&m09);
+        let wd_exp = expired_wd
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::WrongDataId)
+            .unwrap()
+            .wrong_data_id
+            .as_mut()
+            .unwrap();
+        wd_exp.receiver_judged_at_ms = wd_exp.frame_created_ms + u64::from(wd_exp.frame_ttl_ms) + 1;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(expired_wd)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::WrongDataId,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("expired")
+        ));
+
+        // 4. Mutated seeded replay window on WrongDataId MUST FAIL.
+        let mut mutated_win = passing_evidence_for(&m09);
+        mutated_win
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::WrongDataId)
+            .unwrap()
+            .replay_window
+            .as_mut()
+            .unwrap()
+            .after_high_water = 2;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(mutated_win)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::WrongDataId,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 5. Reused pre-restart PID on WrongDataId MUST FAIL.
+        let mut reused_pid = passing_evidence_for(&m09);
+        let r = reused_pid
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::WrongDataId)
+            .unwrap()
+            .wrong_data_id
+            .as_mut()
+            .unwrap()
+            .qm_restart
+            .as_mut()
+            .unwrap();
+        r.post_restart_egress_pid = r.pre_restart_egress_pid;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(reused_pid)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::WrongDataId,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 6. Failed follow-up valid admission at the same counter MUST FAIL.
+        let mut bad_followup = passing_evidence_for(&m09);
+        bad_followup
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::WrongDataId)
+            .unwrap()
+            .wrong_data_id
+            .as_mut()
+            .unwrap()
+            .followup_valid_admitted = false;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(bad_followup)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::WrongDataId,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 7. Altered outer metadata byte across transit on WrongDataId MUST FAIL.
+        let mut altered_meta = passing_evidence_for(&m09);
+        altered_meta
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::WrongDataId)
+            .unwrap()
+            .wrong_data_id
+            .as_mut()
+            .unwrap()
+            .observed_outer_metadata_bytes[0] ^= 0x01;
+        assert!(matches!(
+            evaluate_row(m09, ProbeOutcome::Executed(altered_meta)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::WrongDataId,
                     ..
                 },
                 ..

@@ -138,6 +138,8 @@ pub enum ScenarioFaultKind {
     BitFlip,
     /// Replay an already-admitted Profile 1 sequence stamp and verify zero delivery with intact replay window.
     Replay,
+    /// Seal a valid E2E Profile 1 frame under a wrong Data-ID and verify `WrongDataId` refusal with intact replay window.
+    WrongDataId,
     /// Mutate shared ingress source memory mid-copy (`SourceAccess`) and verify receiver rejects `DATA_LOSS`.
     MidCopySourceMutation,
     /// Mutate Zenoh key expression vs encoded `UAttributes` and verify fail-closed rejection with zero delivery.
@@ -166,6 +168,7 @@ impl ScenarioFaultKind {
             Self::CodecAbortAfterReserve => FaultInjectionKind::CodecAbortAfterReserve,
             Self::BitFlip => FaultInjectionKind::BitFlip,
             Self::Replay => FaultInjectionKind::Replay,
+            Self::WrongDataId => FaultInjectionKind::WrongDataId,
             Self::MidCopySourceMutation => FaultInjectionKind::MidCopySourceMutation,
             Self::KeyMutation => FaultInjectionKind::KeyMutation,
             Self::UnknownMetadata => FaultInjectionKind::UnknownMetadata,
@@ -253,6 +256,10 @@ pub struct ScenarioConfig {
     /// When `true`, asserts byte-equality of outer `UAttributes` metadata across the path.
     #[serde(default)]
     pub verify_outer_metadata_equality: bool,
+    /// When `true`, restarts the QM streamer workers mid-scenario with verified distinct new PIDs
+    /// while keeping the safety receiver and its E2E replay window persistent (`M09`).
+    #[serde(default)]
+    pub restart_qm_workers: bool,
     /// Independently pre-configured Publish route identity and encoding selectors.
     pub route: ScenarioRouteConfig,
     /// Positive delivery subcases executed by the scenario runner.
@@ -340,6 +347,19 @@ impl ScenarioConfig {
                     );
                 }
             }
+        }
+        if self.restart_qm_workers
+            && (self.topology != TopologyKind::BlackChannelFourProcess
+                || self.wire != WireKind::Protobuf
+                || !self.verify_outer_metadata_equality)
+        {
+            return Err(
+                "restart_qm_workers requires black_channel_four_process + protobuf + verify_outer_metadata_equality=true"
+                    .to_owned(),
+            );
+        }
+        if self.row_id == "M09" && !self.restart_qm_workers {
+            return Err("M09 FAIL: scenario requires restart_qm_workers = true".to_owned());
         }
         Ok(())
     }
@@ -501,10 +521,32 @@ impl ScenarioConfig {
                     uses_e2e = true;
                 }
                 ScenarioFaultKind::Replay => {
-                    if self.wire != WireKind::Native
+                    let native_direct_replay = self.topology == TopologyKind::DirectTwoProcess
+                        && self.wire == WireKind::Native
+                        && fault.protection == ProtectionKind::E2eProfile1;
+                    let black_channel_restart_replay = self.topology
+                        == TopologyKind::BlackChannelFourProcess
+                        && self.wire == WireKind::Protobuf
+                        && self.restart_qm_workers
+                        && fault.protection == ProtectionKind::E2eProfile1;
+                    if !native_direct_replay && !black_channel_restart_replay {
+                        return Err(
+                            "replay fault requires (direct_two_process + native + e2e_profile1) or (black_channel_four_process + protobuf + restart_qm_workers + e2e_profile1)"
+                                .to_owned(),
+                        );
+                    }
+                    uses_e2e = true;
+                }
+                ScenarioFaultKind::WrongDataId => {
+                    if self.topology != TopologyKind::BlackChannelFourProcess
+                        || self.wire != WireKind::Protobuf
+                        || !self.restart_qm_workers
                         || fault.protection != ProtectionKind::E2eProfile1
                     {
-                        return Err("replay fault requires native + e2e_profile1".to_owned());
+                        return Err(
+                            "wrong_data_id fault requires black_channel_four_process + protobuf + restart_qm_workers + e2e_profile1"
+                                .to_owned(),
+                        );
                     }
                     uses_e2e = true;
                 }
@@ -865,5 +907,81 @@ mod tests {
         let err_ttl = ScenarioConfig::parse_json(&protected_ttl_m01.to_string())
             .expect_err("M01 protected expired_ttl must be rejected");
         assert!(err_ttl.contains("expired_ttl fault requires"));
+    }
+
+    #[test]
+    fn schema_validates_m09_restart_and_wrong_data_id_and_rejects_misconfigurations() {
+        let valid_m09 = serde_json::json!({
+            "name": "black-channel-iceoryx2-zenoh-replay-restart",
+            "row_id": "M09",
+            "topology": "black_channel_four_process",
+            "wire": "protobuf",
+            "ingress_transport": "iceoryx2",
+            "classic_transport": "zenoh",
+            "egress_transport": "iceoryx2",
+            "verify_outer_metadata_equality": true,
+            "restart_qm_workers": true,
+            "route": {
+                "authority": "veh.tck",
+                "type_id": "0x10AB",
+                "instance_id": 1,
+                "major_version": 1,
+                "resource_id": "0x8001",
+                "ttl_ms": 30000,
+                "protected_encoding_id": "0xF102"
+            },
+            "subcases": [
+                {
+                    "id": "black_channel_replay_survives_qm_restart",
+                    "protection": "e2e_profile1",
+                    "status_prefix": "up-tck-m09-replay-restart",
+                    "hop_ids": [
+                        "iceoryx2_ingress_to_qm_streamer",
+                        "qm_streamer_to_iceoryx2_egress"
+                    ]
+                }
+            ],
+            "faults": [
+                {
+                    "kind": "replay",
+                    "protection": "e2e_profile1",
+                    "status_prefix": "up-tck-m09-replay"
+                },
+                {
+                    "kind": "wrong_data_id",
+                    "protection": "e2e_profile1",
+                    "status_prefix": "up-tck-m09-wrong-did"
+                }
+            ]
+        });
+        let parsed =
+            ScenarioConfig::parse_json(&valid_m09.to_string()).expect("valid M09 scenario");
+        assert!(parsed.restart_qm_workers);
+        assert!(parsed.verify_outer_metadata_equality);
+        assert_eq!(parsed.faults[1].kind, ScenarioFaultKind::WrongDataId);
+
+        // M09 without restart_qm_workers=true must be rejected.
+        let mut no_restart = valid_m09.clone();
+        no_restart["restart_qm_workers"] = serde_json::json!(false);
+        let err_no_restart = ScenarioConfig::parse_json(&no_restart.to_string())
+            .expect_err("M09 without restart_qm_workers must fail");
+        assert!(err_no_restart.contains("M09 FAIL"));
+
+        // restart_qm_workers without verify_outer_metadata_equality must be rejected.
+        let mut no_meta_eq = valid_m09.clone();
+        no_meta_eq["verify_outer_metadata_equality"] = serde_json::json!(false);
+        assert!(ScenarioConfig::parse_json(&no_meta_eq.to_string()).is_err());
+
+        // wrong_data_id with plain protection must be rejected.
+        let mut plain_wd = valid_m09;
+        plain_wd["route"]["plain_encoding_id"] = serde_json::json!(2);
+        plain_wd["faults"][1]["protection"] = serde_json::json!("plain");
+        assert!(ScenarioConfig::parse_json(&plain_wd.to_string()).is_err());
+
+        // restart_qm_workers on direct_two_process must be rejected.
+        let mut direct_restart: serde_json::Value =
+            serde_json::from_str(DIRECT_ICEORYX2_PROTOBUF_JSON).expect("direct");
+        direct_restart["restart_qm_workers"] = serde_json::json!(true);
+        assert!(ScenarioConfig::parse_json(&direct_restart.to_string()).is_err());
     }
 }
