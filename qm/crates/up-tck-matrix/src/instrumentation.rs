@@ -269,6 +269,45 @@ pub struct TxApiCounters {
     pub committed_payload_bytes: usize,
 }
 
+impl TxApiCounters {
+    /// Computes per-frame deltas from a `before` snapshot while preserving the
+    /// cumulative route `prepare_tx_calls` count on the persistent route.
+    #[must_use]
+    pub const fn delta_since(&self, before: &Self) -> Self {
+        Self {
+            prepare_tx_calls: self.prepare_tx_calls,
+            retire_tx_calls: self.retire_tx_calls.saturating_sub(before.retire_tx_calls),
+            reserve_attempts: self
+                .reserve_attempts
+                .saturating_sub(before.reserve_attempts),
+            reserve_calls: self.reserve_calls.saturating_sub(before.reserve_calls),
+            reserve_refusals: self
+                .reserve_refusals
+                .saturating_sub(before.reserve_refusals),
+            slot_mut_calls: self.slot_mut_calls.saturating_sub(before.slot_mut_calls),
+            slot_mut_refusals: self
+                .slot_mut_refusals
+                .saturating_sub(before.slot_mut_refusals),
+            commit_calls: self.commit_calls.saturating_sub(before.commit_calls),
+            commit_refusals: self.commit_refusals.saturating_sub(before.commit_refusals),
+            commit_consumed_failures: self
+                .commit_consumed_failures
+                .saturating_sub(before.commit_consumed_failures),
+            abort_calls: self.abort_calls.saturating_sub(before.abort_calls),
+            abort_refusals: self.abort_refusals.saturating_sub(before.abort_refusals),
+            abort_consumed_failures: self
+                .abort_consumed_failures
+                .saturating_sub(before.abort_consumed_failures),
+            foreign_token_refusals: self
+                .foreign_token_refusals
+                .saturating_sub(before.foreign_token_refusals),
+            committed_payload_bytes: self
+                .committed_payload_bytes
+                .saturating_sub(before.committed_payload_bytes),
+        }
+    }
+}
+
 /// Pass-through wrapper implementing [`up_core::Tx`] that counts API-level
 /// trait calls, refusals, and committed payload bytes while delegating strictly
 /// to `inner`.
@@ -475,6 +514,51 @@ pub struct RxApiCounters {
     pub copied_payload_bytes: usize,
     /// Number of successful `Rx::release` calls.
     pub release_calls: u32,
+}
+
+impl RxApiCounters {
+    /// Computes per-frame deltas from a `before` snapshot while preserving the
+    /// cumulative route `prepare_rx*` counts on the persistent route.
+    #[must_use]
+    pub const fn delta_since(&self, before: &Self) -> Self {
+        Self {
+            prepare_rx_calls: self.prepare_rx_calls,
+            prepare_rx_held_calls: self.prepare_rx_held_calls,
+            prepare_rx_source_access_calls: self.prepare_rx_source_access_calls,
+            retire_rx_calls: self.retire_rx_calls.saturating_sub(before.retire_rx_calls),
+            drain_profile_calls: self
+                .drain_profile_calls
+                .saturating_sub(before.drain_profile_calls),
+            drain_mark_calls: self
+                .drain_mark_calls
+                .saturating_sub(before.drain_mark_calls),
+            poll_calls: self.poll_calls.saturating_sub(before.poll_calls),
+            poll_hits: self.poll_hits.saturating_sub(before.poll_hits),
+            meta_calls: self.meta_calls.saturating_sub(before.meta_calls),
+            metadata_bytes_calls: self
+                .metadata_bytes_calls
+                .saturating_sub(before.metadata_bytes_calls),
+            lease_evidence_calls: self
+                .lease_evidence_calls
+                .saturating_sub(before.lease_evidence_calls),
+            lease_evidence_held_calls: self
+                .lease_evidence_held_calls
+                .saturating_sub(before.lease_evidence_held_calls),
+            lease_evidence_source_access_calls: self
+                .lease_evidence_source_access_calls
+                .saturating_sub(before.lease_evidence_source_access_calls),
+            payload_borrow_calls: self
+                .payload_borrow_calls
+                .saturating_sub(before.payload_borrow_calls),
+            copy_payload_into_calls: self
+                .copy_payload_into_calls
+                .saturating_sub(before.copy_payload_into_calls),
+            copied_payload_bytes: self
+                .copied_payload_bytes
+                .saturating_sub(before.copied_payload_bytes),
+            release_calls: self.release_calls.saturating_sub(before.release_calls),
+        }
+    }
 }
 
 /// Pass-through wrapper implementing [`up_core::Rx`] with `Cell`-backed counters

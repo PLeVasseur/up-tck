@@ -21,7 +21,7 @@ use crate::instrumentation::{
     CountingRx, CountingTx, PointerIdentityObservation, RefusingRx, RxApiCounters, TxApiCounters,
     measure_cold_alloc_window, verify_counting_allocator_installed,
 };
-use crate::model::{ReplayWindowSnapshot, TraitOp, TraitRefusalOutcome};
+use crate::model::{ObservedReplayRefusal, ReplayWindowSnapshot, TraitOp, TraitRefusalOutcome};
 use crate::process_harness::{
     encode_hex, is_worker_cancelled, wait_for_ready_or_cancel, write_ready_file_atomic,
 };
@@ -212,6 +212,12 @@ pub struct RestartSenderReport {
     /// Hex-encoded SHM payload bytes of follow-up Frame 2b (fault modes).
     #[serde(default)]
     pub followup_egress_hex: Option<String>,
+    /// Per-frame `Tx` counters for follow-up Frame 2b (fault modes).
+    #[serde(default)]
+    pub followup_tx_counters: Option<TxApiCounters>,
+    /// Rust `GlobalAlloc` calls measured during follow-up Frame 2b hot send (fault modes).
+    #[serde(default)]
+    pub followup_hot_alloc_calls: Option<usize>,
     /// E2E `DataId` sealed into Frame 2 (or 2a).
     pub phase2_data_id: u32,
 }
@@ -424,12 +430,20 @@ pub struct RestartReceiverReport {
     pub phase1_encoding: Option<u16>,
     /// Admitted E2E `DataId` for Frame 1.
     pub phase1_data_id: Option<u32>,
+    /// Wall-clock timestamp (ms) when the persistent safety receiver judged Frame 1.
+    pub phase1_judged_at_ms: u64,
     /// Persistent `ReplayWindow::floor()` after pre-restart Frame 1 admission.
     pub pre_restart_window_floor: u64,
     /// Persistent `ReplayWindow::high()` after pre-restart Frame 1 admission.
     pub pre_restart_window_high: u64,
     /// Persistent `ReplayWindow::seen_mask()` after pre-restart Frame 1 admission.
     pub pre_restart_window_bitmap: u64,
+    /// Persistent `ReplayWindow::floor()` immediately before judging post-restart Frame 2 (or 2a).
+    pub pre_judgment_window_floor: u64,
+    /// Persistent `ReplayWindow::high()` immediately before judging post-restart Frame 2 (or 2a).
+    pub pre_judgment_window_high: u64,
+    /// Persistent `ReplayWindow::seen_mask()` immediately before judging post-restart Frame 2 (or 2a).
+    pub pre_judgment_window_bitmap: u64,
     /// Per-frame `Rx` counters for post-restart Frame 2 (or Frame 2a on faults).
     pub phase2_rx_counters: RxApiCounters,
     /// Rust `GlobalAlloc` calls measured during post-restart Frame 2 (or 2a) hot receive.
@@ -440,6 +454,9 @@ pub struct RestartReceiverReport {
     pub phase2_delivered: u32,
     /// Refusal tag for post-restart Frame 2 (or 2a).
     pub phase2_refusal: String,
+    /// Exact `ReplayRefusal` variant observed for Frame 2a when replay was refused.
+    #[serde(default)]
+    pub phase2_replay_refusal: Option<ObservedReplayRefusal>,
     /// Hex-encoded outer `UAttributes` metadata bytes observed for post-restart Frame 2 (or 2a).
     pub phase2_meta_hex: String,
     /// Hex-encoded SHM wire payload bytes observed for post-restart Frame 2 (or 2a).
@@ -460,8 +477,36 @@ pub struct RestartReceiverReport {
     pub post_restart_window_bitmap: u64,
     /// Whether a subsequent valid follow-up frame (Frame 2b) was cleanly admitted on the persistent window.
     pub followup_valid_admitted: bool,
+    /// Per-frame `Rx` counters for follow-up Frame 2b (fault modes).
+    #[serde(default)]
+    pub followup_rx_counters: Option<RxApiCounters>,
+    /// Rust `GlobalAlloc` calls measured during follow-up Frame 2b hot receive (fault modes).
+    #[serde(default)]
+    pub followup_hot_alloc_calls: Option<usize>,
+    /// Observed `Held` pointer identity for follow-up Frame 2b (fault modes).
+    #[serde(default)]
+    pub followup_held_pointer_identity: Option<PointerIdentityObservation>,
+    /// Hex-encoded outer `UAttributes` metadata bytes observed for follow-up Frame 2b.
+    #[serde(default)]
+    pub followup_meta_hex: Option<String>,
+    /// Hex-encoded SHM wire payload bytes observed for follow-up Frame 2b.
+    #[serde(default)]
+    pub followup_ingress_hex: Option<String>,
+    /// Admitted encoding ID for follow-up Frame 2b, if accepted.
+    #[serde(default)]
+    pub followup_encoding: Option<u16>,
+    /// Admitted E2E `DataId` for follow-up Frame 2b, if accepted.
+    #[serde(default)]
+    pub followup_data_id: Option<u32>,
+    /// Wall-clock timestamp (ms) when the persistent safety receiver judged follow-up Frame 2b.
+    #[serde(default)]
+    pub followup_judged_at_ms: Option<u64>,
+    /// Persistent `ReplayWindow::floor()` after admitting valid follow-up Frame 2b.
+    pub followup_after_window_floor: u64,
     /// Persistent `ReplayWindow::high()` after admitting valid follow-up Frame 2b.
     pub followup_after_high_water: u64,
+    /// Persistent `ReplayWindow::seen_mask()` after admitting valid follow-up Frame 2b.
+    pub followup_after_window_bitmap: u64,
     /// Hex-encoded admitted inner Protobuf payload bytes for follow-up Frame 2b.
     #[serde(default)]
     pub followup_inner_hex: Option<String>,
@@ -555,80 +600,6 @@ fn parse_uuid_from_barrier(text: &str, prefix: &str) -> Result<UUID, String> {
     let msb = parse_u64_key(text, &format!("{prefix}_msb"))?;
     let lsb = parse_u64_key(text, &format!("{prefix}_lsb"))?;
     Ok(UUID::from_words(msb, lsb))
-}
-
-fn delta_tx_counters(before: &TxApiCounters, after: &TxApiCounters) -> TxApiCounters {
-    TxApiCounters {
-        prepare_tx_calls: after.prepare_tx_calls,
-        retire_tx_calls: after.retire_tx_calls.saturating_sub(before.retire_tx_calls),
-        reserve_attempts: after
-            .reserve_attempts
-            .saturating_sub(before.reserve_attempts),
-        reserve_calls: after.reserve_calls.saturating_sub(before.reserve_calls),
-        reserve_refusals: after
-            .reserve_refusals
-            .saturating_sub(before.reserve_refusals),
-        slot_mut_calls: after.slot_mut_calls.saturating_sub(before.slot_mut_calls),
-        slot_mut_refusals: after
-            .slot_mut_refusals
-            .saturating_sub(before.slot_mut_refusals),
-        commit_calls: after.commit_calls.saturating_sub(before.commit_calls),
-        commit_refusals: after.commit_refusals.saturating_sub(before.commit_refusals),
-        commit_consumed_failures: after
-            .commit_consumed_failures
-            .saturating_sub(before.commit_consumed_failures),
-        abort_calls: after.abort_calls.saturating_sub(before.abort_calls),
-        abort_refusals: after.abort_refusals.saturating_sub(before.abort_refusals),
-        abort_consumed_failures: after
-            .abort_consumed_failures
-            .saturating_sub(before.abort_consumed_failures),
-        foreign_token_refusals: after
-            .foreign_token_refusals
-            .saturating_sub(before.foreign_token_refusals),
-        committed_payload_bytes: after
-            .committed_payload_bytes
-            .saturating_sub(before.committed_payload_bytes),
-    }
-}
-
-fn delta_rx_counters(before: &RxApiCounters, after: &RxApiCounters) -> RxApiCounters {
-    RxApiCounters {
-        prepare_rx_calls: after.prepare_rx_calls,
-        prepare_rx_held_calls: after.prepare_rx_held_calls,
-        prepare_rx_source_access_calls: after.prepare_rx_source_access_calls,
-        retire_rx_calls: after.retire_rx_calls.saturating_sub(before.retire_rx_calls),
-        drain_profile_calls: after
-            .drain_profile_calls
-            .saturating_sub(before.drain_profile_calls),
-        drain_mark_calls: after
-            .drain_mark_calls
-            .saturating_sub(before.drain_mark_calls),
-        poll_calls: after.poll_calls.saturating_sub(before.poll_calls),
-        poll_hits: after.poll_hits.saturating_sub(before.poll_hits),
-        meta_calls: after.meta_calls.saturating_sub(before.meta_calls),
-        metadata_bytes_calls: after
-            .metadata_bytes_calls
-            .saturating_sub(before.metadata_bytes_calls),
-        lease_evidence_calls: after
-            .lease_evidence_calls
-            .saturating_sub(before.lease_evidence_calls),
-        lease_evidence_held_calls: after
-            .lease_evidence_held_calls
-            .saturating_sub(before.lease_evidence_held_calls),
-        lease_evidence_source_access_calls: after
-            .lease_evidence_source_access_calls
-            .saturating_sub(before.lease_evidence_source_access_calls),
-        payload_borrow_calls: after
-            .payload_borrow_calls
-            .saturating_sub(before.payload_borrow_calls),
-        copy_payload_into_calls: after
-            .copy_payload_into_calls
-            .saturating_sub(before.copy_payload_into_calls),
-        copied_payload_bytes: after
-            .copied_payload_bytes
-            .saturating_sub(before.copied_payload_bytes),
-        release_calls: after.release_calls.saturating_sub(before.release_calls),
-    }
 }
 
 struct DoneFileGuard<'a> {
@@ -967,7 +938,7 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                 "safety-sender-e2e-restart-1",
             )?;
             let tx_after_p1 = tx.counters();
-            let phase1_tx_counters = delta_tx_counters(&tx_before_p1, &tx_after_p1);
+            let phase1_tx_counters = tx_after_p1.delta_since(&tx_before_p1);
             let phase1_meta_hex = encode_hex(&sealed1.meta_bytes);
             let phase1_egress_hex = encode_hex(&sealed1.framed_payload);
             write_ready_file_atomic(Path::new(&spec.sent_file), &format!("pid={pid}\n"))?;
@@ -995,6 +966,8 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                 phase2_data_id,
                 followup_meta_hex,
                 followup_egress_hex,
+                followup_tx_counters,
+                followup_hot_alloc_calls,
             ) = match action {
                 RestartSenderAction::Valid { second_nonce } => {
                     let uuid2 = parse_uuid_from_barrier(&barrier_text, "uuid2")?;
@@ -1032,11 +1005,13 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                     write_ready_file_atomic(Path::new(gen2_sent_file), &format!("pid={pid}\n"))?;
                     (
                         2_u32,
-                        delta_tx_counters(&tx_before_p2, &tx_after_p2),
+                        tx_after_p2.delta_since(&tx_before_p2),
                         hot2.alloc_calls,
                         encode_hex(&sealed2.meta_bytes),
                         encode_hex(&sealed2.framed_payload),
                         sealed2.data_id.raw,
+                        None,
+                        None,
                         None,
                         None,
                     )
@@ -1084,8 +1059,9 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                     .map_err(|code| {
                         format!("FrameMeta::describe(replay-followup) failed: {code:?}")
                     })?;
+                    let tx_before_fu = tx.counters();
                     let meta_ref3 = frame_meta3.as_frame_ref();
-                    let _hot3 = publish_over_tx_hot(
+                    let hot3 = publish_over_tx_hot(
                         &mut tx,
                         route,
                         &meta_ref3,
@@ -1093,19 +1069,22 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                         &sealed3.framed_payload,
                         "safety-sender-e2e-restart-replay-followup",
                     )?;
+                    let tx_after_fu = tx.counters();
                     write_ready_file_atomic(
                         Path::new(sent_followup_file),
                         &format!("pid={pid}\n"),
                     )?;
                     (
                         3_u32,
-                        delta_tx_counters(&tx_before_p2, &tx_after_p2),
+                        tx_after_p2.delta_since(&tx_before_p2),
                         hot2.alloc_calls,
                         phase1_meta_hex.clone(),
                         phase1_egress_hex.clone(),
                         sealed1.data_id.raw,
                         Some(encode_hex(&sealed3.meta_bytes)),
                         Some(encode_hex(&sealed3.framed_payload)),
+                        Some(tx_after_fu.delta_since(&tx_before_fu)),
+                        Some(hot3.alloc_calls),
                     )
                 }
                 RestartSenderAction::WrongDataIdThenFollowup {
@@ -1174,8 +1153,9 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                     .map_err(|code| {
                         format!("FrameMeta::describe(wrong-did-followup) failed: {code:?}")
                     })?;
+                    let tx_before_fu = tx.counters();
                     let meta_ref3 = frame_meta3.as_frame_ref();
-                    let _hot3 = publish_over_tx_hot(
+                    let hot3 = publish_over_tx_hot(
                         &mut tx,
                         route,
                         &meta_ref3,
@@ -1183,19 +1163,22 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                         &sealed3.framed_payload,
                         "safety-sender-e2e-restart-wrong-did-followup",
                     )?;
+                    let tx_after_fu = tx.counters();
                     write_ready_file_atomic(
                         Path::new(sent_followup_file),
                         &format!("pid={pid}\n"),
                     )?;
                     (
                         3_u32,
-                        delta_tx_counters(&tx_before_p2, &tx_after_p2),
+                        tx_after_p2.delta_since(&tx_before_p2),
                         hot2.alloc_calls,
                         encode_hex(&sealed_wrong.meta_bytes),
                         encode_hex(&sealed_wrong.framed_payload),
                         sealed_wrong.data_id.raw,
                         Some(encode_hex(&sealed3.meta_bytes)),
                         Some(encode_hex(&sealed3.framed_payload)),
+                        Some(tx_after_fu.delta_since(&tx_before_fu)),
+                        Some(hot3.alloc_calls),
                     )
                 }
             };
@@ -1214,7 +1197,10 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                 meta_hex: phase2_meta_hex.clone(),
                 egress_hex: phase2_egress_hex.clone(),
                 tx_counters: tx.counters(),
-                hot_alloc_calls: hot1.alloc_calls.max(phase2_hot_alloc_calls),
+                hot_alloc_calls: hot1
+                    .alloc_calls
+                    .max(phase2_hot_alloc_calls)
+                    .max(followup_hot_alloc_calls.unwrap_or(0)),
                 cold_alloc_calls: cold1
                     .alloc_calls
                     .saturating_add(cold2.alloc_calls)
@@ -1230,6 +1216,8 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                     phase2_egress_hex,
                     followup_meta_hex,
                     followup_egress_hex,
+                    followup_tx_counters,
+                    followup_hot_alloc_calls,
                     phase2_data_id,
                 }),
                 ..Default::default()
@@ -2014,12 +2002,13 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 )
             })?;
             let rx_after_p1 = rx.counters();
-            let phase1_rx_counters = delta_rx_counters(&rx_before_p1, &rx_after_p1);
+            let phase1_rx_counters = rx_after_p1.delta_since(&rx_before_p1);
             let meta1_slice = &frame1.metadata[..frame1.metadata_len];
             let payload1_slice = &frame1.payload[..frame1.payload_len];
             let phase1_meta_hex = encode_hex(meta1_slice);
             let phase1_ingress_hex = encode_hex(payload1_slice);
             let now1 = current_epoch_ms()?;
+            let phase1_judged_at_ms = now1.as_millis();
             let admitted1 = admit_protected_publish_frame_with_replay_at(
                 &route_cfg,
                 first_uuid,
@@ -2065,7 +2054,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 )
             })?;
             let rx_after_p2 = rx.counters();
-            let phase2_rx_counters = delta_rx_counters(&rx_before_p2, &rx_after_p2);
+            let phase2_rx_counters = rx_after_p2.delta_since(&rx_before_p2);
             let meta2_slice = &frame2.metadata[..frame2.metadata_len];
             let payload2_slice = &frame2.payload[..frame2.payload_len];
             let phase2_meta_hex = encode_hex(meta2_slice);
@@ -2073,9 +2062,31 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
             let phase2_judged_at_ms = current_epoch_ms()?.as_millis();
             let now2 = EpochMs::from_millis(phase2_judged_at_ms);
 
+            struct FollowupReceiveResult {
+                admitted: bool,
+                rx_counters: RxApiCounters,
+                hot_alloc_calls: usize,
+                held_pointer_identity: PointerIdentityObservation,
+                meta_hex: String,
+                ingress_hex: String,
+                encoding: Option<u16>,
+                data_id: Option<u32>,
+                judged_at_ms: u64,
+                after_floor: u64,
+                after_high: u64,
+                after_bitmap: u64,
+                inner_hex: Option<String>,
+            }
+
+            let (pre_judgment_window_floor, pre_judgment_window_high, pre_judgment_window_bitmap) =
+                window.as_ref().map_or((0, 0, 0), |w| {
+                    (w.floor().get(), w.high().get(), w.seen_mask())
+                });
+
             let (
                 phase2_delivered,
                 phase2_refusal,
+                phase2_replay_refusal,
                 phase2_encoding,
                 phase2_data_id,
                 phase2_inner_hex,
@@ -2083,9 +2094,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 post_restart_window_high,
                 post_restart_window_bitmap,
                 replay_window_snap,
-                followup_valid_admitted,
-                followup_after_high_water,
-                followup_inner_hex,
+                followup,
             ) = match action {
                 RestartReceiverAction::Valid => {
                     let uuid2 = parse_uuid_from_barrier(&barrier_text, "uuid2")?;
@@ -2105,6 +2114,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                         Ok(admitted2) => (
                             1_u32,
                             "none".to_owned(),
+                            None,
                             Some(admitted2.encoding.0),
                             Some(admitted2.data_id.raw),
                             encode_hex(&admitted2.inner_bytes),
@@ -2112,24 +2122,29 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                             p2_high,
                             p2_mask,
                             None,
-                            false,
-                            0_u64,
                             None,
                         ),
-                        Err(err) => (
-                            0_u32,
-                            err.tag().to_owned(),
-                            None,
-                            None,
-                            String::new(),
-                            p2_floor,
-                            p2_high,
-                            p2_mask,
-                            None,
-                            false,
-                            0_u64,
-                            None,
-                        ),
+                        Err(err) => {
+                            let rr_kind = match err {
+                                ProtectedAdmissionError::ReplayViolation(refusal) => {
+                                    Some(ObservedReplayRefusal::from_replay_refusal(refusal))
+                                }
+                                _ => None,
+                            };
+                            (
+                                0_u32,
+                                err.tag().to_owned(),
+                                rr_kind,
+                                None,
+                                None,
+                                String::new(),
+                                p2_floor,
+                                p2_high,
+                                p2_mask,
+                                None,
+                                None,
+                            )
+                        }
                     }
                 }
                 RestartReceiverAction::ExpectReplayThenFollowup {
@@ -2137,9 +2152,6 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                     wait_followup_forwarded,
                 } => {
                     let uuid3 = parse_uuid_from_barrier(&barrier_text, "uuid3")?;
-                    let (before_high, before_mask) = window
-                        .as_ref()
-                        .map_or((0, 0), |w| (w.high().get(), w.seen_mask()));
                     let adm2 = admit_protected_publish_frame_with_replay_at(
                         &route_cfg,
                         first_uuid,
@@ -2152,27 +2164,36 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                     let (p2_floor, p2_high, p2_mask) = window.as_ref().map_or((0, 0, 0), |w| {
                         (w.floor().get(), w.high().get(), w.seen_mask())
                     });
-                    let (p2_deliv, p2_refusal, p2_enc, p2_did, p2_inner) = match adm2 {
+                    let (p2_deliv, p2_refusal, p2_rr, p2_enc, p2_did, p2_inner) = match adm2 {
                         Ok(a) => (
                             1_u32,
                             "none".to_owned(),
+                            None,
                             Some(a.encoding.0),
                             Some(a.data_id.raw),
                             encode_hex(&a.inner_bytes),
                         ),
-                        Err(ProtectedAdmissionError::ReplayViolation(_)) => (
+                        Err(ref err @ ProtectedAdmissionError::ReplayViolation(refusal)) => (
                             0_u32,
-                            "replay_violation".to_owned(),
+                            err.tag().to_owned(),
+                            Some(ObservedReplayRefusal::from_replay_refusal(refusal)),
                             None,
                             None,
                             String::new(),
                         ),
-                        Err(other) => (0_u32, other.tag().to_owned(), None, None, String::new()),
+                        Err(other) => (
+                            0_u32,
+                            other.tag().to_owned(),
+                            None,
+                            None,
+                            None,
+                            String::new(),
+                        ),
                     };
                     let snap = ReplayWindowSnapshot {
-                        before_high_water: before_high,
+                        before_high_water: pre_judgment_window_high,
                         after_high_water: p2_high,
-                        before_bitmap: before_mask,
+                        before_bitmap: pre_judgment_window_bitmap,
                         after_bitmap: p2_mask,
                     };
                     write_ready_file_atomic(
@@ -2184,31 +2205,43 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                         cancel,
                         timeout,
                     )?;
-                    let (frame3, _hot3) = receive_over_rx_hot(&mut rx, route).map_err(|err| {
+                    let rx_before_fu = rx.counters();
+                    let (frame3, hot3) = receive_over_rx_hot(&mut rx, route).map_err(|err| {
                         format!(
                             "safety-receiver-e2e-restart replay-followup {} failed: {:?}",
                             err.detail, err.status
                         )
                     })?;
+                    let rx_after_fu = rx.counters();
+                    let fu_rx_counters = rx_after_fu.delta_since(&rx_before_fu);
                     let meta3_slice = &frame3.metadata[..frame3.metadata_len];
                     let payload3_slice = &frame3.payload[..frame3.payload_len];
                     let now3 = current_epoch_ms()?;
-                    let (fu_ok, fu_inner) = match admit_protected_publish_frame_with_replay_at(
-                        &route_cfg,
-                        uuid3,
-                        expected_incarnation,
-                        &mut window,
-                        meta3_slice,
-                        payload3_slice,
-                        now3,
-                    ) {
-                        Ok(a3) => (true, Some(encode_hex(&a3.inner_bytes))),
-                        Err(_) => (false, None),
-                    };
-                    let fu_high = window.as_ref().map_or(0, |w| w.high().get());
+                    let (fu_ok, fu_enc, fu_did, fu_inner) =
+                        match admit_protected_publish_frame_with_replay_at(
+                            &route_cfg,
+                            uuid3,
+                            expected_incarnation,
+                            &mut window,
+                            meta3_slice,
+                            payload3_slice,
+                            now3,
+                        ) {
+                            Ok(a3) => (
+                                true,
+                                Some(a3.encoding.0),
+                                Some(a3.data_id.raw),
+                                Some(encode_hex(&a3.inner_bytes)),
+                            ),
+                            Err(_) => (false, None, None, None),
+                        };
+                    let (fu_floor, fu_high, fu_mask) = window.as_ref().map_or((0, 0, 0), |w| {
+                        (w.floor().get(), w.high().get(), w.seen_mask())
+                    });
                     (
                         p2_deliv,
                         p2_refusal,
+                        p2_rr,
                         p2_enc,
                         p2_did,
                         p2_inner,
@@ -2216,9 +2249,21 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                         p2_high,
                         p2_mask,
                         Some(snap),
-                        fu_ok,
-                        fu_high,
-                        fu_inner,
+                        Some(FollowupReceiveResult {
+                            admitted: fu_ok,
+                            rx_counters: fu_rx_counters,
+                            hot_alloc_calls: hot3.alloc_calls,
+                            held_pointer_identity: frame3.pointer_identity,
+                            meta_hex: encode_hex(meta3_slice),
+                            ingress_hex: encode_hex(payload3_slice),
+                            encoding: fu_enc,
+                            data_id: fu_did,
+                            judged_at_ms: now3.as_millis(),
+                            after_floor: fu_floor,
+                            after_high: fu_high,
+                            after_bitmap: fu_mask,
+                            inner_hex: fu_inner,
+                        }),
                     )
                 }
                 RestartReceiverAction::ExpectWrongDataIdThenFollowup {
@@ -2227,9 +2272,6 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 } => {
                     let uuid2 = parse_uuid_from_barrier(&barrier_text, "uuid2")?;
                     let uuid3 = parse_uuid_from_barrier(&barrier_text, "uuid3")?;
-                    let (before_high, before_mask) = window
-                        .as_ref()
-                        .map_or((0, 0), |w| (w.high().get(), w.seen_mask()));
                     let adm2 = admit_protected_publish_frame_with_replay_at(
                         &route_cfg,
                         uuid2,
@@ -2242,23 +2284,44 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                     let (p2_floor, p2_high, p2_mask) = window.as_ref().map_or((0, 0, 0), |w| {
                         (w.floor().get(), w.high().get(), w.seen_mask())
                     });
-                    let (p2_deliv, p2_refusal, p2_enc, p2_did, p2_inner) = match adm2 {
+                    let (p2_deliv, p2_refusal, p2_rr, p2_enc, p2_did, p2_inner) = match adm2 {
                         Ok(a) => (
                             1_u32,
                             "none".to_owned(),
+                            None,
                             Some(a.encoding.0),
                             Some(a.data_id.raw),
                             encode_hex(&a.inner_bytes),
                         ),
-                        Err(ProtectedAdmissionError::WrongDataId(_)) => {
-                            (0_u32, "wrong_data_id".to_owned(), None, None, String::new())
-                        }
-                        Err(other) => (0_u32, other.tag().to_owned(), None, None, String::new()),
+                        Err(ProtectedAdmissionError::WrongDataId(_)) => (
+                            0_u32,
+                            "wrong_data_id".to_owned(),
+                            None,
+                            None,
+                            None,
+                            String::new(),
+                        ),
+                        Err(ref err @ ProtectedAdmissionError::ReplayViolation(refusal)) => (
+                            0_u32,
+                            err.tag().to_owned(),
+                            Some(ObservedReplayRefusal::from_replay_refusal(refusal)),
+                            None,
+                            None,
+                            String::new(),
+                        ),
+                        Err(other) => (
+                            0_u32,
+                            other.tag().to_owned(),
+                            None,
+                            None,
+                            None,
+                            String::new(),
+                        ),
                     };
                     let snap = ReplayWindowSnapshot {
-                        before_high_water: before_high,
+                        before_high_water: pre_judgment_window_high,
                         after_high_water: p2_high,
-                        before_bitmap: before_mask,
+                        before_bitmap: pre_judgment_window_bitmap,
                         after_bitmap: p2_mask,
                     };
                     write_ready_file_atomic(
@@ -2270,31 +2333,43 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                         cancel,
                         timeout,
                     )?;
-                    let (frame3, _hot3) = receive_over_rx_hot(&mut rx, route).map_err(|err| {
+                    let rx_before_fu = rx.counters();
+                    let (frame3, hot3) = receive_over_rx_hot(&mut rx, route).map_err(|err| {
                         format!(
                             "safety-receiver-e2e-restart wrong-did-followup {} failed: {:?}",
                             err.detail, err.status
                         )
                     })?;
+                    let rx_after_fu = rx.counters();
+                    let fu_rx_counters = rx_after_fu.delta_since(&rx_before_fu);
                     let meta3_slice = &frame3.metadata[..frame3.metadata_len];
                     let payload3_slice = &frame3.payload[..frame3.payload_len];
                     let now3 = current_epoch_ms()?;
-                    let (fu_ok, fu_inner) = match admit_protected_publish_frame_with_replay_at(
-                        &route_cfg,
-                        uuid3,
-                        expected_incarnation,
-                        &mut window,
-                        meta3_slice,
-                        payload3_slice,
-                        now3,
-                    ) {
-                        Ok(a3) => (true, Some(encode_hex(&a3.inner_bytes))),
-                        Err(_) => (false, None),
-                    };
-                    let fu_high = window.as_ref().map_or(0, |w| w.high().get());
+                    let (fu_ok, fu_enc, fu_did, fu_inner) =
+                        match admit_protected_publish_frame_with_replay_at(
+                            &route_cfg,
+                            uuid3,
+                            expected_incarnation,
+                            &mut window,
+                            meta3_slice,
+                            payload3_slice,
+                            now3,
+                        ) {
+                            Ok(a3) => (
+                                true,
+                                Some(a3.encoding.0),
+                                Some(a3.data_id.raw),
+                                Some(encode_hex(&a3.inner_bytes)),
+                            ),
+                            Err(_) => (false, None, None, None),
+                        };
+                    let (fu_floor, fu_high, fu_mask) = window.as_ref().map_or((0, 0, 0), |w| {
+                        (w.floor().get(), w.high().get(), w.seen_mask())
+                    });
                     (
                         p2_deliv,
                         p2_refusal,
+                        p2_rr,
                         p2_enc,
                         p2_did,
                         p2_inner,
@@ -2302,9 +2377,21 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                         p2_high,
                         p2_mask,
                         Some(snap),
-                        fu_ok,
-                        fu_high,
-                        fu_inner,
+                        Some(FollowupReceiveResult {
+                            admitted: fu_ok,
+                            rx_counters: fu_rx_counters,
+                            hot_alloc_calls: hot3.alloc_calls,
+                            held_pointer_identity: frame3.pointer_identity,
+                            meta_hex: encode_hex(meta3_slice),
+                            ingress_hex: encode_hex(payload3_slice),
+                            encoding: fu_enc,
+                            data_id: fu_did,
+                            judged_at_ms: now3.as_millis(),
+                            after_floor: fu_floor,
+                            after_high: fu_high,
+                            after_bitmap: fu_mask,
+                            inner_hex: fu_inner,
+                        }),
                     )
                 }
             };
@@ -2313,6 +2400,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 format!("safety-receiver-e2e-restart Rx::retire_rx failed: {code:?}")
             })?;
 
+            let followup_hot = followup.as_ref().map_or(0, |f| f.hot_alloc_calls);
             emit_worker_report(&SafetyReceiverReport {
                 pid,
                 origin: rx.inner().origin().0,
@@ -2324,7 +2412,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 ingress_hex: phase2_ingress_hex.clone(),
                 inner_hex: phase2_inner_hex.clone(),
                 rx_counters: rx.counters(),
-                hot_alloc_calls: hot1.alloc_calls.max(hot2.alloc_calls),
+                hot_alloc_calls: hot1.alloc_calls.max(hot2.alloc_calls).max(followup_hot),
                 cold_alloc_calls: cold1
                     .alloc_calls
                     .saturating_add(cold2.alloc_calls)
@@ -2340,14 +2428,19 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                     phase1_inner_hex: encode_hex(&admitted1.inner_bytes),
                     phase1_encoding: Some(admitted1.encoding.0),
                     phase1_data_id: Some(admitted1.data_id.raw),
+                    phase1_judged_at_ms,
                     pre_restart_window_floor,
                     pre_restart_window_high,
                     pre_restart_window_bitmap,
+                    pre_judgment_window_floor,
+                    pre_judgment_window_high,
+                    pre_judgment_window_bitmap,
                     phase2_rx_counters,
                     phase2_hot_alloc_calls: hot2.alloc_calls,
                     phase2_held_pointer_identity: Some(frame2.pointer_identity),
                     phase2_delivered,
                     phase2_refusal,
+                    phase2_replay_refusal,
                     phase2_meta_hex,
                     phase2_ingress_hex,
                     phase2_inner_hex,
@@ -2357,9 +2450,21 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                     post_restart_window_floor,
                     post_restart_window_high,
                     post_restart_window_bitmap,
-                    followup_valid_admitted,
-                    followup_after_high_water,
-                    followup_inner_hex,
+                    followup_valid_admitted: followup.as_ref().is_some_and(|f| f.admitted),
+                    followup_rx_counters: followup.as_ref().map(|f| f.rx_counters),
+                    followup_hot_alloc_calls: followup.as_ref().map(|f| f.hot_alloc_calls),
+                    followup_held_pointer_identity: followup
+                        .as_ref()
+                        .map(|f| f.held_pointer_identity),
+                    followup_meta_hex: followup.as_ref().map(|f| f.meta_hex.clone()),
+                    followup_ingress_hex: followup.as_ref().map(|f| f.ingress_hex.clone()),
+                    followup_encoding: followup.as_ref().and_then(|f| f.encoding),
+                    followup_data_id: followup.as_ref().and_then(|f| f.data_id),
+                    followup_judged_at_ms: followup.as_ref().map(|f| f.judged_at_ms),
+                    followup_after_window_floor: followup.as_ref().map_or(0, |f| f.after_floor),
+                    followup_after_high_water: followup.as_ref().map_or(0, |f| f.after_high),
+                    followup_after_window_bitmap: followup.as_ref().map_or(0, |f| f.after_bitmap),
+                    followup_inner_hex: followup.and_then(|f| f.inner_hex),
                 }),
                 ..Default::default()
             })?;

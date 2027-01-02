@@ -13,18 +13,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use up_core::attributes::EncodingClass;
 use up_core::frame::LoanAccessClass;
 use up_core::wire::WireCodec;
-use up_core::{EncodingId, UAttributes, UMessageType, UStatusCode};
+use up_core::{EncodingId, UAttributes, UMessageType, UStatusCode, UUID};
 use up_transport_zenoh::build_publish_key_expr;
-use up_wire_e2e::{DataId, E2eError, E2eProfile1, FrameKind, SequenceStamp};
+use up_wire_e2e::{
+    AdmitError, DataId, E2eError, E2eProfile1, FrameKind, ReplayRefusal, ReplayRoute, ReplayWindow,
+    SequenceStamp, SlotExpectation,
+};
 use up_wire_protobuf_core::ProtobufAttributesCodec;
 
 use crate::capability::{evaluate_capability_conformance, summarize_capabilities};
 use crate::catalog::matrix_catalog;
 use crate::model::{
     ApiPassExpectation, BlackChannelFrameEvidence, BoardSummary, CapabilityConformanceRow,
-    FailReason, FaultEgressRule, FaultInjectionKind, HopInstrumentation, MatrixRowResult,
-    MatrixRowSpec, PreFaultE2eFrameEvidence, ProbeEvidence, ProbeOutcome, QmRestartEvidence,
-    RefusalEgressRule, ReplayWindowRule, RequiredFaultSpec, RowCategory, RowStatus, SubcaseKind,
+    FailReason, FaultEgressRule, FaultFrameExchangeEvidence, FaultInjectionKind,
+    HopInstrumentation, MatrixRowResult, MatrixRowSpec, ObservedReplayRefusal,
+    PreFaultE2eFrameEvidence, ProbeEvidence, ProbeOutcome, QmRestartEvidence, RefusalEgressRule,
+    ReplayWindowRule, ReplayWindowState, RequiredFaultSpec, RowCategory, RowStatus, SubcaseKind,
     SubcaseObservation, SubcaseProtection, SubcaseSpec, TraitOp, TraitRefusalOutcome,
     VerificationStatus, VerificationTool,
 };
@@ -1294,11 +1298,12 @@ fn score_fault_check(
         if snap.before_high_water == 0
             || snap.before_high_water != snap.after_high_water
             || snap.before_bitmap != snap.after_bitmap
+            || (snap.before_bitmap & 1) == 0
         {
             return Err(FailReason::FalseGreenDetected {
                 fault: check.fault,
                 detail: format!(
-                    "replay_window mutated or uninitialized on Replay fault: before=({},{:#x}) after=({},{:#x}) ({})",
+                    "replay_window mutated, empty, or uninitialized on Replay fault: before=({},{:#x}) after=({},{:#x}) ({})",
                     snap.before_high_water,
                     snap.before_bitmap,
                     snap.after_high_water,
@@ -1326,24 +1331,6 @@ fn score_fault_check(
                     ),
                 }
             })?;
-            if rr.qm_restart.post_restart_window_floor != rr.qm_restart.pre_restart_window_floor
-                || rr.qm_restart.pre_restart_window_high != snap.before_high_water
-                || rr.qm_restart.post_restart_window_high != snap.after_high_water
-            {
-                return Err(FailReason::FalseGreenDetected {
-                    fault: check.fault,
-                    detail: format!(
-                        "replay_restart persistent window mismatch: pre=({},{}) post=({},{}) snap=({},{}) ({})",
-                        rr.qm_restart.pre_restart_window_floor,
-                        rr.qm_restart.pre_restart_window_high,
-                        rr.qm_restart.post_restart_window_floor,
-                        rr.qm_restart.post_restart_window_high,
-                        snap.before_high_water,
-                        snap.after_high_water,
-                        check.detail
-                    ),
-                });
-            }
             let Some(pre) = check.pre_fault_e2e.as_ref() else {
                 return Err(FailReason::FalseGreenDetected {
                     fault: check.fault,
@@ -1353,7 +1340,7 @@ fn score_fault_check(
                     ),
                 });
             };
-            let Some(pre_meta) = pre_fault_meta.as_ref() else {
+            if pre_fault_meta.is_none() {
                 return Err(FailReason::FalseGreenDetected {
                     fault: check.fault,
                     detail: format!(
@@ -1361,59 +1348,227 @@ fn score_fault_check(
                         check.detail
                     ),
                 });
+            }
+            let expected_id = DataId::new(pre.expected_data_id);
+            let (seed_meta, seed_stamp) = verify_black_channel_fault_frame(
+                &FaultFrameCheckSpec {
+                    fault: check.fault,
+                    label: "seed",
+                    verify_data_id: expected_id,
+                    expected_route_data_id: expected_id,
+                    row_expectation,
+                    expected_hop_ids: None,
+                    detail: &check.detail,
+                },
+                &rr.seed_frame,
+            )?;
+            let seed_hop_ids: Vec<&str> = rr
+                .seed_frame
+                .hop_instrumentation
+                .iter()
+                .map(|h| h.hop_id.trim())
+                .collect();
+            if rr.seed_frame.expected_sender_counter != pre.expected_sender_counter
+                || rr.seed_frame.expected_payload_bytes != pre.expected_payload_bytes
+                || rr.seed_frame.black_channel_frames.first_shm_egress_bytes != pre.frame_bytes
+                || rr.seed_frame.black_channel_frames.last_shm_ingress_bytes != pre.frame_bytes
+                || rr
+                    .seed_frame
+                    .black_channel_frames
+                    .first_outer_metadata_bytes
+                    != pre.outer_metadata_bytes
+                || rr.seed_frame.black_channel_frames.last_outer_metadata_bytes
+                    != pre.outer_metadata_bytes
+            {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "replay_restart seed frame disagrees with pre_fault_e2e baseline ({})",
+                        check.detail
+                    ),
+                });
+            }
+            let (replay_meta, replay_stamp) = verify_black_channel_fault_frame(
+                &FaultFrameCheckSpec {
+                    fault: check.fault,
+                    label: "replay",
+                    verify_data_id: expected_id,
+                    expected_route_data_id: expected_id,
+                    row_expectation,
+                    expected_hop_ids: Some(&seed_hop_ids),
+                    detail: &check.detail,
+                },
+                &rr.replay_frame,
+            )?;
+            if rr.replay_frame.black_channel_frames != rr.seed_frame.black_channel_frames
+                || rr.replay_frame.expected_sender_counter != rr.seed_frame.expected_sender_counter
+                || rr.replay_frame.expected_payload_bytes != rr.seed_frame.expected_payload_bytes
+                || replay_stamp != seed_stamp
+                || replay_meta.as_attributes_ref().id != seed_meta.as_attributes_ref().id
+            {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "replay_restart replayed frame diverged from actual receiver-admitted seed frame ({})",
+                        check.detail
+                    ),
+                });
+            }
+            let (fu_meta, fu_stamp) = verify_black_channel_fault_frame(
+                &FaultFrameCheckSpec {
+                    fault: check.fault,
+                    label: "followup",
+                    verify_data_id: expected_id,
+                    expected_route_data_id: expected_id,
+                    row_expectation,
+                    expected_hop_ids: Some(&seed_hop_ids),
+                    detail: &check.detail,
+                },
+                &rr.followup_frame,
+            )?;
+            if fu_stamp.incarnation != seed_stamp.incarnation {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "replay_restart follow-up incarnation 0x{:020x} disagrees with seed incarnation 0x{:020x} ({})",
+                        fu_stamp.incarnation.get(),
+                        seed_stamp.incarnation.get(),
+                        check.detail
+                    ),
+                });
+            }
+            let seed_attrs = seed_meta.as_attributes_ref();
+            let fu_attrs = fu_meta.as_attributes_ref();
+            if fu_attrs.source != seed_attrs.source
+                || fu_attrs.encoding != seed_attrs.encoding
+                || fu_attrs.id == seed_attrs.id
+            {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "replay_restart follow-up route, encoding, or UUID invalid relative to seed ({})",
+                        check.detail
+                    ),
+                });
+            }
+
+            let mut expected_win = ReplayWindow::start(seed_stamp.counter);
+            let expected_seed_state = ReplayWindowState {
+                floor: expected_win.floor().get(),
+                high_water: expected_win.high().get(),
+                seen_mask: expected_win.seen_mask(),
             };
-            let pre_attrs = pre_meta.as_attributes_ref();
-            let created_ms = pre_attrs.id.map_or(0, |id| id.timestamp_ms());
-            if rr.replayed_frame_ttl_ms == 0
-                || rr.replayed_frame_created_ms != created_ms
-                || rr.replayed_frame_ttl_ms != pre_attrs.ttl
-                || rr.receiver_judged_at_ms < rr.replayed_frame_created_ms
-                || rr.receiver_judged_at_ms
-                    > rr.replayed_frame_created_ms
-                        .saturating_add(u64::from(rr.replayed_frame_ttl_ms))
+            let observed_seed_state = ReplayWindowState {
+                floor: rr.qm_restart.pre_restart_window_floor,
+                high_water: rr.qm_restart.pre_restart_window_high,
+                seen_mask: rr.qm_restart.pre_restart_window_bitmap,
+            };
+            let observed_post_refusal_state = ReplayWindowState {
+                floor: rr.qm_restart.post_restart_window_floor,
+                high_water: rr.qm_restart.post_restart_window_high,
+                seen_mask: rr.qm_restart.post_restart_window_bitmap,
+            };
+            if observed_seed_state != expected_seed_state
+                || rr.pre_judgment_window != expected_seed_state
+                || observed_post_refusal_state != expected_seed_state
+                || snap.before_high_water != expected_seed_state.high_water
+                || snap.after_high_water != expected_seed_state.high_water
+                || snap.before_bitmap != expected_seed_state.seen_mask
+                || snap.after_bitmap != expected_seed_state.seen_mask
             {
                 return Err(FailReason::FalseGreenDetected {
                     fault: check.fault,
                     detail: format!(
-                        "replay_restart frame expired or TTL mismatch at judgment time: created={} (meta={}), ttl={} (meta={}), judged_at={} ({})",
-                        rr.replayed_frame_created_ms,
-                        created_ms,
-                        rr.replayed_frame_ttl_ms,
-                        pre_attrs.ttl,
-                        rr.receiver_judged_at_ms,
-                        check.detail
-                    ),
-                });
-            }
-            if rr.observed_receiver_frame_bytes != pre.frame_bytes
-                || rr.observed_outer_metadata_bytes != pre.outer_metadata_bytes
-            {
-                return Err(FailReason::FalseGreenDetected {
-                    fault: check.fault,
-                    detail: format!(
-                        "replay_restart receiver wire frame or outer metadata diverged from pre-fault baseline ({})",
-                        check.detail
-                    ),
-                });
-            }
-            if pre.expected_sender_counter > snap.before_high_water {
-                return Err(FailReason::FalseGreenDetected {
-                    fault: check.fault,
-                    detail: format!(
-                        "replay_restart counter {} is not inside seeded window high_water={} ({})",
-                        pre.expected_sender_counter, snap.before_high_water, check.detail
-                    ),
-                });
-            }
-            if !rr.followup_valid_admitted || rr.followup_after_high_water <= snap.after_high_water
-            {
-                return Err(FailReason::FalseGreenDetected {
-                    fault: check.fault,
-                    detail: format!(
-                        "replay_restart follow-up valid frame failed to advance seeded window: admitted={}, after_high={} (prior={}) ({})",
-                        rr.followup_valid_admitted,
-                        rr.followup_after_high_water,
+                        "replay_restart persistent window mismatch before/after refusal: expected=({},{},{:#x}) seed=({},{},{:#x}) pre_judge=({},{},{:#x}) post_refusal=({},{},{:#x}) snap=({},{:#x}->{},{:#x}) ({})",
+                        expected_seed_state.floor,
+                        expected_seed_state.high_water,
+                        expected_seed_state.seen_mask,
+                        observed_seed_state.floor,
+                        observed_seed_state.high_water,
+                        observed_seed_state.seen_mask,
+                        rr.pre_judgment_window.floor,
+                        rr.pre_judgment_window.high_water,
+                        rr.pre_judgment_window.seen_mask,
+                        observed_post_refusal_state.floor,
+                        observed_post_refusal_state.high_water,
+                        observed_post_refusal_state.seen_mask,
+                        snap.before_high_water,
+                        snap.before_bitmap,
                         snap.after_high_water,
+                        snap.after_bitmap,
+                        check.detail
+                    ),
+                });
+            }
+            if rr.observed_replay_refusal != ObservedReplayRefusal::Duplicate {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "replay_restart requires Duplicate replay refusal, observed '{}' ({})",
+                        rr.observed_replay_refusal.as_str(),
+                        check.detail
+                    ),
+                });
+            }
+            match expected_win.judge(ReplayRoute::Topic, replay_stamp.counter) {
+                Err(ReplayRefusal::Duplicate) => {}
+                other => {
+                    return Err(FailReason::FalseGreenDetected {
+                        fault: check.fault,
+                        detail: format!(
+                            "replay_restart replayed counter {} produced {other:?} instead of Err(Duplicate) against seeded window ({})",
+                            replay_stamp.counter.get(),
+                            check.detail
+                        ),
+                    });
+                }
+            }
+            if !rr.followup_valid_admitted {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "replay_restart follow-up valid frame was not admitted ({})",
+                        check.detail
+                    ),
+                });
+            }
+            if fu_stamp.counter.get() <= expected_seed_state.high_water {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "replay_restart follow-up counter {} must exceed seeded high_water {} ({})",
+                        fu_stamp.counter.get(),
+                        expected_seed_state.high_water,
+                        check.detail
+                    ),
+                });
+            }
+            if let Err(refusal) = expected_win.judge(ReplayRoute::Topic, fu_stamp.counter) {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "replay_restart follow-up counter {} refused by reference ReplayWindow ({refusal:?}; {})",
+                        fu_stamp.counter.get(),
+                        check.detail
+                    ),
+                });
+            }
+            let expected_fu_state = ReplayWindowState {
+                floor: expected_win.floor().get(),
+                high_water: expected_win.high().get(),
+                seen_mask: expected_win.seen_mask(),
+            };
+            if rr.followup_after_window != expected_fu_state {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "replay_restart post-followup window mismatch (possible reseed or mask loss): observed=(floor={},high={},mask={:#x}) expected=(floor={},high={},mask={:#x}) ({})",
+                        rr.followup_after_window.floor,
+                        rr.followup_after_window.high_water,
+                        rr.followup_after_window.seen_mask,
+                        expected_fu_state.floor,
+                        expected_fu_state.high_water,
+                        expected_fu_state.seen_mask,
                         check.detail
                     ),
                 });
@@ -1445,11 +1600,12 @@ fn score_fault_check(
         if snap.before_high_water == 0
             || snap.before_high_water != snap.after_high_water
             || snap.before_bitmap != snap.after_bitmap
+            || (snap.before_bitmap & 1) == 0
         {
             return Err(FailReason::FalseGreenDetected {
                 fault: check.fault,
                 detail: format!(
-                    "replay_window mutated or uninitialized on WrongDataId fault: before=({},{:#x}) after=({},{:#x}) ({})",
+                    "replay_window mutated, empty, or uninitialized on WrongDataId fault: before=({},{:#x}) after=({},{:#x}) ({})",
                     snap.before_high_water,
                     snap.before_bitmap,
                     snap.after_high_water,
@@ -1458,173 +1614,136 @@ fn score_fault_check(
                 ),
             });
         }
-        if wd.expected_data_id == wd.wrong_data_id
-            || wd.expected_sender_counter == 0
-            || wd.expected_payload_bytes.is_empty()
-            || wd.frame_bytes.is_empty()
-            || wd.outer_metadata_bytes.is_empty()
-            || wd.observed_receiver_frame_bytes != wd.frame_bytes
-            || wd.observed_outer_metadata_bytes != wd.outer_metadata_bytes
-        {
+        if wd.expected_data_id == wd.wrong_data_id {
             return Err(FailReason::FalseGreenDetected {
                 fault: check.fault,
                 detail: format!(
-                    "wrong_data_id evidence malformed or diverged across transit: expected_id=0x{:08x} wrong_id=0x{:08x} counter={} ({})",
-                    wd.expected_data_id, wd.wrong_data_id, wd.expected_sender_counter, check.detail
+                    "wrong_data_id equals expected_data_id 0x{:08x} ({})",
+                    wd.expected_data_id, check.detail
                 ),
             });
         }
-        let mut decoded_meta = UAttributes::<0, 0>::EMPTY;
-        if let Err(code) = ProtobufAttributesCodec::<0, 0>::CURRENT
-            .decode_into(&wd.outer_metadata_bytes, &mut decoded_meta)
-        {
-            return Err(FailReason::FalseGreenDetected {
-                fault: check.fault,
-                detail: format!(
-                    "wrong_data_id outer metadata decode failed ({code:?}; {})",
-                    check.detail
-                ),
-            });
-        }
-        let attrs_ref = decoded_meta.as_attributes_ref();
-        if let Err(err) = attrs_ref.validate(true) {
-            return Err(FailReason::FalseGreenDetected {
-                fault: check.fault,
-                detail: format!(
-                    "wrong_data_id outer metadata invalid ({err:?}; {})",
-                    check.detail
-                ),
-            });
-        }
-        if attrs_ref.kind != Some(UMessageType::Publish)
-            || !attrs_ref
-                .encoding
-                .is_some_and(|enc| matches!(enc.class(), EncodingClass::PrivateUse))
-        {
-            return Err(FailReason::FalseGreenDetected {
-                fault: check.fault,
-                detail: format!(
-                    "wrong_data_id outer metadata must be Publish with private-use E2E encoding (kind={:?}, enc={:?}; {})",
-                    attrs_ref.kind, attrs_ref.encoding, check.detail
-                ),
-            });
-        }
-        let Some(source_uri) = attrs_ref.source else {
-            return Err(FailReason::FalseGreenDetected {
-                fault: check.fault,
-                detail: format!(
-                    "wrong_data_id outer metadata missing source topic ({})",
-                    check.detail
-                ),
-            });
-        };
         let expected_id = DataId::new(wd.expected_data_id);
         let wrong_id = DataId::new(wd.wrong_data_id);
-        match derive_publish_data_id(source_uri, source_uri.resource_id()) {
-            Ok(derived) if derived == expected_id => {}
-            Ok(derived) => {
-                return Err(FailReason::FalseGreenDetected {
-                    fault: check.fault,
-                    detail: format!(
-                        "wrong_data_id outer metadata source derived 0x{:08x} != expected 0x{:08x} ({})",
-                        derived.raw, expected_id.raw, check.detail
-                    ),
-                });
-            }
-            Err(err) => {
-                return Err(FailReason::FalseGreenDetected {
-                    fault: check.fault,
-                    detail: format!(
-                        "wrong_data_id DataId derivation failed ({err}; {})",
-                        check.detail
-                    ),
-                });
-            }
-        }
-        match encode_attributes_wire(&decoded_meta) {
-            Ok(canonical) if canonical == wd.outer_metadata_bytes => {}
-            Ok(canonical) => {
-                return Err(FailReason::FalseGreenDetected {
-                    fault: check.fault,
-                    detail: format!(
-                        "wrong_data_id outer metadata is non-canonical (observed={}, canonical={}; {})",
-                        wd.outer_metadata_bytes.len(),
-                        canonical.len(),
-                        check.detail
-                    ),
-                });
-            }
-            Err(err) => {
-                return Err(FailReason::FalseGreenDetected {
-                    fault: check.fault,
-                    detail: format!(
-                        "wrong_data_id canonical metadata re-encode failed ({err}; {})",
-                        check.detail
-                    ),
-                });
-            }
-        }
-        let created_ms = attrs_ref.id.map_or(0, |id| id.timestamp_ms());
-        if wd.frame_ttl_ms == 0
-            || wd.frame_created_ms != created_ms
-            || wd.frame_ttl_ms != attrs_ref.ttl
-            || wd.receiver_judged_at_ms < wd.frame_created_ms
-            || wd.receiver_judged_at_ms
-                > wd.frame_created_ms
-                    .saturating_add(u64::from(wd.frame_ttl_ms))
-        {
+
+        let (seed_meta, seed_stamp) = verify_black_channel_fault_frame(
+            &FaultFrameCheckSpec {
+                fault: check.fault,
+                label: "seed",
+                verify_data_id: expected_id,
+                expected_route_data_id: expected_id,
+                row_expectation,
+                expected_hop_ids: None,
+                detail: &check.detail,
+            },
+            &wd.seed_frame,
+        )?;
+        let seed_hop_ids: Vec<&str> = wd
+            .seed_frame
+            .hop_instrumentation
+            .iter()
+            .map(|h| h.hop_id.trim())
+            .collect();
+        let (wrong_meta, wrong_stamp) = verify_black_channel_fault_frame(
+            &FaultFrameCheckSpec {
+                fault: check.fault,
+                label: "wrong_data_id",
+                verify_data_id: wrong_id,
+                expected_route_data_id: expected_id,
+                row_expectation,
+                expected_hop_ids: Some(&seed_hop_ids),
+                detail: &check.detail,
+            },
+            &wd.wrong_id_frame,
+        )?;
+        let (fu_meta, fu_stamp) = verify_black_channel_fault_frame(
+            &FaultFrameCheckSpec {
+                fault: check.fault,
+                label: "followup",
+                verify_data_id: expected_id,
+                expected_route_data_id: expected_id,
+                row_expectation,
+                expected_hop_ids: Some(&seed_hop_ids),
+                detail: &check.detail,
+            },
+            &wd.followup_frame,
+        )?;
+
+        if wrong_stamp.incarnation != seed_stamp.incarnation {
             return Err(FailReason::FalseGreenDetected {
                 fault: check.fault,
                 detail: format!(
-                    "wrong_data_id frame expired or TTL mismatch at judgment time: created={} (meta={}), ttl={} (meta={}), judged_at={} ({})",
-                    wd.frame_created_ms,
-                    created_ms,
-                    wd.frame_ttl_ms,
-                    attrs_ref.ttl,
-                    wd.receiver_judged_at_ms,
+                    "wrong_data_id frame incarnation 0x{:020x} disagrees with seeded replay incarnation 0x{:020x} ({})",
+                    wrong_stamp.incarnation.get(),
+                    seed_stamp.incarnation.get(),
                     check.detail
                 ),
             });
         }
-        // Frame must be validly E2E-protected (valid extent, valid CRC-64/XZ, exact counter/payload)
-        // under `wrong_id`, so CRC corruption cannot masquerade as WrongDataId.
-        let wrong_declared = [wrong_id];
-        let verified_under_wrong = match E2eProfile1::verify_serialized(
-            FrameKind::Topic,
-            wrong_id,
-            &wrong_declared,
-            &wd.frame_bytes,
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                return Err(FailReason::FalseGreenDetected {
-                    fault: check.fault,
-                    detail: format!(
-                        "wrong_data_id frame failed E2eProfile1::verify_serialized under wrong_data_id 0x{:08x} with {err:?} ({})",
-                        wrong_id.raw, check.detail
-                    ),
-                });
-            }
-        };
-        if verified_under_wrong.data_id() != wrong_id
-            || verified_under_wrong.stamp().counter.get() != wd.expected_sender_counter
-            || verified_under_wrong.payload() != wd.expected_payload_bytes.as_slice()
-        {
+        if fu_stamp.incarnation != seed_stamp.incarnation {
             return Err(FailReason::FalseGreenDetected {
                 fault: check.fault,
                 detail: format!(
-                    "wrong_data_id verified counter/payload mismatch under wrong_data_id ({})",
+                    "wrong_data_id follow-up incarnation 0x{:020x} disagrees with seeded replay incarnation 0x{:020x} ({})",
+                    fu_stamp.incarnation.get(),
+                    seed_stamp.incarnation.get(),
                     check.detail
                 ),
             });
         }
-        // Under the legitimate route's `expected_id`, the frame MUST fail specifically with `UndeclaredId`.
+        let seed_attrs = seed_meta.as_attributes_ref();
+        let wrong_attrs = wrong_meta.as_attributes_ref();
+        let fu_attrs = fu_meta.as_attributes_ref();
+        if wrong_attrs.source != seed_attrs.source
+            || fu_attrs.source != seed_attrs.source
+            || wrong_attrs.encoding != seed_attrs.encoding
+            || fu_attrs.encoding != seed_attrs.encoding
+            || wrong_attrs.id == seed_attrs.id
+            || fu_attrs.id == seed_attrs.id
+            || fu_attrs.id == wrong_attrs.id
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "wrong_data_id seed, fault, and follow-up must share declared route and encoding with distinct UUIDs ({})",
+                    check.detail
+                ),
+            });
+        }
+        if wrong_stamp.counter.get() <= seed_stamp.counter.get() {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "wrong_data_id frame counter {} must exceed seeded counter {} so DataId alone causes refusal ({})",
+                    wrong_stamp.counter.get(),
+                    seed_stamp.counter.get(),
+                    check.detail
+                ),
+            });
+        }
+        if fu_stamp.counter != wrong_stamp.counter {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "wrong_data_id follow-up counter {} must match refused wrong-ID counter {} ({})",
+                    fu_stamp.counter.get(),
+                    wrong_stamp.counter.get(),
+                    check.detail
+                ),
+            });
+        }
+
+        // Under the legitimate route's `expected_id`, both direct E2E verification and
+        // `ReplayWindow::admit` MUST reject specifically with `UndeclaredId` without mutating state.
+        let mut expected_win = ReplayWindow::start(seed_stamp.counter);
         let expected_declared = [expected_id];
         match E2eProfile1::verify_serialized(
             FrameKind::Topic,
             expected_id,
             &expected_declared,
-            &wd.frame_bytes,
+            &wd.wrong_id_frame
+                .black_channel_frames
+                .first_shm_egress_bytes,
         ) {
             Err(E2eError::UndeclaredId) => {}
             other => {
@@ -1637,7 +1756,60 @@ fn score_fault_check(
                 });
             }
         }
-        if row_category == RowCategory::CrossDomainBlackChannel {
+        let slot = SlotExpectation {
+            route: ReplayRoute::Topic,
+            incarnation: seed_stamp.incarnation,
+            source_id: expected_id,
+            declared: &expected_declared,
+        };
+        match expected_win.admit(
+            slot,
+            &wd.wrong_id_frame
+                .black_channel_frames
+                .first_shm_egress_bytes,
+        ) {
+            Err(AdmitError::Frame(E2eError::UndeclaredId)) => {}
+            other => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "wrong_data_id ReplayWindow::admit under expected_data_id returned {other:?} instead of Err(Frame(UndeclaredId)) ({})",
+                        check.detail
+                    ),
+                });
+            }
+        }
+
+        let expected_seed_state = ReplayWindowState {
+            floor: expected_win.floor().get(),
+            high_water: expected_win.high().get(),
+            seen_mask: expected_win.seen_mask(),
+        };
+        if wd.pre_judgment_window != expected_seed_state
+            || snap.before_high_water != expected_seed_state.high_water
+            || snap.after_high_water != expected_seed_state.high_water
+            || snap.before_bitmap != expected_seed_state.seen_mask
+            || snap.after_bitmap != expected_seed_state.seen_mask
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "wrong_data_id persistent window mismatch before/after refusal: expected=({},{},{:#x}) pre_judge=({},{},{:#x}) snap=({},{:#x}->{},{:#x}) ({})",
+                    expected_seed_state.floor,
+                    expected_seed_state.high_water,
+                    expected_seed_state.seen_mask,
+                    wd.pre_judgment_window.floor,
+                    wd.pre_judgment_window.high_water,
+                    wd.pre_judgment_window.seen_mask,
+                    snap.before_high_water,
+                    snap.before_bitmap,
+                    snap.after_high_water,
+                    snap.after_bitmap,
+                    check.detail
+                ),
+            });
+        }
+        if row_category == RowCategory::CrossDomainBlackChannel || wd.qm_restart.is_some() {
             let Some(restart) = wd.qm_restart else {
                 return Err(FailReason::FalseGreenDetected {
                     fault: check.fault,
@@ -1656,51 +1828,318 @@ fn score_fault_check(
                     ),
                 }
             })?;
-            if restart.post_restart_window_floor != restart.pre_restart_window_floor
-                || restart.pre_restart_window_high != snap.before_high_water
-                || restart.post_restart_window_high != snap.after_high_water
+            let observed_seed_state = ReplayWindowState {
+                floor: restart.pre_restart_window_floor,
+                high_water: restart.pre_restart_window_high,
+                seen_mask: restart.pre_restart_window_bitmap,
+            };
+            let observed_post_refusal_state = ReplayWindowState {
+                floor: restart.post_restart_window_floor,
+                high_water: restart.post_restart_window_high,
+                seen_mask: restart.post_restart_window_bitmap,
+            };
+            if observed_seed_state != expected_seed_state
+                || observed_post_refusal_state != expected_seed_state
             {
                 return Err(FailReason::FalseGreenDetected {
                     fault: check.fault,
                     detail: format!(
-                        "wrong_data_id persistent window mismatch: pre=({},{}) post=({},{}) snap=({},{}) ({})",
-                        restart.pre_restart_window_floor,
-                        restart.pre_restart_window_high,
-                        restart.post_restart_window_floor,
-                        restart.post_restart_window_high,
-                        snap.before_high_water,
-                        snap.after_high_water,
-                        check.detail
-                    ),
-                });
-            }
-            if wd.expected_sender_counter <= snap.before_high_water {
-                return Err(FailReason::FalseGreenDetected {
-                    fault: check.fault,
-                    detail: format!(
-                        "wrong_data_id frame counter {} must exceed seeded high_water {} to test window non-mutation ({})",
-                        wd.expected_sender_counter, snap.before_high_water, check.detail
-                    ),
-                });
-            }
-            if !wd.followup_valid_admitted
-                || wd.followup_after_high_water != wd.expected_sender_counter
-            {
-                return Err(FailReason::FalseGreenDetected {
-                    fault: check.fault,
-                    detail: format!(
-                        "wrong_data_id follow-up valid frame at counter {} failed: admitted={}, after_high={} ({})",
-                        wd.expected_sender_counter,
-                        wd.followup_valid_admitted,
-                        wd.followup_after_high_water,
+                        "wrong_data_id qm_restart window mismatch: expected=({},{},{:#x}) seed=({},{},{:#x}) post_refusal=({},{},{:#x}) ({})",
+                        expected_seed_state.floor,
+                        expected_seed_state.high_water,
+                        expected_seed_state.seen_mask,
+                        observed_seed_state.floor,
+                        observed_seed_state.high_water,
+                        observed_seed_state.seen_mask,
+                        observed_post_refusal_state.floor,
+                        observed_post_refusal_state.high_water,
+                        observed_post_refusal_state.seen_mask,
                         check.detail
                     ),
                 });
             }
         }
+        if !wd.followup_valid_admitted {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "wrong_data_id follow-up valid frame at counter {} was not admitted ({})",
+                    fu_stamp.counter.get(),
+                    check.detail
+                ),
+            });
+        }
+        if let Err(refusal) = expected_win.judge(ReplayRoute::Topic, fu_stamp.counter) {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "wrong_data_id follow-up counter {} refused by reference ReplayWindow ({refusal:?}; {})",
+                    fu_stamp.counter.get(),
+                    check.detail
+                ),
+            });
+        }
+        let expected_fu_state = ReplayWindowState {
+            floor: expected_win.floor().get(),
+            high_water: expected_win.high().get(),
+            seen_mask: expected_win.seen_mask(),
+        };
+        if wd.followup_after_window != expected_fu_state {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "wrong_data_id post-followup window mismatch (possible reseed or mask loss): observed=(floor={},high={},mask={:#x}) expected=(floor={},high={},mask={:#x}) ({})",
+                    wd.followup_after_window.floor,
+                    wd.followup_after_window.high_water,
+                    wd.followup_after_window.seen_mask,
+                    expected_fu_state.floor,
+                    expected_fu_state.high_water,
+                    expected_fu_state.seen_mask,
+                    check.detail
+                ),
+            });
+        }
     }
 
     Ok(())
+}
+
+struct FaultFrameCheckSpec<'a> {
+    fault: FaultInjectionKind,
+    label: &'a str,
+    verify_data_id: DataId,
+    expected_route_data_id: DataId,
+    row_expectation: ApiPassExpectation,
+    expected_hop_ids: Option<&'a [&'a str]>,
+    detail: &'a str,
+}
+
+fn verify_black_channel_fault_frame(
+    spec: &FaultFrameCheckSpec<'_>,
+    frame: &FaultFrameExchangeEvidence,
+) -> Result<(UAttributes<0, 0>, SequenceStamp), FailReason> {
+    let fault = spec.fault;
+    let label = spec.label;
+    let detail = spec.detail;
+    if frame.expected_sender_counter == 0 || frame.expected_payload_bytes.is_empty() {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!(
+                "{label} frame counter ({}) or expected payload ({} bytes) invalid ({detail})",
+                frame.expected_sender_counter,
+                frame.expected_payload_bytes.len()
+            ),
+        });
+    }
+    let bc = &frame.black_channel_frames;
+    if bc.first_shm_egress_bytes.is_empty()
+        || bc.first_shm_egress_bytes != bc.last_shm_ingress_bytes
+    {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!(
+                "{label} wire frame empty or diverged across transit: first={} last={} ({detail})",
+                bc.first_shm_egress_bytes.len(),
+                bc.last_shm_ingress_bytes.len()
+            ),
+        });
+    }
+    if bc.first_outer_metadata_bytes.is_empty()
+        || bc.first_outer_metadata_bytes != bc.last_outer_metadata_bytes
+    {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!(
+                "{label} outer metadata empty or diverged across transit: first={} last={} ({detail})",
+                bc.first_outer_metadata_bytes.len(),
+                bc.last_outer_metadata_bytes.len()
+            ),
+        });
+    }
+    let mut decoded_meta = UAttributes::<0, 0>::EMPTY;
+    if let Err(code) = ProtobufAttributesCodec::<0, 0>::CURRENT
+        .decode_into(&bc.first_outer_metadata_bytes, &mut decoded_meta)
+    {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!("{label} outer metadata decode failed ({code:?}; {detail})"),
+        });
+    }
+    let attrs_ref = decoded_meta.as_attributes_ref();
+    if let Err(err) = attrs_ref.validate(true) {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!("{label} outer metadata invalid ({err:?}; {detail})"),
+        });
+    }
+    if attrs_ref.kind != Some(UMessageType::Publish)
+        || !attrs_ref
+            .encoding
+            .is_some_and(|enc| matches!(enc.class(), EncodingClass::PrivateUse))
+    {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!(
+                "{label} outer metadata must be Publish with private-use E2E encoding (kind={:?}, enc={:?}; {detail})",
+                attrs_ref.kind, attrs_ref.encoding
+            ),
+        });
+    }
+    let Some(source_uri) = attrs_ref.source else {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!("{label} outer metadata missing source topic ({detail})"),
+        });
+    };
+    match derive_publish_data_id(source_uri, source_uri.resource_id()) {
+        Ok(derived) if derived == spec.expected_route_data_id => {}
+        Ok(derived) => {
+            return Err(FailReason::FalseGreenDetected {
+                fault,
+                detail: format!(
+                    "{label} outer metadata source derived DataId 0x{:08x} != expected 0x{:08x} ({detail})",
+                    derived.raw, spec.expected_route_data_id.raw
+                ),
+            });
+        }
+        Err(err) => {
+            return Err(FailReason::FalseGreenDetected {
+                fault,
+                detail: format!("{label} DataId derivation failed ({err}; {detail})"),
+            });
+        }
+    }
+    match encode_attributes_wire(&decoded_meta) {
+        Ok(canonical) if canonical == bc.first_outer_metadata_bytes => {}
+        Ok(canonical) => {
+            return Err(FailReason::FalseGreenDetected {
+                fault,
+                detail: format!(
+                    "{label} outer metadata is non-canonical (observed={}, canonical={}; {detail})",
+                    bc.first_outer_metadata_bytes.len(),
+                    canonical.len()
+                ),
+            });
+        }
+        Err(err) => {
+            return Err(FailReason::FalseGreenDetected {
+                fault,
+                detail: format!("{label} canonical metadata re-encode failed ({err}; {detail})"),
+            });
+        }
+    }
+    let Some(uuid) = attrs_ref.id else {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!("{label} outer metadata missing UUID ({detail})"),
+        });
+    };
+    let created_ms = uuid.timestamp_ms();
+    if frame.frame_ttl_ms == 0
+        || frame.frame_created_ms != created_ms
+        || frame.frame_ttl_ms != attrs_ref.ttl
+        || frame.receiver_judged_at_ms < frame.frame_created_ms
+        || frame.receiver_judged_at_ms
+            > frame
+                .frame_created_ms
+                .saturating_add(u64::from(frame.frame_ttl_ms))
+    {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!(
+                "{label} frame expired or TTL mismatch at judgment time: created={} (meta={}), ttl={} (meta={}), judged_at={} ({detail})",
+                frame.frame_created_ms,
+                created_ms,
+                frame.frame_ttl_ms,
+                attrs_ref.ttl,
+                frame.receiver_judged_at_ms
+            ),
+        });
+    }
+
+    let expected_wire_len = frame
+        .expected_payload_bytes
+        .len()
+        .checked_add(SubcaseProtection::E2eProfile1.envelope_overhead_bytes())
+        .ok_or_else(|| FailReason::FalseGreenDetected {
+            fault,
+            detail: format!("{label} expected wire length overflow ({detail})"),
+        })?;
+    if bc.first_shm_egress_bytes.len() != expected_wire_len {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!(
+                "{label} wire frame length {} != expected {expected_wire_len} ({detail})",
+                bc.first_shm_egress_bytes.len()
+            ),
+        });
+    }
+
+    let declared = [spec.verify_data_id];
+    let verified = match E2eProfile1::verify_serialized(
+        FrameKind::Topic,
+        spec.verify_data_id,
+        &declared,
+        &bc.first_shm_egress_bytes,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(FailReason::FalseGreenDetected {
+                fault,
+                detail: format!(
+                    "{label} frame failed E2eProfile1::verify_serialized under DataId 0x{:08x} with {err:?} ({detail})",
+                    spec.verify_data_id.raw
+                ),
+            });
+        }
+    };
+    if verified.data_id() != spec.verify_data_id
+        || verified.stamp().counter.get() != frame.expected_sender_counter
+        || verified.payload() != frame.expected_payload_bytes.as_slice()
+    {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!(
+                "{label} verified DataId, counter, or plaintext payload mismatch ({detail})"
+            ),
+        });
+    }
+
+    if let Some(expected_ids) = spec.expected_hop_ids {
+        let observed_ids: Vec<&str> = frame
+            .hop_instrumentation
+            .iter()
+            .map(|h| h.hop_id.trim())
+            .collect();
+        if observed_ids.as_slice() != expected_ids {
+            return Err(FailReason::FalseGreenDetected {
+                fault,
+                detail: format!(
+                    "{label} hop_ids {observed_ids:?} disagree with seed hop_ids {expected_ids:?} ({detail})"
+                ),
+            });
+        }
+    }
+    let hop_subcase_label = format!("fault:{}:{label}", fault.as_str());
+    validate_positive_hop_instrumentation(
+        &hop_subcase_label,
+        HopValidationSpec {
+            row_category: RowCategory::CrossDomainBlackChannel,
+            require_held_egress: true,
+            required_hops: 2,
+            expectation: spec.row_expectation,
+            expected_sent: 1,
+            expected_deliveries: 1,
+            expected_wire_len,
+        },
+        &frame.hop_instrumentation,
+    )
+    .map_err(|hop_err| FailReason::FalseGreenDetected {
+        fault,
+        detail: format!("{label} per-frame hop budget/custody violated: {hop_err} ({detail})"),
+    })?;
+
+    Ok((decoded_meta, verified.stamp()))
 }
 
 fn validate_qm_restart_pids(restart: &QmRestartEvidence) -> Result<(), String> {
@@ -1730,15 +2169,19 @@ fn validate_qm_restart_pids(restart: &QmRestartEvidence) -> Result<(), String> {
     }
     if restart.pre_restart_window_floor == 0
         || restart.pre_restart_window_high < restart.pre_restart_window_floor
+        || (restart.pre_restart_window_bitmap & 1) == 0
         || restart.post_restart_window_floor == 0
         || restart.post_restart_window_high < restart.post_restart_window_floor
+        || (restart.post_restart_window_bitmap & 1) == 0
     {
         return Err(format!(
-            "uninitialized replay window bounds across restart: pre=({},{}) post=({},{})",
+            "uninitialized or empty replay window state across restart: pre=({},{},{:#x}) post=({},{},{:#x})",
             restart.pre_restart_window_floor,
             restart.pre_restart_window_high,
+            restart.pre_restart_window_bitmap,
             restart.post_restart_window_floor,
-            restart.post_restart_window_high
+            restart.post_restart_window_high,
+            restart.post_restart_window_bitmap
         ));
     }
     Ok(())
@@ -2121,7 +2564,7 @@ fn validate_black_channel_frame(
     expected_wire_len: usize,
     contract: PositiveSubcaseContract<'_>,
     bc_opt: Option<&BlackChannelFrameEvidence>,
-) -> Result<Option<SequenceStamp>, FailReason> {
+) -> Result<Option<(SequenceStamp, Option<UUID>)>, FailReason> {
     let Some(bc) = bc_opt else {
         return Err(FailReason::BlackChannelFrameMissingOrMismatch {
             subcase_id: obs.subcase_id.clone(),
@@ -2281,7 +2724,7 @@ fn validate_black_channel_frame(
                     .to_owned(),
             });
         }
-        return Ok(Some(verified.stamp()));
+        return Ok(Some((verified.stamp(), attrs_ref.id)));
     }
     Ok(None)
 }
@@ -2327,7 +2770,7 @@ fn score_positive_subcase(
     let mut totals = SubcaseScoreTotals::default();
     let mut per_recipient: BTreeMap<&str, u32> = BTreeMap::new();
     let mut verified_bytes: usize = 0;
-    let mut verified_stamps: Vec<Option<SequenceStamp>> = Vec::new();
+    let mut verified_stamps: Vec<Option<(SequenceStamp, Option<UUID>)>> = Vec::new();
 
     if use_per_frame {
         if obs.frame_observations.len() != usize::try_from(obs.observed_sent).unwrap_or(usize::MAX)
@@ -2645,42 +3088,105 @@ fn score_positive_subcase(
                 ),
             });
         }
-        match (
-            verified_stamps.first().and_then(|s| *s),
-            verified_stamps.get(1).and_then(|s| *s),
-        ) {
-            (Some(pre_stamp), Some(post_stamp)) => {
-                if pre_stamp.incarnation != post_stamp.incarnation {
-                    return Err(FailReason::QmRestartInvariantViolated {
-                        subcase_id: obs.subcase_id.clone(),
-                        detail:
-                            "pre-restart and post-restart frames carried different E2E incarnations"
-                                .to_owned(),
-                    });
-                }
-                if pre_stamp.counter.get() != restart.pre_restart_window_high
-                    || post_stamp.counter.get() != restart.post_restart_window_high
-                    || post_stamp.counter.get() <= pre_stamp.counter.get()
-                {
-                    return Err(FailReason::QmRestartInvariantViolated {
-                        subcase_id: obs.subcase_id.clone(),
-                        detail: format!(
-                            "pre/post E2E frame counters ({}, {}) disagree with persistent replay window high marks ({}, {})",
-                            pre_stamp.counter.get(),
-                            post_stamp.counter.get(),
-                            restart.pre_restart_window_high,
-                            restart.post_restart_window_high
-                        ),
-                    });
-                }
-            }
-            _ => {
+        if verified_stamps.len() != obs.frame_observations.len() || verified_stamps.len() < 2 {
+            return Err(FailReason::QmRestartInvariantViolated {
+                subcase_id: obs.subcase_id.clone(),
+                detail: format!(
+                    "expected verified E2E stamps for all {} frames, observed {}",
+                    obs.frame_observations.len(),
+                    verified_stamps.len()
+                ),
+            });
+        }
+        let mut seen_uuids: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut parsed_stamps: Vec<SequenceStamp> = Vec::with_capacity(verified_stamps.len());
+        for (idx, entry) in verified_stamps.iter().enumerate() {
+            let Some((stamp, Some(uuid))) = *entry else {
                 return Err(FailReason::QmRestartInvariantViolated {
                     subcase_id: obs.subcase_id.clone(),
-                    detail: "missing verified E2E stamps on pre-restart and post-restart frames"
-                        .to_owned(),
+                    detail: format!(
+                        "missing verified E2E stamp or outer UUID on frame {idx} across QM restart"
+                    ),
+                });
+            };
+            if !seen_uuids.insert((uuid.msb(), uuid.lsb())) {
+                return Err(FailReason::QmRestartInvariantViolated {
+                    subcase_id: obs.subcase_id.clone(),
+                    detail: format!(
+                        "duplicate outer UUID observed on frame {idx} across QM restart"
+                    ),
                 });
             }
+            parsed_stamps.push(stamp);
+        }
+        let first_stamp = parsed_stamps[0];
+        let mut expected_win = ReplayWindow::start(first_stamp.counter);
+        let expected_pre = (
+            expected_win.floor().get(),
+            expected_win.high().get(),
+            expected_win.seen_mask(),
+        );
+        let observed_pre = (
+            restart.pre_restart_window_floor,
+            restart.pre_restart_window_high,
+            restart.pre_restart_window_bitmap,
+        );
+        if observed_pre != expected_pre {
+            return Err(FailReason::QmRestartInvariantViolated {
+                subcase_id: obs.subcase_id.clone(),
+                detail: format!(
+                    "pre-restart replay window state {observed_pre:?} disagrees with frame 0 counter {} expected state {expected_pre:?}",
+                    first_stamp.counter.get()
+                ),
+            });
+        }
+        for (idx, &stamp) in parsed_stamps.iter().enumerate().skip(1) {
+            if stamp.incarnation != first_stamp.incarnation {
+                return Err(FailReason::QmRestartInvariantViolated {
+                    subcase_id: obs.subcase_id.clone(),
+                    detail: format!(
+                        "frame {idx} E2E incarnation 0x{:020x} disagrees with frame 0 incarnation 0x{:020x}",
+                        stamp.incarnation.get(),
+                        first_stamp.incarnation.get()
+                    ),
+                });
+            }
+            if let Err(refusal) = expected_win.judge(ReplayRoute::Topic, stamp.counter) {
+                return Err(FailReason::QmRestartInvariantViolated {
+                    subcase_id: obs.subcase_id.clone(),
+                    detail: format!(
+                        "frame {idx} E2E counter {} refused by persistent ReplayWindow ({refusal:?})",
+                        stamp.counter.get()
+                    ),
+                });
+            }
+        }
+        let expected_post = (
+            expected_win.floor().get(),
+            expected_win.high().get(),
+            expected_win.seen_mask(),
+        );
+        let observed_post = (
+            restart.post_restart_window_floor,
+            restart.post_restart_window_high,
+            restart.post_restart_window_bitmap,
+        );
+        if observed_post != expected_post {
+            return Err(FailReason::QmRestartInvariantViolated {
+                subcase_id: obs.subcase_id.clone(),
+                detail: format!(
+                    "post-restart replay window state {observed_post:?} disagrees with verified frame progression expected state {expected_post:?}"
+                ),
+            });
+        }
+        if obs.subcase_id == "black_channel_replay_survives_qm_restart" && obs.observed_sent != 2 {
+            return Err(FailReason::QmRestartInvariantViolated {
+                subcase_id: obs.subcase_id.clone(),
+                detail: format!(
+                    "QM restart subcase '{}' requires exactly 2 transmitted frames (pre-restart + post-restart), observed_sent={}",
+                    obs.subcase_id, obs.observed_sent
+                ),
+            });
         }
     }
 
@@ -2747,6 +3253,7 @@ fn score_negative_subcase(
         let intact = obs.replay_window.is_some_and(|snap| {
             snap.before_high_water == snap.after_high_water
                 && snap.before_bitmap == snap.after_bitmap
+                && (snap.before_bitmap & 1) == 1
         });
         if !intact {
             return Err(FailReason::ReplayStateMutatedOrUnobserved {
@@ -3089,6 +3596,20 @@ fn check_api_pass_expectation(
                     ),
                 });
             }
+            if spec.row_category == RowCategory::CrossDomainBlackChannel && hop_idx == 0 {
+                require_rx_access_class(subcase_id, hop, LoanAccessClass::SourceAccess)?;
+                if hop.rx_payload_borrow_calls != 0 {
+                    return Err(FailReason::ApiPassBudgetExceeded {
+                        subcase_id: subcase_id.to_owned(),
+                        hop_id: hop.hop_id.clone(),
+                        detail: format!(
+                            "Black-Channel SourceAccess ingress hop forbids Rx::payload borrows, observed {}",
+                            hop.rx_payload_borrow_calls
+                        ),
+                    });
+                }
+                return Ok(false);
+            }
             if spec.require_held_egress && hop_idx == 1 {
                 if hop.rx_copy_payload_into_calls > 0 {
                     return Err(FailReason::ApiPassBudgetExceeded {
@@ -3139,9 +3660,6 @@ fn check_api_pass_expectation(
                 require_held_pointer_identity(subcase_id, hop, spec.expected_wire_len)?;
                 Ok(true)
             } else {
-                if spec.row_category == RowCategory::CrossDomainBlackChannel && hop_idx == 0 {
-                    require_rx_access_class(subcase_id, hop, LoanAccessClass::SourceAccess)?;
-                }
                 Ok(false)
             }
         }
@@ -3180,9 +3698,12 @@ mod tests {
         derive_publish_data_id(&topic, resource_id).expect("derive data id")
     }
 
-    fn test_sealed_e2e_topic_frame(data_id: DataId, counter: u64, payload: &[u8]) -> Vec<u8> {
-        let start = StartMillis::new(10_042).expect("start");
-        let incarnation = Incarnation::from_start(start, 0x1234_5678);
+    fn test_sealed_e2e_topic_frame_with_incarnation(
+        data_id: DataId,
+        counter: u64,
+        incarnation: Incarnation,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let seq = SequenceCounter::new(counter).expect("counter");
         let stamp = SequenceStamp::new(seq, incarnation);
         let header = E2eProfile1::protect_origin(OriginKind::Topic, data_id, stamp, payload)
@@ -3193,12 +3714,46 @@ mod tests {
         frame
     }
 
-    fn test_publish_metadata_bytes(resource_id: u16, encoding: u16) -> Vec<u8> {
+    fn test_sealed_e2e_topic_frame(data_id: DataId, counter: u64, payload: &[u8]) -> Vec<u8> {
+        let start = StartMillis::new(10_042).expect("start");
+        let incarnation = Incarnation::from_start(start, 0x1234_5678);
+        test_sealed_e2e_topic_frame_with_incarnation(data_id, counter, incarnation, payload)
+    }
+
+    fn test_publish_metadata_bytes_at(
+        resource_id: u16,
+        encoding: u16,
+        created_ms: u64,
+        nonce: u64,
+        ttl_ms: u32,
+    ) -> Vec<u8> {
         let topic = build_topic_uri(b"veh.tck", 0x10AB, 1, 1, resource_id).expect("topic");
-        let uuid = uuid_v7_at_ms(1_798_851_970_000, 0x42);
+        let uuid = uuid_v7_at_ms(created_ms, nonce);
         let attrs =
-            build_publish_attributes(uuid, &topic, EncodingId(encoding), 5_000).expect("attrs");
+            build_publish_attributes(uuid, &topic, EncodingId(encoding), ttl_ms).expect("attrs");
         encode_attributes_wire(&attrs).expect("encode attrs")
+    }
+
+    fn test_publish_metadata_bytes(resource_id: u16, encoding: u16) -> Vec<u8> {
+        test_publish_metadata_bytes_at(resource_id, encoding, 1_798_851_970_000, 0x42, 5_000)
+    }
+
+    fn passing_black_channel_fault_hops(
+        expectation: ApiPassExpectation,
+        wire_len: usize,
+    ) -> Vec<HopInstrumentation> {
+        (0..2)
+            .map(|idx| {
+                passing_hop_for_category(
+                    RowCategory::CrossDomainBlackChannel,
+                    idx,
+                    format!("hop-{}", idx + 1),
+                    expectation,
+                    1,
+                    wire_len,
+                )
+            })
+            .collect()
     }
 
     fn row_by_id(id: &str) -> MatrixRowSpec {
@@ -3315,8 +3870,10 @@ mod tests {
             pre_restart_workers_exited_cleanly: true,
             pre_restart_window_floor: 1,
             pre_restart_window_high: 1,
+            pre_restart_window_bitmap: u64::MAX,
             post_restart_window_floor: 1,
             post_restart_window_high: 2,
+            post_restart_window_bitmap: u64::MAX,
         }
     }
 
@@ -3331,8 +3888,10 @@ mod tests {
             pre_restart_workers_exited_cleanly: true,
             pre_restart_window_floor: 1,
             pre_restart_window_high: 1,
+            pre_restart_window_bitmap: u64::MAX,
             post_restart_window_floor: 1,
             post_restart_window_high: 1,
+            post_restart_window_bitmap: u64::MAX,
         }
     }
 
@@ -3601,20 +4160,89 @@ mod tests {
                         && spec.category == RowCategory::CrossDomainBlackChannel
                     {
                         let data_id = test_default_data_id(0x8001);
-                        let inner = format!("up-tck-m08-{}-0000000000000001", req.fault.as_str())
-                            .into_bytes();
-                        let frame_bytes = test_sealed_e2e_topic_frame(data_id, 1, &inner);
-                        let outer_metadata_bytes =
+                        let seed_inner =
+                            format!("up-tck-m08-{}-0000000000000001", req.fault.as_str())
+                                .into_bytes();
+                        let seed_wire = test_sealed_e2e_topic_frame(data_id, 1, &seed_inner);
+                        let seed_meta =
                             test_publish_metadata_bytes(0x8001, PROTOBUF_E2E_PROFILE1_ENCODING.0);
+                        let fu_inner = b"up-tck-m09-replay-followup-0000000000000002".to_vec();
+                        let fu_wire = test_sealed_e2e_topic_frame(data_id, 2, &fu_inner);
+                        let fu_meta = test_publish_metadata_bytes_at(
+                            0x8001,
+                            PROTOBUF_E2E_PROFILE1_ENCODING.0,
+                            1_798_851_970_400,
+                            0x44,
+                            5_000,
+                        );
+                        let seed_frame = FaultFrameExchangeEvidence {
+                            expected_sender_counter: 1,
+                            expected_payload_bytes: seed_inner.clone(),
+                            black_channel_frames: BlackChannelFrameEvidence {
+                                first_shm_egress_bytes: seed_wire.clone(),
+                                last_shm_ingress_bytes: seed_wire.clone(),
+                                first_outer_metadata_bytes: seed_meta.clone(),
+                                last_outer_metadata_bytes: seed_meta.clone(),
+                            },
+                            frame_created_ms: 1_798_851_970_000,
+                            frame_ttl_ms: 5_000,
+                            receiver_judged_at_ms: 1_798_851_970_100,
+                            hop_instrumentation: passing_black_channel_fault_hops(
+                                spec.api_pass_expectation,
+                                seed_wire.len(),
+                            ),
+                        };
+                        let replay_frame = FaultFrameExchangeEvidence {
+                            expected_sender_counter: 1,
+                            expected_payload_bytes: seed_inner,
+                            black_channel_frames: BlackChannelFrameEvidence {
+                                first_shm_egress_bytes: seed_wire.clone(),
+                                last_shm_ingress_bytes: seed_wire.clone(),
+                                first_outer_metadata_bytes: seed_meta.clone(),
+                                last_outer_metadata_bytes: seed_meta,
+                            },
+                            frame_created_ms: 1_798_851_970_000,
+                            frame_ttl_ms: 5_000,
+                            receiver_judged_at_ms: 1_798_851_970_250,
+                            hop_instrumentation: passing_black_channel_fault_hops(
+                                spec.api_pass_expectation,
+                                seed_wire.len(),
+                            ),
+                        };
+                        let followup_frame = FaultFrameExchangeEvidence {
+                            expected_sender_counter: 2,
+                            expected_payload_bytes: fu_inner,
+                            black_channel_frames: BlackChannelFrameEvidence {
+                                first_shm_egress_bytes: fu_wire.clone(),
+                                last_shm_ingress_bytes: fu_wire.clone(),
+                                first_outer_metadata_bytes: fu_meta.clone(),
+                                last_outer_metadata_bytes: fu_meta,
+                            },
+                            frame_created_ms: 1_798_851_970_400,
+                            frame_ttl_ms: 5_000,
+                            receiver_judged_at_ms: 1_798_851_970_500,
+                            hop_instrumentation: passing_black_channel_fault_hops(
+                                spec.api_pass_expectation,
+                                fu_wire.len(),
+                            ),
+                        };
                         Some(ReplayRestartEvidence {
                             qm_restart: passing_qm_restart_for_fault(),
-                            replayed_frame_created_ms: 1_798_851_970_000,
-                            replayed_frame_ttl_ms: 5_000,
-                            receiver_judged_at_ms: 1_798_851_970_250,
-                            observed_receiver_frame_bytes: frame_bytes,
-                            observed_outer_metadata_bytes: outer_metadata_bytes,
+                            seed_frame,
+                            pre_judgment_window: ReplayWindowState {
+                                floor: 1,
+                                high_water: 1,
+                                seen_mask: u64::MAX,
+                            },
+                            observed_replay_refusal: ObservedReplayRefusal::Duplicate,
+                            replay_frame,
                             followup_valid_admitted: true,
-                            followup_after_high_water: 2,
+                            followup_frame,
+                            followup_after_window: ReplayWindowState {
+                                floor: 1,
+                                high_water: 2,
+                                seen_mask: u64::MAX,
+                            },
                         })
                     } else {
                         None
@@ -3624,25 +4252,99 @@ mod tests {
                     {
                         let expected_id = test_default_data_id(0x8001);
                         let wrong_id = test_default_data_id(0x8002);
-                        let inner = b"up-tck-m09-wrong-did-0000000000000002".to_vec();
-                        let frame_bytes = test_sealed_e2e_topic_frame(wrong_id, 2, &inner);
-                        let outer_metadata_bytes =
-                            test_publish_metadata_bytes(0x8001, PROTOBUF_E2E_PROFILE1_ENCODING.0);
+                        let seed_inner = b"up-tck-m09-wrong-did-seed-000000000001".to_vec();
+                        let seed_wire = test_sealed_e2e_topic_frame(expected_id, 1, &seed_inner);
+                        let seed_meta = test_publish_metadata_bytes_at(
+                            0x8001,
+                            PROTOBUF_E2E_PROFILE1_ENCODING.0,
+                            1_798_851_970_000,
+                            0x51,
+                            5_000,
+                        );
+                        let wrong_inner = b"up-tck-m09-wrong-did-0000000000000002".to_vec();
+                        let wrong_wire = test_sealed_e2e_topic_frame(wrong_id, 2, &wrong_inner);
+                        let wrong_meta = test_publish_metadata_bytes_at(
+                            0x8001,
+                            PROTOBUF_E2E_PROFILE1_ENCODING.0,
+                            1_798_851_970_150,
+                            0x52,
+                            5_000,
+                        );
+                        let fu_inner = b"up-tck-m09-wrong-did-fu-00000000000002".to_vec();
+                        let fu_wire = test_sealed_e2e_topic_frame(expected_id, 2, &fu_inner);
+                        let fu_meta = test_publish_metadata_bytes_at(
+                            0x8001,
+                            PROTOBUF_E2E_PROFILE1_ENCODING.0,
+                            1_798_851_970_300,
+                            0x53,
+                            5_000,
+                        );
                         Some(WrongDataIdEvidence {
                             qm_restart: Some(passing_qm_restart_for_fault()),
                             expected_data_id: expected_id.raw,
                             wrong_data_id: wrong_id.raw,
-                            expected_sender_counter: 2,
-                            expected_payload_bytes: inner,
-                            frame_bytes: frame_bytes.clone(),
-                            observed_receiver_frame_bytes: frame_bytes,
-                            outer_metadata_bytes: outer_metadata_bytes.clone(),
-                            observed_outer_metadata_bytes: outer_metadata_bytes,
-                            frame_created_ms: 1_798_851_970_000,
-                            frame_ttl_ms: 5_000,
-                            receiver_judged_at_ms: 1_798_851_970_200,
+                            seed_frame: FaultFrameExchangeEvidence {
+                                expected_sender_counter: 1,
+                                expected_payload_bytes: seed_inner,
+                                black_channel_frames: BlackChannelFrameEvidence {
+                                    first_shm_egress_bytes: seed_wire.clone(),
+                                    last_shm_ingress_bytes: seed_wire.clone(),
+                                    first_outer_metadata_bytes: seed_meta.clone(),
+                                    last_outer_metadata_bytes: seed_meta,
+                                },
+                                frame_created_ms: 1_798_851_970_000,
+                                frame_ttl_ms: 5_000,
+                                receiver_judged_at_ms: 1_798_851_970_100,
+                                hop_instrumentation: passing_black_channel_fault_hops(
+                                    spec.api_pass_expectation,
+                                    seed_wire.len(),
+                                ),
+                            },
+                            pre_judgment_window: ReplayWindowState {
+                                floor: 1,
+                                high_water: 1,
+                                seen_mask: u64::MAX,
+                            },
+                            wrong_id_frame: FaultFrameExchangeEvidence {
+                                expected_sender_counter: 2,
+                                expected_payload_bytes: wrong_inner,
+                                black_channel_frames: BlackChannelFrameEvidence {
+                                    first_shm_egress_bytes: wrong_wire.clone(),
+                                    last_shm_ingress_bytes: wrong_wire.clone(),
+                                    first_outer_metadata_bytes: wrong_meta.clone(),
+                                    last_outer_metadata_bytes: wrong_meta,
+                                },
+                                frame_created_ms: 1_798_851_970_150,
+                                frame_ttl_ms: 5_000,
+                                receiver_judged_at_ms: 1_798_851_970_250,
+                                hop_instrumentation: passing_black_channel_fault_hops(
+                                    spec.api_pass_expectation,
+                                    wrong_wire.len(),
+                                ),
+                            },
                             followup_valid_admitted: true,
-                            followup_after_high_water: 2,
+                            followup_frame: FaultFrameExchangeEvidence {
+                                expected_sender_counter: 2,
+                                expected_payload_bytes: fu_inner,
+                                black_channel_frames: BlackChannelFrameEvidence {
+                                    first_shm_egress_bytes: fu_wire.clone(),
+                                    last_shm_ingress_bytes: fu_wire.clone(),
+                                    first_outer_metadata_bytes: fu_meta.clone(),
+                                    last_outer_metadata_bytes: fu_meta,
+                                },
+                                frame_created_ms: 1_798_851_970_300,
+                                frame_ttl_ms: 5_000,
+                                receiver_judged_at_ms: 1_798_851_970_400,
+                                hop_instrumentation: passing_black_channel_fault_hops(
+                                    spec.api_pass_expectation,
+                                    fu_wire.len(),
+                                ),
+                            },
+                            followup_after_window: ReplayWindowState {
+                                floor: 1,
+                                high_water: 2,
+                                seen_mask: u64::MAX,
+                            },
                         })
                     } else {
                         None
@@ -6251,15 +6953,17 @@ mod tests {
             } if hop_id == "hop-1"
         ));
 
-        // 3. Extra copy hidden behind a summed total of 2 (frame 0 = 0 copies/borrow, frame 1 = 2 copies on Hop 0) MUST FAIL.
-        let mut hidden_zero_two = passing_evidence_for(&m09);
-        let wire_len0 = hidden_zero_two.subcases[0].frame_observations[0]
+        // 3. Valid-looking Held ingress substituted on frame 0 Hop 0 ALONE (frame 1 untouched)
+        // MUST FAIL immediately with LoanAccessClassMismatch before any generic Held branch runs.
+        let mut held_ingress_only = passing_evidence_for(&m09);
+        let wire_len0 = held_ingress_only.subcases[0].frame_observations[0]
             .black_channel_frames
             .as_ref()
             .unwrap()
             .first_shm_egress_bytes
             .len();
-        let f0_hop0 = &mut hidden_zero_two.subcases[0].frame_observations[0].hop_instrumentation[0];
+        let f0_hop0 =
+            &mut held_ingress_only.subcases[0].frame_observations[0].hop_instrumentation[0];
         f0_hop0.rx_copy_payload_into_calls = 0;
         f0_hop0.rx_payload_borrow_calls = 1;
         f0_hop0.rx_held_evidence_calls = 1;
@@ -6272,10 +6976,20 @@ mod tests {
             observed_len: wire_len0,
             evidence_initialized_len: u32::try_from(wire_len0).unwrap(),
         });
-        hidden_zero_two.subcases[0].frame_observations[1].hop_instrumentation[0]
-            .rx_copy_payload_into_calls = 2;
         assert!(matches!(
-            evaluate_row(m09.clone(), ProbeOutcome::Executed(hidden_zero_two)).status,
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(held_ingress_only)).status,
+            RowStatus::Fail {
+                reason: FailReason::LoanAccessClassMismatch { ref hop_id, .. },
+                ..
+            } if hop_id == "hop-1"
+        ));
+
+        // 3b. SourceAccess ingress with forbidden payload borrow on frame 0 Hop 0 MUST FAIL.
+        let mut sa_borrow_ingress = passing_evidence_for(&m09);
+        sa_borrow_ingress.subcases[0].frame_observations[0].hop_instrumentation[0]
+            .rx_payload_borrow_calls = 1;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(sa_borrow_ingress)).status,
             RowStatus::Fail {
                 reason: FailReason::ApiPassBudgetExceeded { ref hop_id, .. },
                 ..
@@ -6436,8 +7150,8 @@ mod tests {
             .replay_restart
             .as_mut()
             .unwrap();
-        rr.receiver_judged_at_ms =
-            rr.replayed_frame_created_ms + u64::from(rr.replayed_frame_ttl_ms) + 1;
+        rr.replay_frame.receiver_judged_at_ms =
+            rr.replay_frame.frame_created_ms + u64::from(rr.replay_frame.frame_ttl_ms) + 1;
         assert!(matches!(
             evaluate_row(m09.clone(), ProbeOutcome::Executed(expired_replay)).status,
             RowStatus::Fail {
@@ -6479,11 +7193,15 @@ mod tests {
             .find(|c| c.fault == FaultInjectionKind::Replay)
             .unwrap();
         replay_check.pre_fault_e2e.as_mut().unwrap().frame_bytes[24] ^= 0x01;
-        replay_check
-            .replay_restart
-            .as_mut()
-            .unwrap()
-            .observed_receiver_frame_bytes[24] ^= 0x01;
+        let rr_c = replay_check.replay_restart.as_mut().unwrap();
+        rr_c.seed_frame.black_channel_frames.first_shm_egress_bytes[24] ^= 0x01;
+        rr_c.seed_frame.black_channel_frames.last_shm_ingress_bytes[24] ^= 0x01;
+        rr_c.replay_frame
+            .black_channel_frames
+            .first_shm_egress_bytes[24] ^= 0x01;
+        rr_c.replay_frame
+            .black_channel_frames
+            .last_shm_ingress_bytes[24] ^= 0x01;
         assert!(matches!(
             evaluate_row(m09, ProbeOutcome::Executed(corrupt_replay)).status,
             RowStatus::Fail {
@@ -6531,8 +7249,12 @@ mod tests {
             .wrong_data_id
             .as_mut()
             .unwrap();
-        wd.frame_bytes[24] ^= 0x01;
-        wd.observed_receiver_frame_bytes[24] ^= 0x01;
+        wd.wrong_id_frame
+            .black_channel_frames
+            .first_shm_egress_bytes[24] ^= 0x01;
+        wd.wrong_id_frame
+            .black_channel_frames
+            .last_shm_ingress_bytes[24] ^= 0x01;
         assert!(matches!(
             evaluate_row(m09.clone(), ProbeOutcome::Executed(corrupt_wd)).status,
             RowStatus::Fail {
@@ -6554,7 +7276,9 @@ mod tests {
             .wrong_data_id
             .as_mut()
             .unwrap();
-        wd_exp.receiver_judged_at_ms = wd_exp.frame_created_ms + u64::from(wd_exp.frame_ttl_ms) + 1;
+        wd_exp.wrong_id_frame.receiver_judged_at_ms = wd_exp.wrong_id_frame.frame_created_ms
+            + u64::from(wd_exp.wrong_id_frame.frame_ttl_ms)
+            + 1;
         assert!(matches!(
             evaluate_row(m09.clone(), ProbeOutcome::Executed(expired_wd)).status,
             RowStatus::Fail {
@@ -6645,12 +7369,515 @@ mod tests {
             .wrong_data_id
             .as_mut()
             .unwrap()
-            .observed_outer_metadata_bytes[0] ^= 0x01;
+            .wrong_id_frame
+            .black_channel_frames
+            .last_outer_metadata_bytes[0] ^= 0x01;
         assert!(matches!(
             evaluate_row(m09, ProbeOutcome::Executed(altered_meta)).status,
             RowStatus::Fail {
                 reason: FailReason::FalseGreenDetected {
                     fault: FaultInjectionKind::WrongDataId,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn break_test_m09_continuity_rejects_followup_reseed_empty_masks_below_floor_and_non_duplicate()
+    {
+        let m09 = row_by_id("M09");
+
+        // 1. Replay follow-up reseeds a fresh window (floor=2, high=2) even though high reaches 2.
+        let mut replay_reseed = passing_evidence_for(&m09);
+        replay_reseed
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::Replay)
+            .unwrap()
+            .replay_restart
+            .as_mut()
+            .unwrap()
+            .followup_after_window
+            .floor = 2;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(replay_reseed)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::Replay,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("post-followup window mismatch")
+        ));
+
+        // 2. WrongDataId follow-up reseeds a fresh window (floor=2, high=2).
+        let mut wd_reseed = passing_evidence_for(&m09);
+        wd_reseed
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::WrongDataId)
+            .unwrap()
+            .wrong_data_id
+            .as_mut()
+            .unwrap()
+            .followup_after_window
+            .floor = 2;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(wd_reseed)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::WrongDataId,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("post-followup window mismatch")
+        ));
+
+        // 3. Empty all-zero seen_mask on Replay snapshot / windows MUST FAIL.
+        let mut zero_mask_replay = passing_evidence_for(&m09);
+        let rc = zero_mask_replay
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::Replay)
+            .unwrap();
+        rc.replay_window.as_mut().unwrap().before_bitmap = 0;
+        rc.replay_window.as_mut().unwrap().after_bitmap = 0;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(zero_mask_replay)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::Replay,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 4. Empty all-zero seen_mask on WrongDataId snapshot MUST FAIL.
+        let mut zero_mask_wd = passing_evidence_for(&m09);
+        let wc = zero_mask_wd
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::WrongDataId)
+            .unwrap();
+        wc.replay_window.as_mut().unwrap().before_bitmap = 0;
+        wc.replay_window.as_mut().unwrap().after_bitmap = 0;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(zero_mask_wd)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::WrongDataId,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 5. Inconsistent post-followup seen_mask (bit 0 clear) MUST FAIL.
+        let mut bad_mask_fu = passing_evidence_for(&m09);
+        bad_mask_fu
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::Replay)
+            .unwrap()
+            .replay_restart
+            .as_mut()
+            .unwrap()
+            .followup_after_window
+            .seen_mask = u64::MAX ^ 1;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(bad_mask_fu)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::Replay,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 6. BelowFloor replay (counter 1 judged against window joined at floor=2, high=2) MUST FAIL.
+        let mut below_floor = passing_evidence_for(&m09);
+        let rc_bf = below_floor
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::Replay)
+            .unwrap();
+        let snap_bf = rc_bf.replay_window.as_mut().unwrap();
+        snap_bf.before_high_water = 2;
+        snap_bf.after_high_water = 2;
+        let rr_bf = rc_bf.replay_restart.as_mut().unwrap();
+        rr_bf.qm_restart.pre_restart_window_floor = 2;
+        rr_bf.qm_restart.pre_restart_window_high = 2;
+        rr_bf.qm_restart.post_restart_window_floor = 2;
+        rr_bf.qm_restart.post_restart_window_high = 2;
+        rr_bf.pre_judgment_window.floor = 2;
+        rr_bf.pre_judgment_window.high_water = 2;
+        rr_bf.followup_after_window.floor = 2;
+        rr_bf.followup_after_window.high_water = 3;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(below_floor)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::Replay,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 7. Non-Duplicate observed replay refusal (BelowFloor) MUST FAIL.
+        let mut non_dup = passing_evidence_for(&m09);
+        non_dup
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::Replay)
+            .unwrap()
+            .replay_restart
+            .as_mut()
+            .unwrap()
+            .observed_replay_refusal = ObservedReplayRefusal::BelowFloor;
+        assert!(matches!(
+            evaluate_row(m09, ProbeOutcome::Executed(non_dup)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::Replay,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("Duplicate")
+        ));
+    }
+
+    #[test]
+    fn break_test_m09_wire_binding_rejects_seed_ttl_followup_ttl_and_wrong_incarnation() {
+        let m09 = row_by_id("M09");
+
+        // 1. Mutated seed TTL across transit on Replay (5000 -> 4999) MUST FAIL.
+        let mut seed_ttl = passing_evidence_for(&m09);
+        let mutated_seed_meta = test_publish_metadata_bytes_at(
+            0x8001,
+            PROTOBUF_E2E_PROFILE1_ENCODING.0,
+            1_798_851_970_000,
+            0x42,
+            4_999,
+        );
+        seed_ttl
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::Replay)
+            .unwrap()
+            .replay_restart
+            .as_mut()
+            .unwrap()
+            .seed_frame
+            .black_channel_frames
+            .last_outer_metadata_bytes = mutated_seed_meta;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(seed_ttl)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::Replay,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("seed outer metadata")
+        ));
+
+        // 2. Mutated follow-up TTL across transit on WrongDataId (5000 -> 4999) MUST FAIL.
+        let mut fu_ttl = passing_evidence_for(&m09);
+        let mutated_fu_meta = test_publish_metadata_bytes_at(
+            0x8001,
+            PROTOBUF_E2E_PROFILE1_ENCODING.0,
+            1_798_851_970_300,
+            0x53,
+            4_999,
+        );
+        fu_ttl
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::WrongDataId)
+            .unwrap()
+            .wrong_data_id
+            .as_mut()
+            .unwrap()
+            .followup_frame
+            .black_channel_frames
+            .last_outer_metadata_bytes = mutated_fu_meta;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(fu_ttl)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::WrongDataId,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("followup outer metadata")
+        ));
+
+        // 3. CRC-valid WrongDataId frame sealed with another incarnation MUST FAIL.
+        let mut wrong_epoch = passing_evidence_for(&m09);
+        let wrong_id = test_default_data_id(0x8002);
+        let other_inc = Incarnation::from_start(StartMillis::new(10_043).expect("start"), 0xDEAD);
+        let wd = wrong_epoch
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::WrongDataId)
+            .unwrap()
+            .wrong_data_id
+            .as_mut()
+            .unwrap();
+        let other_wire = test_sealed_e2e_topic_frame_with_incarnation(
+            wrong_id,
+            2,
+            other_inc,
+            &wd.wrong_id_frame.expected_payload_bytes,
+        );
+        wd.wrong_id_frame
+            .black_channel_frames
+            .first_shm_egress_bytes = other_wire.clone();
+        wd.wrong_id_frame
+            .black_channel_frames
+            .last_shm_ingress_bytes = other_wire;
+        assert!(matches!(
+            evaluate_row(m09, ProbeOutcome::Executed(wrong_epoch)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::WrongDataId,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("incarnation")
+        ));
+    }
+
+    #[test]
+    fn break_test_m09_positive_scorer_rejects_third_delivered_duplicate_and_extra_frame() {
+        let m09 = row_by_id("M09");
+
+        // 1. Matched 1, 2, 2 third delivered duplicate appended to positive subcase MUST FAIL.
+        let mut dup_122 = passing_evidence_for(&m09);
+        let obs = &mut dup_122.subcases[0];
+        let repeated = obs.frame_observations[1].clone();
+        obs.observed_sent += 1;
+        obs.observed_egress_bytes += repeated
+            .black_channel_frames
+            .as_ref()
+            .unwrap()
+            .first_shm_egress_bytes
+            .len();
+        obs.deliveries.extend(repeated.deliveries.clone());
+        obs.frame_observations.push(repeated);
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(dup_122)).status,
+            RowStatus::Fail {
+                reason: FailReason::QmRestartInvariantViolated { .. },
+                ..
+            }
+        ));
+
+        // 2. Matched 1, 2, 2 even with distinct UUID on frame 2 MUST STILL FAIL on ReplayWindow Duplicate.
+        let mut dup_122_fresh_uuid = passing_evidence_for(&m09);
+        let obs = &mut dup_122_fresh_uuid.subcases[0];
+        let mut repeated = obs.frame_observations[1].clone();
+        let meta3 = test_publish_metadata_bytes_at(
+            0x8001,
+            PROTOBUF_E2E_PROFILE1_ENCODING.0,
+            1_798_851_970_900,
+            0x99,
+            5_000,
+        );
+        repeated
+            .black_channel_frames
+            .as_mut()
+            .unwrap()
+            .first_outer_metadata_bytes = meta3.clone();
+        repeated
+            .black_channel_frames
+            .as_mut()
+            .unwrap()
+            .last_outer_metadata_bytes = meta3;
+        obs.observed_sent += 1;
+        obs.observed_egress_bytes += repeated
+            .black_channel_frames
+            .as_ref()
+            .unwrap()
+            .first_shm_egress_bytes
+            .len();
+        obs.deliveries.extend(repeated.deliveries.clone());
+        obs.frame_observations.push(repeated);
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(dup_122_fresh_uuid)).status,
+            RowStatus::Fail {
+                reason: FailReason::QmRestartInvariantViolated { ref detail, .. },
+                ..
+            } if detail.contains("Duplicate")
+        ));
+
+        // 3. Valid 1, 2, 3 extra frame beyond the two evidenced scenario frames MUST FAIL.
+        let mut extra_123 = passing_evidence_for(&m09);
+        let obs = &mut extra_123.subcases[0];
+        let data_id = test_default_data_id(0x8001);
+        let payload3 = b"verified-third-frame-m09".to_vec();
+        let wire3 = test_sealed_e2e_topic_frame(data_id, 3, &payload3);
+        let meta3 = test_publish_metadata_bytes_at(
+            0x8001,
+            PROTOBUF_E2E_PROFILE1_ENCODING.0,
+            1_798_851_970_900,
+            0x9A,
+            5_000,
+        );
+        let d3 = DeliveryObservation {
+            recipient_id: obs.deliveries[0].recipient_id.clone(),
+            observed_payload_bytes: payload3.clone(),
+        };
+        obs.observed_sent = 3;
+        obs.observed_egress_bytes += wire3.len();
+        obs.deliveries.push(d3.clone());
+        obs.frame_observations.push(FrameObservation {
+            expected_payload_bytes: payload3,
+            deliveries: vec![d3],
+            hop_instrumentation: passing_black_channel_fault_hops(
+                m09.api_pass_expectation,
+                wire3.len(),
+            ),
+            black_channel_frames: Some(BlackChannelFrameEvidence {
+                first_shm_egress_bytes: wire3.clone(),
+                last_shm_ingress_bytes: wire3,
+                first_outer_metadata_bytes: meta3.clone(),
+                last_outer_metadata_bytes: meta3,
+            }),
+        });
+        obs.qm_restart.as_mut().unwrap().post_restart_window_high = 3;
+        assert!(matches!(
+            evaluate_row(m09, ProbeOutcome::Executed(extra_123)).status,
+            RowStatus::Fail {
+                reason: FailReason::QmRestartInvariantViolated { ref detail, .. },
+                ..
+            } if detail.contains("requires exactly 2 transmitted frames")
+        ));
+    }
+
+    #[test]
+    fn break_test_m09_fault_runs_reject_extra_held_copy_source_copy_hot_alloc_and_custody_loss() {
+        let m09 = row_by_id("M09");
+
+        // 1. Extra Held copy on WrongDataId frame Hop 1 MUST FAIL.
+        let mut held_wrong = passing_evidence_for(&m09);
+        held_wrong
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::WrongDataId)
+            .unwrap()
+            .wrong_data_id
+            .as_mut()
+            .unwrap()
+            .wrong_id_frame
+            .hop_instrumentation[1]
+            .rx_copy_payload_into_calls = 1;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(held_wrong)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::WrongDataId,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("Held safety egress hop requires 0 rx_copy_payload_into_calls")
+        ));
+
+        // 2. Extra Held copy on Replay valid follow-up recovery frame Hop 1 MUST FAIL.
+        let mut held_fu = passing_evidence_for(&m09);
+        held_fu
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::Replay)
+            .unwrap()
+            .replay_restart
+            .as_mut()
+            .unwrap()
+            .followup_frame
+            .hop_instrumentation[1]
+            .rx_copy_payload_into_calls = 1;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(held_fu)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::Replay,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("Held safety egress hop requires 0 rx_copy_payload_into_calls")
+        ));
+
+        // 3. Extra SourceAccess copy on Replay fault frame Hop 0 MUST FAIL.
+        let mut extra_sa = passing_evidence_for(&m09);
+        extra_sa
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::Replay)
+            .unwrap()
+            .replay_restart
+            .as_mut()
+            .unwrap()
+            .replay_frame
+            .hop_instrumentation[0]
+            .rx_copy_payload_into_calls = 2;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(extra_sa)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::Replay,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("max allowed 1 per frame per hop")
+        ));
+
+        // 4. Non-zero SHM hot allocation on WrongDataId follow-up frame MUST FAIL.
+        let mut hot_alloc = passing_evidence_for(&m09);
+        hot_alloc
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::WrongDataId)
+            .unwrap()
+            .wrong_data_id
+            .as_mut()
+            .unwrap()
+            .followup_frame
+            .hop_instrumentation[1]
+            .rx_hot_alloc_calls = 1;
+        assert!(matches!(
+            evaluate_row(m09.clone(), ProbeOutcome::Executed(hot_alloc)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::WrongDataId,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("GlobalAlloc")
+        ));
+
+        // 5. Broken lease custody (rx_release_calls == 0) on Replay seed frame MUST FAIL.
+        let mut leaked_lease = passing_evidence_for(&m09);
+        leaked_lease
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::Replay)
+            .unwrap()
+            .replay_restart
+            .as_mut()
+            .unwrap()
+            .seed_frame
+            .hop_instrumentation[0]
+            .rx_release_calls = 0;
+        assert!(matches!(
+            evaluate_row(m09, ProbeOutcome::Executed(leaked_lease)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::Replay,
                     ..
                 },
                 ..

@@ -27,15 +27,15 @@ use up_wire_protobuf::ProtobufAttributesCodec as QmProtobufAttributesCodec;
 
 use crate::catalog::matrix_catalog;
 use crate::evaluator::evaluate_row;
-use crate::instrumentation::RxApiCounters;
+use crate::instrumentation::{RxApiCounters, TxApiCounters};
 use crate::model::{
     AbortScrubEvidence, BitFlipEvidence, BlackChannelFrameEvidence, CancelRecoveryEvidence,
-    DeliveryObservation, FaultCheckEvidence, FaultInjectionKind, FrameObservation,
-    HopInstrumentation, KeyMutationEvidence, MatrixRowResult, MatrixRowSpec,
-    MidCopySourceMutationEvidence, PreFaultE2eFrameEvidence, ProbeEvidence, ProbeOutcome,
-    QmRestartEvidence, RefusalCause, ReplayRestartEvidence, SubcaseKind, SubcaseObservation,
-    SubcaseProtection, TraitOp, TraitPathRefusalEvidence, TraitRefusalOutcome, VerificationTool,
-    WrongDataIdEvidence,
+    DeliveryObservation, FaultCheckEvidence, FaultFrameExchangeEvidence, FaultInjectionKind,
+    FrameObservation, HopInstrumentation, KeyMutationEvidence, MatrixRowResult, MatrixRowSpec,
+    MidCopySourceMutationEvidence, ObservedReplayRefusal, PreFaultE2eFrameEvidence, ProbeEvidence,
+    ProbeOutcome, QmRestartEvidence, RefusalCause, ReplayRestartEvidence, ReplayWindowState,
+    SubcaseKind, SubcaseObservation, SubcaseProtection, TraitOp, TraitPathRefusalEvidence,
+    TraitRefusalOutcome, VerificationTool, WrongDataIdEvidence,
 };
 use crate::process_harness::{
     BoundedChildOutput, ChildKillGuard, PrivateTempDir, WORKER_STDIN_SHUTDOWN_ENV, decode_hex,
@@ -2501,15 +2501,42 @@ struct RestartHopPairInput<'a> {
     rx_held_ptr: Option<crate::instrumentation::PointerIdentityObservation>,
 }
 
-fn build_restart_hop_pair(input: RestartHopPairInput<'_>) -> Vec<HopInstrumentation> {
-    let RestartHopPairInput {
+struct RestartHopPairRawInput<'a> {
+    hop_ids: &'a [String],
+    tx_origin: u32,
+    tx_counters: &'a TxApiCounters,
+    tx_hot_alloc: usize,
+    tx_cold_alloc: usize,
+    ingress_origin: u32,
+    ingress_rx_counters: &'a RxApiCounters,
+    ingress_hot_alloc: usize,
+    ingress_cold_alloc: usize,
+    egress_origin: u32,
+    egress_tx_counters: &'a TxApiCounters,
+    egress_hot_alloc: usize,
+    egress_cold_alloc: usize,
+    rx_origin: u32,
+    rx_counters: &'a RxApiCounters,
+    rx_hot_alloc: usize,
+    rx_cold_alloc: usize,
+    rx_held_ptr: Option<crate::instrumentation::PointerIdentityObservation>,
+}
+
+fn build_restart_hop_pair_raw(input: RestartHopPairRawInput<'_>) -> Vec<HopInstrumentation> {
+    let RestartHopPairRawInput {
         hop_ids,
         tx_origin,
         tx_counters,
         tx_hot_alloc,
         tx_cold_alloc,
-        ingress,
-        egress,
+        ingress_origin,
+        ingress_rx_counters,
+        ingress_hot_alloc,
+        ingress_cold_alloc,
+        egress_origin,
+        egress_tx_counters,
+        egress_hot_alloc,
+        egress_cold_alloc,
         rx_origin,
         rx_counters,
         rx_hot_alloc,
@@ -2520,36 +2547,34 @@ fn build_restart_hop_pair(input: RestartHopPairInput<'_>) -> Vec<HopInstrumentat
         HopInstrumentation {
             hop_id: hop_ids[0].clone(),
             sender_origin: tx_origin,
-            receiver_origin: ingress.ingress_origin,
+            receiver_origin: ingress_origin,
             tx_prepare_calls: tx_counters.prepare_tx_calls,
             tx_reserve_calls: tx_counters.reserve_calls,
             tx_slot_mut_calls: tx_counters.slot_mut_calls,
             tx_commit_calls: tx_counters.commit_calls,
             tx_abort_calls: tx_counters.abort_calls,
-            rx_prepare_calls: ingress.ingress_rx_counters.prepare_rx_calls,
-            rx_poll_hits: ingress.ingress_rx_counters.poll_hits,
-            rx_payload_borrow_calls: ingress.ingress_rx_counters.payload_borrow_calls,
-            rx_copy_payload_into_calls: ingress.ingress_rx_counters.copy_payload_into_calls,
-            rx_held_evidence_calls: ingress.ingress_rx_counters.lease_evidence_held_calls,
-            rx_source_access_evidence_calls: ingress
-                .ingress_rx_counters
-                .lease_evidence_source_access_calls,
-            rx_release_calls: ingress.ingress_rx_counters.release_calls,
+            rx_prepare_calls: ingress_rx_counters.prepare_rx_calls,
+            rx_poll_hits: ingress_rx_counters.poll_hits,
+            rx_payload_borrow_calls: ingress_rx_counters.payload_borrow_calls,
+            rx_copy_payload_into_calls: ingress_rx_counters.copy_payload_into_calls,
+            rx_held_evidence_calls: ingress_rx_counters.lease_evidence_held_calls,
+            rx_source_access_evidence_calls: ingress_rx_counters.lease_evidence_source_access_calls,
+            rx_release_calls: ingress_rx_counters.release_calls,
             tx_hot_alloc_calls: tx_hot_alloc,
-            rx_hot_alloc_calls: ingress.shm_hot_alloc_calls,
+            rx_hot_alloc_calls: ingress_hot_alloc,
             tx_cold_alloc_calls: tx_cold_alloc,
-            rx_cold_alloc_calls: ingress.cold_alloc_calls,
+            rx_cold_alloc_calls: ingress_cold_alloc,
             held_pointer_identity: None,
         },
         HopInstrumentation {
             hop_id: hop_ids[1].clone(),
-            sender_origin: egress.egress_origin,
+            sender_origin: egress_origin,
             receiver_origin: rx_origin,
-            tx_prepare_calls: egress.egress_tx_counters.prepare_tx_calls,
-            tx_reserve_calls: egress.egress_tx_counters.reserve_calls,
-            tx_slot_mut_calls: egress.egress_tx_counters.slot_mut_calls,
-            tx_commit_calls: egress.egress_tx_counters.commit_calls,
-            tx_abort_calls: egress.egress_tx_counters.abort_calls,
+            tx_prepare_calls: egress_tx_counters.prepare_tx_calls,
+            tx_reserve_calls: egress_tx_counters.reserve_calls,
+            tx_slot_mut_calls: egress_tx_counters.slot_mut_calls,
+            tx_commit_calls: egress_tx_counters.commit_calls,
+            tx_abort_calls: egress_tx_counters.abort_calls,
             rx_prepare_calls: rx_counters.prepare_rx_calls,
             rx_poll_hits: rx_counters.poll_hits,
             rx_payload_borrow_calls: rx_counters.payload_borrow_calls,
@@ -2557,13 +2582,113 @@ fn build_restart_hop_pair(input: RestartHopPairInput<'_>) -> Vec<HopInstrumentat
             rx_held_evidence_calls: rx_counters.lease_evidence_held_calls,
             rx_source_access_evidence_calls: rx_counters.lease_evidence_source_access_calls,
             rx_release_calls: rx_counters.release_calls,
-            tx_hot_alloc_calls: egress.shm_hot_alloc_calls,
+            tx_hot_alloc_calls: egress_hot_alloc,
             rx_hot_alloc_calls: rx_hot_alloc,
-            tx_cold_alloc_calls: egress.cold_alloc_calls,
+            tx_cold_alloc_calls: egress_cold_alloc,
             rx_cold_alloc_calls: rx_cold_alloc,
             held_pointer_identity: rx_held_ptr,
         },
     ]
+}
+
+fn build_restart_hop_pair(input: RestartHopPairInput<'_>) -> Vec<HopInstrumentation> {
+    build_restart_hop_pair_raw(RestartHopPairRawInput {
+        hop_ids: input.hop_ids,
+        tx_origin: input.tx_origin,
+        tx_counters: input.tx_counters,
+        tx_hot_alloc: input.tx_hot_alloc,
+        tx_cold_alloc: input.tx_cold_alloc,
+        ingress_origin: input.ingress.ingress_origin,
+        ingress_rx_counters: &input.ingress.ingress_rx_counters,
+        ingress_hot_alloc: input.ingress.shm_hot_alloc_calls,
+        ingress_cold_alloc: input.ingress.cold_alloc_calls,
+        egress_origin: input.egress.egress_origin,
+        egress_tx_counters: &input.egress.egress_tx_counters,
+        egress_hot_alloc: input.egress.shm_hot_alloc_calls,
+        egress_cold_alloc: input.egress.cold_alloc_calls,
+        rx_origin: input.rx_origin,
+        rx_counters: input.rx_counters,
+        rx_hot_alloc: input.rx_hot_alloc,
+        rx_cold_alloc: input.rx_cold_alloc,
+        rx_held_ptr: input.rx_held_ptr,
+    })
+}
+
+fn tx_deltas_sum_to_total(parts: &[&TxApiCounters], total: &TxApiCounters) -> bool {
+    let sum_u32 = |f: fn(&TxApiCounters) -> u32| -> u32 {
+        parts.iter().fold(0_u32, |acc, p| acc.saturating_add(f(p)))
+    };
+    let sum_usize = |f: fn(&TxApiCounters) -> usize| -> usize {
+        parts
+            .iter()
+            .fold(0_usize, |acc, p| acc.saturating_add(f(p)))
+    };
+    sum_u32(|c| c.reserve_attempts) == total.reserve_attempts
+        && sum_u32(|c| c.reserve_calls) == total.reserve_calls
+        && sum_u32(|c| c.reserve_refusals) == total.reserve_refusals
+        && sum_u32(|c| c.slot_mut_calls) == total.slot_mut_calls
+        && sum_u32(|c| c.slot_mut_refusals) == total.slot_mut_refusals
+        && sum_u32(|c| c.commit_calls) == total.commit_calls
+        && sum_u32(|c| c.commit_refusals) == total.commit_refusals
+        && sum_u32(|c| c.abort_calls) == total.abort_calls
+        && sum_u32(|c| c.abort_refusals) == total.abort_refusals
+        && sum_usize(|c| c.committed_payload_bytes) == total.committed_payload_bytes
+}
+
+fn rx_deltas_sum_to_total(parts: &[&RxApiCounters], total: &RxApiCounters) -> bool {
+    let sum_u32 = |f: fn(&RxApiCounters) -> u32| -> u32 {
+        parts.iter().fold(0_u32, |acc, p| acc.saturating_add(f(p)))
+    };
+    let sum_usize = |f: fn(&RxApiCounters) -> usize| -> usize {
+        parts
+            .iter()
+            .fold(0_usize, |acc, p| acc.saturating_add(f(p)))
+    };
+    sum_u32(|c| c.poll_hits) == total.poll_hits
+        && sum_u32(|c| c.payload_borrow_calls) == total.payload_borrow_calls
+        && sum_u32(|c| c.copy_payload_into_calls) == total.copy_payload_into_calls
+        && sum_usize(|c| c.copied_payload_bytes) == total.copied_payload_bytes
+        && sum_u32(|c| c.lease_evidence_calls) == total.lease_evidence_calls
+        && sum_u32(|c| c.lease_evidence_held_calls) == total.lease_evidence_held_calls
+        && sum_u32(|c| c.lease_evidence_source_access_calls)
+            == total.lease_evidence_source_access_calls
+        && sum_u32(|c| c.release_calls) == total.release_calls
+}
+
+fn verify_canonical_publish_outer_meta(
+    topic: &UUri,
+    uuid: UUID,
+    encoding_id: u16,
+    ttl_ms: u32,
+    meta_bytes: &[u8],
+) -> Result<(), String> {
+    let decoded_meta = QmProtobufAttributesCodec::CURRENT
+        .decode(meta_bytes)
+        .map_err(|err| format!("outer metadata decode failed: {err}"))?;
+    decoded_meta
+        .validate(true)
+        .map_err(|err| format!("outer metadata invalid: {err}"))?;
+    if decoded_meta.kind() != UMessageType::Publish
+        || decoded_meta.id() != uuid
+        || decoded_meta.source() != topic
+        || decoded_meta.encoding() != Some(EncodingId(encoding_id))
+        || decoded_meta.ttl() != ttl_ms
+        || decoded_meta.priority() != UPriority::CS1.to_i32()
+    {
+        return Err("outer UAttributes field mismatch against expected M09 route".to_owned());
+    }
+    let mut canonical_meta = Vec::new();
+    QmProtobufAttributesCodec::CURRENT
+        .encode(&decoded_meta, &mut canonical_meta)
+        .map_err(|err| format!("outer metadata canonical re-encode failed: {err}"))?;
+    if meta_bytes != canonical_meta.as_slice() {
+        return Err(format!(
+            "outer metadata non-canonical (obs={} canon={})",
+            meta_bytes.len(),
+            canonical_meta.len()
+        ));
+    }
+    Ok(())
 }
 
 fn run_black_channel_restart_subcase(
@@ -2702,6 +2827,14 @@ fn run_black_channel_restart_subcase(
         || tx_r.phase2_tx_counters.committed_payload_bytes != expected_wire2_len
         || ex.gen1_egress.egress_tx_counters.committed_payload_bytes != expected_wire1_len
         || ex.gen2_egress.egress_tx_counters.committed_payload_bytes != expected_wire2_len
+        || !tx_deltas_sum_to_total(
+            &[&tx_r.phase1_tx_counters, &tx_r.phase2_tx_counters],
+            &ex.tx.tx_counters,
+        )
+        || !rx_deltas_sum_to_total(
+            &[&rx_r.phase1_rx_counters, &rx_r.phase2_rx_counters],
+            &ex.rx.rx_counters,
+        )
     {
         return Err(format!(
             "black-channel restart subcase '{}' QM worker contract failed",
@@ -2790,8 +2923,10 @@ fn run_black_channel_restart_subcase(
         pre_restart_workers_exited_cleanly: ex.pre_restart_workers_exited_cleanly,
         pre_restart_window_floor: rx_r.pre_restart_window_floor,
         pre_restart_window_high: rx_r.pre_restart_window_high,
+        pre_restart_window_bitmap: rx_r.pre_restart_window_bitmap,
         post_restart_window_floor: rx_r.post_restart_window_floor,
         post_restart_window_high: rx_r.post_restart_window_high,
+        post_restart_window_bitmap: rx_r.post_restart_window_bitmap,
     };
 
     let observed_refusal_cause =
@@ -2844,6 +2979,13 @@ fn run_black_channel_restart_fault(
     any_worker_started: &mut bool,
 ) -> Result<FaultCheckEvidence, String> {
     let expected_topic = scenario.topic_uri()?;
+    let hop_ids = scenario
+        .subcases
+        .first()
+        .map(|s| s.hop_ids.as_slice())
+        .filter(|ids| ids.len() == 2)
+        .ok_or("M09 restart fault requires scenario subcase with exactly 2 hop_ids")?;
+
     match fault.kind {
         ScenarioFaultKind::Replay => {
             let ex = run_black_channel_restart_exchange(
@@ -2871,6 +3013,34 @@ fn run_black_channel_restart_fault(
                 .followup_nonce
                 .ok_or("missing followup_nonce in M09 Replay")?;
             let uuid3 = ex.uuid3.ok_or("missing uuid3 in M09 Replay")?;
+            let tx_fu_counters = tx_r
+                .followup_tx_counters
+                .as_ref()
+                .ok_or("missing followup_tx_counters in M09 Replay")?;
+            let tx_fu_hot = tx_r
+                .followup_hot_alloc_calls
+                .ok_or("missing followup_hot_alloc_calls in M09 Replay")?;
+            let rx_fu_counters = rx_r
+                .followup_rx_counters
+                .as_ref()
+                .ok_or("missing followup_rx_counters in M09 Replay")?;
+            let rx_fu_hot = rx_r
+                .followup_hot_alloc_calls
+                .ok_or("missing followup_hot_alloc_calls in M09 Replay")?;
+            let rx_fu_judged_at_ms = rx_r
+                .followup_judged_at_ms
+                .ok_or("missing followup_judged_at_ms in M09 Replay")?;
+            if ex.gen2_ingress.frame_metrics.len() != 2 || ex.gen2_egress.frame_metrics.len() != 2 {
+                return Err(format!(
+                    "M09 Replay expected 2 per-frame metrics from Gen 2 QM workers (ingress={}, egress={})",
+                    ex.gen2_ingress.frame_metrics.len(),
+                    ex.gen2_egress.frame_metrics.len()
+                ));
+            }
+            let in_m0 = &ex.gen2_ingress.frame_metrics[0];
+            let in_m1 = &ex.gen2_ingress.frame_metrics[1];
+            let eg_m0 = &ex.gen2_egress.frame_metrics[0];
+            let eg_m1 = &ex.gen2_egress.frame_metrics[1];
 
             let expected1 = encode_plain_status_wire(&fault.status_prefix, ex.nonce)?;
             let expected_fu = encode_plain_status_wire(&fault.status_prefix, followup_nonce)?;
@@ -2878,6 +3048,11 @@ fn run_black_channel_restart_fault(
             let stamp2 = e2e_stamp_for_nonce_and_counter(ex.nonce, 2)?;
             let tx_p1_wire = decode_hex(&tx_r.phase1_egress_hex)?;
             let tx_p1_meta = decode_hex(&tx_r.phase1_meta_hex)?;
+            let rx_p1_wire = decode_hex(&rx_r.phase1_ingress_hex)?;
+            let rx_p1_meta = decode_hex(&rx_r.phase1_meta_hex)?;
+            let rx_p1_inner = decode_hex(&rx_r.phase1_inner_hex)?;
+            let tx_p2_wire = decode_hex(&tx_r.phase2_egress_hex)?;
+            let tx_p2_meta = decode_hex(&tx_r.phase2_meta_hex)?;
             let rx_p2_wire = decode_hex(&rx_r.phase2_ingress_hex)?;
             let rx_p2_meta = decode_hex(&rx_r.phase2_meta_hex)?;
             let tx_fu_wire = decode_hex(
@@ -2889,6 +3064,16 @@ fn run_black_channel_restart_fault(
                 tx_r.followup_meta_hex
                     .as_deref()
                     .ok_or("missing followup_meta_hex in M09 Replay")?,
+            )?;
+            let rx_fu_wire = decode_hex(
+                rx_r.followup_ingress_hex
+                    .as_deref()
+                    .ok_or("missing receiver followup_ingress_hex in M09 Replay")?,
+            )?;
+            let rx_fu_meta = decode_hex(
+                rx_r.followup_meta_hex
+                    .as_deref()
+                    .ok_or("missing receiver followup_meta_hex in M09 Replay")?,
             )?;
 
             let pre_f1 = verify_m08_prefault_e2e_frame(
@@ -2919,39 +3104,151 @@ fn run_black_channel_restart_fault(
                 &tx_fu_wire,
                 &tx_fu_meta,
             );
-            let fu_inner_ok = rx_r
-                .followup_inner_hex
-                .as_deref()
-                .and_then(|h| decode_hex(h).ok())
-                .as_deref()
-                == Some(expected_fu.as_slice());
+            let fu_admitted_fields_ok = if rx_r.followup_valid_admitted {
+                rx_r.followup_inner_hex
+                    .as_deref()
+                    .and_then(|h| decode_hex(h).ok())
+                    .as_deref()
+                    == Some(expected_fu.as_slice())
+                    && rx_r.followup_encoding == Some(ex.encoding_id)
+                    && rx_r.followup_data_id == Some(ex.expected_data_id)
+            } else {
+                true
+            };
 
-            let rejected = pre_f1.is_ok()
+            let f1_hops = build_restart_hop_pair(RestartHopPairInput {
+                hop_ids,
+                tx_origin: ex.tx.origin,
+                tx_counters: &tx_r.phase1_tx_counters,
+                tx_hot_alloc: tx_r.phase1_hot_alloc_calls,
+                tx_cold_alloc: ex.tx.cold_alloc_calls,
+                ingress: &ex.gen1_ingress,
+                egress: &ex.gen1_egress,
+                rx_origin: ex.rx.origin,
+                rx_counters: &rx_r.phase1_rx_counters,
+                rx_hot_alloc: rx_r.phase1_hot_alloc_calls,
+                rx_cold_alloc: ex.rx.cold_alloc_calls,
+                rx_held_ptr: rx_r.phase1_held_pointer_identity,
+            });
+            let f2_hops = build_restart_hop_pair_raw(RestartHopPairRawInput {
+                hop_ids,
+                tx_origin: ex.tx.origin,
+                tx_counters: &tx_r.phase2_tx_counters,
+                tx_hot_alloc: tx_r.phase2_hot_alloc_calls,
+                tx_cold_alloc: 0,
+                ingress_origin: ex.gen2_ingress.ingress_origin,
+                ingress_rx_counters: &in_m0.rx_counters,
+                ingress_hot_alloc: in_m0.shm_hot_alloc_calls,
+                ingress_cold_alloc: ex.gen2_ingress.cold_alloc_calls,
+                egress_origin: ex.gen2_egress.egress_origin,
+                egress_tx_counters: &eg_m0.tx_counters,
+                egress_hot_alloc: eg_m0.shm_hot_alloc_calls,
+                egress_cold_alloc: ex.gen2_egress.cold_alloc_calls,
+                rx_origin: ex.rx.origin,
+                rx_counters: &rx_r.phase2_rx_counters,
+                rx_hot_alloc: rx_r.phase2_hot_alloc_calls,
+                rx_cold_alloc: 0,
+                rx_held_ptr: rx_r.phase2_held_pointer_identity,
+            });
+            let f3_hops = build_restart_hop_pair_raw(RestartHopPairRawInput {
+                hop_ids,
+                tx_origin: ex.tx.origin,
+                tx_counters: tx_fu_counters,
+                tx_hot_alloc: tx_fu_hot,
+                tx_cold_alloc: 0,
+                ingress_origin: ex.gen2_ingress.ingress_origin,
+                ingress_rx_counters: &in_m1.rx_counters,
+                ingress_hot_alloc: in_m1.shm_hot_alloc_calls,
+                ingress_cold_alloc: 0,
+                egress_origin: ex.gen2_egress.egress_origin,
+                egress_tx_counters: &eg_m1.tx_counters,
+                egress_hot_alloc: eg_m1.shm_hot_alloc_calls,
+                egress_cold_alloc: 0,
+                rx_origin: ex.rx.origin,
+                rx_counters: rx_fu_counters,
+                rx_hot_alloc: rx_fu_hot,
+                rx_cold_alloc: 0,
+                rx_held_ptr: rx_r.followup_held_pointer_identity,
+            });
+
+            let worker_ok = pre_f1.is_ok()
                 && pre_fu.is_ok()
-                && fu_inner_ok
+                && rx_p1_inner == expected1
+                && rx_r.phase1_encoding == Some(ex.encoding_id)
+                && rx_r.phase1_data_id == Some(ex.expected_data_id)
+                && fu_admitted_fields_ok
                 && ex.tx.committed == 3
                 && ex.gen1_ingress.forwarded == 1
+                && ex.gen1_ingress.lease_released_before_await
                 && ex.gen1_ingress.kernel_slots_clean
-                && ex.gen1_ingress.ingress_rx_counters.copy_payload_into_calls == 1
+                && ex.gen1_ingress.classic_send_calls == 1
                 && ex.gen1_egress.forwarded == 1
+                && ex.gen1_egress.processed == 1
                 && ex.gen1_egress.inbox_received == 1
                 && ex.gen1_egress.remaining_queued == 0
                 && ex.gen1_egress.malformed_dropped == 0
+                && ex.gen1_egress.inbox_dropped_full == 0
                 && ex.gen1_egress.kernel_slots_clean
                 && ex.gen2_ingress.forwarded == 2
+                && ex.gen2_ingress.lease_released_before_await
                 && ex.gen2_ingress.kernel_slots_clean
-                && ex.gen2_ingress.ingress_rx_counters.copy_payload_into_calls == 2
+                && ex.gen2_ingress.classic_send_calls == 2
+                && in_m0.lease_released_before_await
+                && in_m1.lease_released_before_await
+                && in_m0.classic_send_calls == 1
+                && in_m1.classic_send_calls == 1
                 && ex.gen2_egress.forwarded == 2
+                && ex.gen2_egress.processed == 2
                 && ex.gen2_egress.inbox_received == 2
                 && ex.gen2_egress.remaining_queued == 0
                 && ex.gen2_egress.malformed_dropped == 0
+                && ex.gen2_egress.inbox_dropped_full == 0
                 && ex.gen2_egress.kernel_slots_clean
+                && eg_m0.forwarded == 1
+                && eg_m0.processed == 1
+                && eg_m1.forwarded == 1
+                && eg_m1.processed == 1
+                && tx_deltas_sum_to_total(
+                    &[
+                        &tx_r.phase1_tx_counters,
+                        &tx_r.phase2_tx_counters,
+                        tx_fu_counters,
+                    ],
+                    &ex.tx.tx_counters,
+                )
+                && rx_deltas_sum_to_total(
+                    &[
+                        &rx_r.phase1_rx_counters,
+                        &rx_r.phase2_rx_counters,
+                        rx_fu_counters,
+                    ],
+                    &ex.rx.rx_counters,
+                )
+                && rx_deltas_sum_to_total(
+                    &[&in_m0.rx_counters, &in_m1.rx_counters],
+                    &ex.gen2_ingress.ingress_rx_counters,
+                )
+                && in_m0
+                    .shm_hot_alloc_calls
+                    .saturating_add(in_m1.shm_hot_alloc_calls)
+                    == ex.gen2_ingress.shm_hot_alloc_calls
+                && tx_deltas_sum_to_total(
+                    &[&eg_m0.tx_counters, &eg_m1.tx_counters],
+                    &ex.gen2_egress.egress_tx_counters,
+                )
+                && eg_m0
+                    .shm_hot_alloc_calls
+                    .saturating_add(eg_m1.shm_hot_alloc_calls)
+                    == ex.gen2_egress.shm_hot_alloc_calls
+                && tx_r.phase1_tx_counters.committed_payload_bytes == tx_p1_wire.len()
+                && tx_r.phase2_tx_counters.committed_payload_bytes == tx_p2_wire.len()
+                && tx_fu_counters.committed_payload_bytes == tx_fu_wire.len()
+                && ex.gen1_egress.egress_tx_counters.committed_payload_bytes == tx_p1_wire.len()
+                && eg_m0.tx_counters.committed_payload_bytes == tx_p2_wire.len()
+                && eg_m1.tx_counters.committed_payload_bytes == tx_fu_wire.len()
                 && rx_r.phase2_delivered == 0
-                && rx_r.phase2_refusal == "replay_violation"
-                && rx_p2_wire == tx_p1_wire
-                && rx_p2_meta == tx_p1_meta
-                && rx_r.followup_valid_admitted
-                && rx_r.followup_after_high_water == 2;
+                && rx_r.phase2_refusal == "replay_duplicate"
+                && rx_r.phase2_replay_refusal == Some(ObservedReplayRefusal::Duplicate);
 
             let qm_restart = QmRestartEvidence {
                 persistent_receiver_pid: ex.rx.pid,
@@ -2963,28 +3260,80 @@ fn run_black_channel_restart_fault(
                 pre_restart_workers_exited_cleanly: ex.pre_restart_workers_exited_cleanly,
                 pre_restart_window_floor: rx_r.pre_restart_window_floor,
                 pre_restart_window_high: rx_r.pre_restart_window_high,
+                pre_restart_window_bitmap: rx_r.pre_restart_window_bitmap,
                 post_restart_window_floor: rx_r.post_restart_window_floor,
                 post_restart_window_high: rx_r.post_restart_window_high,
+                post_restart_window_bitmap: rx_r.post_restart_window_bitmap,
             };
 
+            let observed_egress_bytes = rx_p2_wire.len();
             Ok(FaultCheckEvidence {
                 fault: FaultInjectionKind::Replay,
                 injected_events: 1,
                 observed_deliveries: rx_r.phase2_delivered,
-                observed_egress_bytes: rx_p2_wire.len(),
-                observed_refusal_cause: rejected.then_some(RefusalCause::ReplayViolation),
+                observed_egress_bytes,
+                observed_refusal_cause: worker_ok.then_some(RefusalCause::ReplayViolation),
                 abort_scrub: None,
                 trait_path_refusal: None,
                 replay_window: ex.rx.replay_window,
                 replay_restart: Some(ReplayRestartEvidence {
                     qm_restart,
-                    replayed_frame_created_ms: ex.first_uuid.timestamp_ms(),
-                    replayed_frame_ttl_ms: scenario.route.ttl_ms,
-                    receiver_judged_at_ms: rx_r.phase2_judged_at_ms,
-                    observed_receiver_frame_bytes: rx_p2_wire,
-                    observed_outer_metadata_bytes: rx_p2_meta,
+                    seed_frame: FaultFrameExchangeEvidence {
+                        expected_sender_counter: stamp1.counter.get(),
+                        expected_payload_bytes: expected1.clone(),
+                        black_channel_frames: BlackChannelFrameEvidence {
+                            first_shm_egress_bytes: tx_p1_wire.clone(),
+                            last_shm_ingress_bytes: rx_p1_wire,
+                            first_outer_metadata_bytes: tx_p1_meta.clone(),
+                            last_outer_metadata_bytes: rx_p1_meta,
+                        },
+                        frame_created_ms: ex.first_uuid.timestamp_ms(),
+                        frame_ttl_ms: scenario.route.ttl_ms,
+                        receiver_judged_at_ms: rx_r.phase1_judged_at_ms,
+                        hop_instrumentation: f1_hops,
+                    },
+                    pre_judgment_window: ReplayWindowState {
+                        floor: rx_r.pre_judgment_window_floor,
+                        high_water: rx_r.pre_judgment_window_high,
+                        seen_mask: rx_r.pre_judgment_window_bitmap,
+                    },
+                    observed_replay_refusal: rx_r
+                        .phase2_replay_refusal
+                        .unwrap_or(ObservedReplayRefusal::Stale),
+                    replay_frame: FaultFrameExchangeEvidence {
+                        expected_sender_counter: stamp1.counter.get(),
+                        expected_payload_bytes: expected1.clone(),
+                        black_channel_frames: BlackChannelFrameEvidence {
+                            first_shm_egress_bytes: tx_p2_wire,
+                            last_shm_ingress_bytes: rx_p2_wire,
+                            first_outer_metadata_bytes: tx_p2_meta,
+                            last_outer_metadata_bytes: rx_p2_meta,
+                        },
+                        frame_created_ms: ex.first_uuid.timestamp_ms(),
+                        frame_ttl_ms: scenario.route.ttl_ms,
+                        receiver_judged_at_ms: rx_r.phase2_judged_at_ms,
+                        hop_instrumentation: f2_hops,
+                    },
                     followup_valid_admitted: rx_r.followup_valid_admitted,
-                    followup_after_high_water: rx_r.followup_after_high_water,
+                    followup_frame: FaultFrameExchangeEvidence {
+                        expected_sender_counter: stamp2.counter.get(),
+                        expected_payload_bytes: expected_fu,
+                        black_channel_frames: BlackChannelFrameEvidence {
+                            first_shm_egress_bytes: tx_fu_wire,
+                            last_shm_ingress_bytes: rx_fu_wire,
+                            first_outer_metadata_bytes: tx_fu_meta,
+                            last_outer_metadata_bytes: rx_fu_meta,
+                        },
+                        frame_created_ms: uuid3.timestamp_ms(),
+                        frame_ttl_ms: scenario.route.ttl_ms,
+                        receiver_judged_at_ms: rx_fu_judged_at_ms,
+                        hop_instrumentation: f3_hops,
+                    },
+                    followup_after_window: ReplayWindowState {
+                        floor: rx_r.followup_after_window_floor,
+                        high_water: rx_r.followup_after_high_water,
+                        seen_mask: rx_r.followup_after_window_bitmap,
+                    },
                 }),
                 wrong_data_id: None,
                 cancel_recovery: None,
@@ -2999,11 +3348,13 @@ fn run_black_channel_restart_fault(
                 }),
                 mid_copy_source_mutation: None,
                 detail: format!(
-                    "M09 post-restart replay refusal={} delivered={} followup={} after_high={} gen1=({},{}) gen2=({},{})",
+                    "M09 post-restart replay refusal={} delivered={} followup={} after_win=({},{},{:#x}) gen1=({},{}) gen2=({},{})",
                     rx_r.phase2_refusal,
                     rx_r.phase2_delivered,
                     rx_r.followup_valid_admitted,
+                    rx_r.followup_after_window_floor,
                     rx_r.followup_after_high_water,
+                    rx_r.followup_after_window_bitmap,
                     ex.gen1_ingress.pid,
                     ex.gen1_egress.pid,
                     ex.gen2_ingress.pid,
@@ -3044,6 +3395,34 @@ fn run_black_channel_restart_fault(
                 .ok_or("missing wrong_data_id in M09 WrongDataId")?;
             let uuid2 = ex.uuid2.ok_or("missing uuid2 in M09 WrongDataId")?;
             let uuid3 = ex.uuid3.ok_or("missing uuid3 in M09 WrongDataId")?;
+            let tx_fu_counters = tx_r
+                .followup_tx_counters
+                .as_ref()
+                .ok_or("missing followup_tx_counters in M09 WrongDataId")?;
+            let tx_fu_hot = tx_r
+                .followup_hot_alloc_calls
+                .ok_or("missing followup_hot_alloc_calls in M09 WrongDataId")?;
+            let rx_fu_counters = rx_r
+                .followup_rx_counters
+                .as_ref()
+                .ok_or("missing followup_rx_counters in M09 WrongDataId")?;
+            let rx_fu_hot = rx_r
+                .followup_hot_alloc_calls
+                .ok_or("missing followup_hot_alloc_calls in M09 WrongDataId")?;
+            let rx_fu_judged_at_ms = rx_r
+                .followup_judged_at_ms
+                .ok_or("missing followup_judged_at_ms in M09 WrongDataId")?;
+            if ex.gen2_ingress.frame_metrics.len() != 2 || ex.gen2_egress.frame_metrics.len() != 2 {
+                return Err(format!(
+                    "M09 WrongDataId expected 2 per-frame metrics from Gen 2 QM workers (ingress={}, egress={})",
+                    ex.gen2_ingress.frame_metrics.len(),
+                    ex.gen2_egress.frame_metrics.len()
+                ));
+            }
+            let in_m0 = &ex.gen2_ingress.frame_metrics[0];
+            let in_m1 = &ex.gen2_ingress.frame_metrics[1];
+            let eg_m0 = &ex.gen2_egress.frame_metrics[0];
+            let eg_m1 = &ex.gen2_egress.frame_metrics[1];
 
             let expected1 = encode_plain_status_wire(&fault.status_prefix, ex.nonce)?;
             let expected_wrong = encode_plain_status_wire(&fault.status_prefix, wrong_nonce)?;
@@ -3052,6 +3431,9 @@ fn run_black_channel_restart_fault(
             let stamp2 = e2e_stamp_for_nonce_and_counter(ex.nonce, 2)?;
             let tx_p1_wire = decode_hex(&tx_r.phase1_egress_hex)?;
             let tx_p1_meta = decode_hex(&tx_r.phase1_meta_hex)?;
+            let rx_p1_wire = decode_hex(&rx_r.phase1_ingress_hex)?;
+            let rx_p1_meta = decode_hex(&rx_r.phase1_meta_hex)?;
+            let rx_p1_inner = decode_hex(&rx_r.phase1_inner_hex)?;
             let tx_p2_wire = decode_hex(&tx_r.phase2_egress_hex)?;
             let tx_p2_meta = decode_hex(&tx_r.phase2_meta_hex)?;
             let rx_p2_wire = decode_hex(&rx_r.phase2_ingress_hex)?;
@@ -3065,6 +3447,16 @@ fn run_black_channel_restart_fault(
                 tx_r.followup_meta_hex
                     .as_deref()
                     .ok_or("missing followup_meta_hex in M09 WrongDataId")?,
+            )?;
+            let rx_fu_wire = decode_hex(
+                rx_r.followup_ingress_hex
+                    .as_deref()
+                    .ok_or("missing receiver followup_ingress_hex in M09 WrongDataId")?,
+            )?;
+            let rx_fu_meta = decode_hex(
+                rx_r.followup_meta_hex
+                    .as_deref()
+                    .ok_or("missing receiver followup_meta_hex in M09 WrongDataId")?,
             )?;
 
             let pre_f1 = verify_m08_prefault_e2e_frame(
@@ -3081,6 +3473,13 @@ fn run_black_channel_restart_fault(
                 &tx_p1_wire,
                 &tx_p1_meta,
             );
+            let wrong_meta_ok = verify_canonical_publish_outer_meta(
+                &expected_topic,
+                uuid2,
+                ex.encoding_id,
+                scenario.route.ttl_ms,
+                &tx_p2_meta,
+            );
             let pre_fu = verify_m08_prefault_e2e_frame(
                 &M08PreFaultExpectation {
                     topic: &expected_topic,
@@ -3095,41 +3494,153 @@ fn run_black_channel_restart_fault(
                 &tx_fu_wire,
                 &tx_fu_meta,
             );
-            let fu_inner_ok = rx_r
-                .followup_inner_hex
-                .as_deref()
-                .and_then(|h| decode_hex(h).ok())
-                .as_deref()
-                == Some(expected_fu.as_slice());
+            let fu_admitted_fields_ok = if rx_r.followup_valid_admitted {
+                rx_r.followup_inner_hex
+                    .as_deref()
+                    .and_then(|h| decode_hex(h).ok())
+                    .as_deref()
+                    == Some(expected_fu.as_slice())
+                    && rx_r.followup_encoding == Some(ex.encoding_id)
+                    && rx_r.followup_data_id == Some(ex.expected_data_id)
+            } else {
+                true
+            };
 
-            let rejected = pre_f1.is_ok()
+            let f1_hops = build_restart_hop_pair(RestartHopPairInput {
+                hop_ids,
+                tx_origin: ex.tx.origin,
+                tx_counters: &tx_r.phase1_tx_counters,
+                tx_hot_alloc: tx_r.phase1_hot_alloc_calls,
+                tx_cold_alloc: ex.tx.cold_alloc_calls,
+                ingress: &ex.gen1_ingress,
+                egress: &ex.gen1_egress,
+                rx_origin: ex.rx.origin,
+                rx_counters: &rx_r.phase1_rx_counters,
+                rx_hot_alloc: rx_r.phase1_hot_alloc_calls,
+                rx_cold_alloc: ex.rx.cold_alloc_calls,
+                rx_held_ptr: rx_r.phase1_held_pointer_identity,
+            });
+            let f2_hops = build_restart_hop_pair_raw(RestartHopPairRawInput {
+                hop_ids,
+                tx_origin: ex.tx.origin,
+                tx_counters: &tx_r.phase2_tx_counters,
+                tx_hot_alloc: tx_r.phase2_hot_alloc_calls,
+                tx_cold_alloc: 0,
+                ingress_origin: ex.gen2_ingress.ingress_origin,
+                ingress_rx_counters: &in_m0.rx_counters,
+                ingress_hot_alloc: in_m0.shm_hot_alloc_calls,
+                ingress_cold_alloc: ex.gen2_ingress.cold_alloc_calls,
+                egress_origin: ex.gen2_egress.egress_origin,
+                egress_tx_counters: &eg_m0.tx_counters,
+                egress_hot_alloc: eg_m0.shm_hot_alloc_calls,
+                egress_cold_alloc: ex.gen2_egress.cold_alloc_calls,
+                rx_origin: ex.rx.origin,
+                rx_counters: &rx_r.phase2_rx_counters,
+                rx_hot_alloc: rx_r.phase2_hot_alloc_calls,
+                rx_cold_alloc: 0,
+                rx_held_ptr: rx_r.phase2_held_pointer_identity,
+            });
+            let f3_hops = build_restart_hop_pair_raw(RestartHopPairRawInput {
+                hop_ids,
+                tx_origin: ex.tx.origin,
+                tx_counters: tx_fu_counters,
+                tx_hot_alloc: tx_fu_hot,
+                tx_cold_alloc: 0,
+                ingress_origin: ex.gen2_ingress.ingress_origin,
+                ingress_rx_counters: &in_m1.rx_counters,
+                ingress_hot_alloc: in_m1.shm_hot_alloc_calls,
+                ingress_cold_alloc: 0,
+                egress_origin: ex.gen2_egress.egress_origin,
+                egress_tx_counters: &eg_m1.tx_counters,
+                egress_hot_alloc: eg_m1.shm_hot_alloc_calls,
+                egress_cold_alloc: 0,
+                rx_origin: ex.rx.origin,
+                rx_counters: rx_fu_counters,
+                rx_hot_alloc: rx_fu_hot,
+                rx_cold_alloc: 0,
+                rx_held_ptr: rx_r.followup_held_pointer_identity,
+            });
+
+            let worker_ok = pre_f1.is_ok()
+                && wrong_meta_ok.is_ok()
                 && pre_fu.is_ok()
-                && fu_inner_ok
+                && rx_p1_inner == expected1
+                && rx_r.phase1_encoding == Some(ex.encoding_id)
+                && rx_r.phase1_data_id == Some(ex.expected_data_id)
+                && fu_admitted_fields_ok
                 && tx_r.phase2_data_id == wrong_data_id
                 && wrong_data_id != ex.expected_data_id
                 && ex.tx.committed == 3
                 && ex.gen1_ingress.forwarded == 1
+                && ex.gen1_ingress.lease_released_before_await
                 && ex.gen1_ingress.kernel_slots_clean
-                && ex.gen1_ingress.ingress_rx_counters.copy_payload_into_calls == 1
+                && ex.gen1_ingress.classic_send_calls == 1
                 && ex.gen1_egress.forwarded == 1
+                && ex.gen1_egress.processed == 1
                 && ex.gen1_egress.inbox_received == 1
                 && ex.gen1_egress.remaining_queued == 0
                 && ex.gen1_egress.malformed_dropped == 0
+                && ex.gen1_egress.inbox_dropped_full == 0
                 && ex.gen1_egress.kernel_slots_clean
                 && ex.gen2_ingress.forwarded == 2
+                && ex.gen2_ingress.lease_released_before_await
                 && ex.gen2_ingress.kernel_slots_clean
-                && ex.gen2_ingress.ingress_rx_counters.copy_payload_into_calls == 2
+                && ex.gen2_ingress.classic_send_calls == 2
+                && in_m0.lease_released_before_await
+                && in_m1.lease_released_before_await
+                && in_m0.classic_send_calls == 1
+                && in_m1.classic_send_calls == 1
                 && ex.gen2_egress.forwarded == 2
+                && ex.gen2_egress.processed == 2
                 && ex.gen2_egress.inbox_received == 2
                 && ex.gen2_egress.remaining_queued == 0
                 && ex.gen2_egress.malformed_dropped == 0
+                && ex.gen2_egress.inbox_dropped_full == 0
                 && ex.gen2_egress.kernel_slots_clean
+                && eg_m0.forwarded == 1
+                && eg_m0.processed == 1
+                && eg_m1.forwarded == 1
+                && eg_m1.processed == 1
+                && tx_deltas_sum_to_total(
+                    &[
+                        &tx_r.phase1_tx_counters,
+                        &tx_r.phase2_tx_counters,
+                        tx_fu_counters,
+                    ],
+                    &ex.tx.tx_counters,
+                )
+                && rx_deltas_sum_to_total(
+                    &[
+                        &rx_r.phase1_rx_counters,
+                        &rx_r.phase2_rx_counters,
+                        rx_fu_counters,
+                    ],
+                    &ex.rx.rx_counters,
+                )
+                && rx_deltas_sum_to_total(
+                    &[&in_m0.rx_counters, &in_m1.rx_counters],
+                    &ex.gen2_ingress.ingress_rx_counters,
+                )
+                && in_m0
+                    .shm_hot_alloc_calls
+                    .saturating_add(in_m1.shm_hot_alloc_calls)
+                    == ex.gen2_ingress.shm_hot_alloc_calls
+                && tx_deltas_sum_to_total(
+                    &[&eg_m0.tx_counters, &eg_m1.tx_counters],
+                    &ex.gen2_egress.egress_tx_counters,
+                )
+                && eg_m0
+                    .shm_hot_alloc_calls
+                    .saturating_add(eg_m1.shm_hot_alloc_calls)
+                    == ex.gen2_egress.shm_hot_alloc_calls
+                && tx_r.phase1_tx_counters.committed_payload_bytes == tx_p1_wire.len()
+                && tx_r.phase2_tx_counters.committed_payload_bytes == tx_p2_wire.len()
+                && tx_fu_counters.committed_payload_bytes == tx_fu_wire.len()
+                && ex.gen1_egress.egress_tx_counters.committed_payload_bytes == tx_p1_wire.len()
+                && eg_m0.tx_counters.committed_payload_bytes == tx_p2_wire.len()
+                && eg_m1.tx_counters.committed_payload_bytes == tx_fu_wire.len()
                 && rx_r.phase2_delivered == 0
-                && rx_r.phase2_refusal == "wrong_data_id"
-                && rx_p2_wire == tx_p2_wire
-                && rx_p2_meta == tx_p2_meta
-                && rx_r.followup_valid_admitted
-                && rx_r.followup_after_high_water == 2;
+                && rx_r.phase2_refusal == "wrong_data_id";
 
             let qm_restart = QmRestartEvidence {
                 persistent_receiver_pid: ex.rx.pid,
@@ -3141,16 +3652,19 @@ fn run_black_channel_restart_fault(
                 pre_restart_workers_exited_cleanly: ex.pre_restart_workers_exited_cleanly,
                 pre_restart_window_floor: rx_r.pre_restart_window_floor,
                 pre_restart_window_high: rx_r.pre_restart_window_high,
+                pre_restart_window_bitmap: rx_r.pre_restart_window_bitmap,
                 post_restart_window_floor: rx_r.post_restart_window_floor,
                 post_restart_window_high: rx_r.post_restart_window_high,
+                post_restart_window_bitmap: rx_r.post_restart_window_bitmap,
             };
 
+            let observed_egress_bytes = rx_p2_wire.len();
             Ok(FaultCheckEvidence {
                 fault: FaultInjectionKind::WrongDataId,
                 injected_events: 1,
                 observed_deliveries: rx_r.phase2_delivered,
-                observed_egress_bytes: rx_p2_wire.len(),
-                observed_refusal_cause: rejected.then_some(RefusalCause::WrongDataId),
+                observed_egress_bytes,
+                observed_refusal_cause: worker_ok.then_some(RefusalCause::WrongDataId),
                 abort_scrub: None,
                 trait_path_refusal: None,
                 replay_window: ex.rx.replay_window,
@@ -3159,17 +3673,59 @@ fn run_black_channel_restart_fault(
                     qm_restart: Some(qm_restart),
                     expected_data_id: ex.expected_data_id,
                     wrong_data_id,
-                    expected_sender_counter: stamp2.counter.get(),
-                    expected_payload_bytes: expected_wrong,
-                    frame_bytes: tx_p2_wire,
-                    observed_receiver_frame_bytes: rx_p2_wire,
-                    outer_metadata_bytes: tx_p2_meta,
-                    observed_outer_metadata_bytes: rx_p2_meta,
-                    frame_created_ms: uuid2.timestamp_ms(),
-                    frame_ttl_ms: scenario.route.ttl_ms,
-                    receiver_judged_at_ms: rx_r.phase2_judged_at_ms,
+                    seed_frame: FaultFrameExchangeEvidence {
+                        expected_sender_counter: stamp1.counter.get(),
+                        expected_payload_bytes: expected1,
+                        black_channel_frames: BlackChannelFrameEvidence {
+                            first_shm_egress_bytes: tx_p1_wire,
+                            last_shm_ingress_bytes: rx_p1_wire,
+                            first_outer_metadata_bytes: tx_p1_meta,
+                            last_outer_metadata_bytes: rx_p1_meta,
+                        },
+                        frame_created_ms: ex.first_uuid.timestamp_ms(),
+                        frame_ttl_ms: scenario.route.ttl_ms,
+                        receiver_judged_at_ms: rx_r.phase1_judged_at_ms,
+                        hop_instrumentation: f1_hops,
+                    },
+                    pre_judgment_window: ReplayWindowState {
+                        floor: rx_r.pre_judgment_window_floor,
+                        high_water: rx_r.pre_judgment_window_high,
+                        seen_mask: rx_r.pre_judgment_window_bitmap,
+                    },
+                    wrong_id_frame: FaultFrameExchangeEvidence {
+                        expected_sender_counter: stamp2.counter.get(),
+                        expected_payload_bytes: expected_wrong,
+                        black_channel_frames: BlackChannelFrameEvidence {
+                            first_shm_egress_bytes: tx_p2_wire,
+                            last_shm_ingress_bytes: rx_p2_wire,
+                            first_outer_metadata_bytes: tx_p2_meta,
+                            last_outer_metadata_bytes: rx_p2_meta,
+                        },
+                        frame_created_ms: uuid2.timestamp_ms(),
+                        frame_ttl_ms: scenario.route.ttl_ms,
+                        receiver_judged_at_ms: rx_r.phase2_judged_at_ms,
+                        hop_instrumentation: f2_hops,
+                    },
                     followup_valid_admitted: rx_r.followup_valid_admitted,
-                    followup_after_high_water: rx_r.followup_after_high_water,
+                    followup_frame: FaultFrameExchangeEvidence {
+                        expected_sender_counter: stamp2.counter.get(),
+                        expected_payload_bytes: expected_fu,
+                        black_channel_frames: BlackChannelFrameEvidence {
+                            first_shm_egress_bytes: tx_fu_wire,
+                            last_shm_ingress_bytes: rx_fu_wire,
+                            first_outer_metadata_bytes: tx_fu_meta,
+                            last_outer_metadata_bytes: rx_fu_meta,
+                        },
+                        frame_created_ms: uuid3.timestamp_ms(),
+                        frame_ttl_ms: scenario.route.ttl_ms,
+                        receiver_judged_at_ms: rx_fu_judged_at_ms,
+                        hop_instrumentation: f3_hops,
+                    },
+                    followup_after_window: ReplayWindowState {
+                        floor: rx_r.followup_after_window_floor,
+                        high_water: rx_r.followup_after_high_water,
+                        seen_mask: rx_r.followup_after_window_bitmap,
+                    },
                 }),
                 cancel_recovery: None,
                 key_mutation: None,
@@ -3177,13 +3733,15 @@ fn run_black_channel_restart_fault(
                 pre_fault_e2e: None,
                 mid_copy_source_mutation: None,
                 detail: format!(
-                    "M09 post-restart wrong_data_id refusal={} delivered={} expected_id=0x{:08x} wrong_id=0x{:08x} followup={} after_high={}",
+                    "M09 post-restart wrong_data_id refusal={} delivered={} expected_id=0x{:08x} wrong_id=0x{:08x} followup={} after_win=({},{},{:#x})",
                     rx_r.phase2_refusal,
                     rx_r.phase2_delivered,
                     ex.expected_data_id,
                     wrong_data_id,
                     rx_r.followup_valid_admitted,
-                    rx_r.followup_after_high_water
+                    rx_r.followup_after_window_floor,
+                    rx_r.followup_after_high_water,
+                    rx_r.followup_after_window_bitmap
                 ),
             })
         }

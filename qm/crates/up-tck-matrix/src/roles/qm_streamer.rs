@@ -1063,6 +1063,22 @@ pub struct QmStreamerIngressSpec {
     pub timeout_ms: u64,
 }
 
+/// Per-frame SHM ingress telemetry captured on multi-frame forwarding modes (`M09`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QmIngressFrameMetrics {
+    /// Per-frame `up_core::Rx` counter deltas on SHM ingress.
+    pub rx_counters: RxApiCounters,
+    /// Per-frame Rust `GlobalAlloc` calls measured inside armed SHM `Rx` calls.
+    pub shm_hot_alloc_calls: usize,
+    /// Whether `Rx::release` completed before `ForwardOneFuture` was first polled for this frame.
+    pub lease_released_before_await: bool,
+    /// Forwarded payload byte length returned by `ShmToClassicStep::Forwarded`.
+    pub forwarded_payload_bytes: Option<u32>,
+    /// Per-frame Classic `UTransport::send` calls observed.
+    pub classic_send_calls: u32,
+}
+
 /// Structured stdout report emitted by `qm-streamer-ingress`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1103,6 +1119,9 @@ pub struct QmStreamerIngressReport {
     pub key_mutation: Option<KeyMutationRecord>,
     /// API-level `up_core::Rx` wrapper counters on SHM ingress.
     pub ingress_rx_counters: RxApiCounters,
+    /// Per-frame SHM ingress deltas recorded in `ForwardTwo` mode (`M09`).
+    #[serde(default)]
+    pub frame_metrics: Vec<QmIngressFrameMetrics>,
     /// Rust `GlobalAlloc` calls measured strictly inside armed SHM `Rx` calls.
     pub shm_hot_alloc_calls: usize,
     /// Rust `GlobalAlloc` calls measured during cold connection warmup.
@@ -1172,6 +1191,20 @@ pub struct QmStreamerEgressSpec {
     pub timeout_ms: u64,
 }
 
+/// Per-frame SHM egress telemetry captured on multi-frame forwarding modes (`M09`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QmEgressFrameMetrics {
+    /// Per-frame `up_core::Tx` counter deltas on SHM egress.
+    pub tx_counters: TxApiCounters,
+    /// Per-frame Rust `GlobalAlloc` calls measured inside armed SHM `Tx` calls.
+    pub shm_hot_alloc_calls: usize,
+    /// Frames processed by `ClassicToShmDriver::drain_inbox` for this step.
+    pub processed: u32,
+    /// Frames forwarded onto SHM `Tx` for this step.
+    pub forwarded: u32,
+}
+
 /// Structured stdout report emitted by `qm-streamer-egress`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1196,6 +1229,9 @@ pub struct QmStreamerEgressReport {
     pub kernel_slots_clean: bool,
     /// API-level `up_core::Tx` wrapper counters on SHM egress.
     pub egress_tx_counters: TxApiCounters,
+    /// Per-frame SHM egress deltas recorded in `ForwardTwoStepped` mode (`M09`).
+    #[serde(default)]
+    pub frame_metrics: Vec<QmEgressFrameMetrics>,
     /// Rust `GlobalAlloc` calls measured strictly inside armed SHM `Tx` calls.
     pub shm_hot_alloc_calls: usize,
     /// Rust `GlobalAlloc` calls measured during cold connection warmup.
@@ -1515,6 +1551,7 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
             let mut forwarded = 0_u32;
             let mut last_payload_bytes = None;
             let mut lease_released_before_await = true;
+            let mut frame_metrics = Vec::with_capacity(2);
 
             for (idx, sent_path) in [spec.wait_sent.as_str(), wait_sent_second.as_str()]
                 .iter()
@@ -1522,13 +1559,18 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
             {
                 let _ = wait_for_ready_or_cancel(Path::new(sent_path), Some(cancel), timeout)?;
                 let expected_releases = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
+                let rx_before = ingress_rx.inner().counters();
+                let hot_before = ingress_rx.hot_alloc_calls();
+                let classic_before = classic.send_calls();
                 ingress_rx.set_armed(true);
                 let mark = ingress_rx.drain_mark();
                 let mut driver =
                     ShmToClassicDriver::new(&mut kernel, classic_dyn.as_ref(), codec.as_ref());
                 let fut = driver.forward_one(&mut ingress_rx, &binding, mark, Some(&wall));
                 ingress_rx.set_armed(false);
-                if ingress_rx.inner().counters().release_calls != expected_releases {
+                let frame_released_before_await =
+                    ingress_rx.inner().counters().release_calls == expected_releases;
+                if !frame_released_before_await {
                     lease_released_before_await = false;
                 }
                 let step =
@@ -1538,6 +1580,9 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                             idx + 1
                         )
                     })?;
+                let rx_after = ingress_rx.inner().counters();
+                let hot_after = ingress_rx.hot_alloc_calls();
+                let classic_after = classic.send_calls();
                 match step {
                     ShmToClassicStep::Forwarded {
                         route,
@@ -1547,6 +1592,13 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                     } if route == QM_ROUTE_ID && attempts == 1 => {
                         forwarded = forwarded.saturating_add(1);
                         last_payload_bytes = payload_bytes;
+                        frame_metrics.push(QmIngressFrameMetrics {
+                            rx_counters: rx_after.delta_since(&rx_before),
+                            shm_hot_alloc_calls: hot_after.saturating_sub(hot_before),
+                            lease_released_before_await: frame_released_before_await,
+                            forwarded_payload_bytes: payload_bytes,
+                            classic_send_calls: classic_after.saturating_sub(classic_before),
+                        });
                     }
                     other => {
                         return Err(format!(
@@ -1589,6 +1641,7 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 classic_send_calls: classic_sends,
                 classic_inner_zenoh_sends: classic_sends,
                 ingress_rx_counters: rx_counters,
+                frame_metrics,
                 shm_hot_alloc_calls,
                 cold_alloc_calls: cold_alloc.alloc_calls,
                 refusal: "none".to_owned(),
@@ -2563,6 +2616,7 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
     };
 
     let mut totals = EgressDrainTotals::default();
+    let mut egress_frame_metrics = Vec::new();
     let quiesce_settle = Duration::from_millis(50);
 
     match &spec.mode {
@@ -2662,6 +2716,8 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
         QmEgressMode::ForwardTwoStepped {
             first_forwarded_file,
         } => {
+            let mut frame_tx_before = egress_tx.inner().counters();
+            let mut frame_hot_before = egress_tx.hot_alloc_calls();
             egress_tx.set_armed(true);
             let deadline = Instant::now() + timeout;
             let mut first_signalled = false;
@@ -2682,14 +2738,28 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
                     totals.forwarded = totals
                         .forwarded
                         .saturating_add(u32::try_from(summary.forwarded).unwrap_or(u32::MAX));
-                    if !first_signalled && totals.forwarded >= 1 {
-                        first_signalled = true;
+                    if summary.forwarded > 0 {
                         egress_tx.set_armed(false);
-                        write_ready_file_atomic(
-                            Path::new(first_forwarded_file),
-                            &format!("pid={pid}\n"),
-                        )?;
-                        egress_tx.set_armed(true);
+                        let tx_after = egress_tx.inner().counters();
+                        let hot_after = egress_tx.hot_alloc_calls();
+                        egress_frame_metrics.push(QmEgressFrameMetrics {
+                            tx_counters: tx_after.delta_since(&frame_tx_before),
+                            shm_hot_alloc_calls: hot_after.saturating_sub(frame_hot_before),
+                            processed: u32::try_from(summary.processed).unwrap_or(u32::MAX),
+                            forwarded: u32::try_from(summary.forwarded).unwrap_or(u32::MAX),
+                        });
+                        if !first_signalled && totals.forwarded >= 1 {
+                            first_signalled = true;
+                            write_ready_file_atomic(
+                                Path::new(first_forwarded_file),
+                                &format!("pid={pid}\n"),
+                            )?;
+                        }
+                        frame_tx_before = tx_after;
+                        frame_hot_before = hot_after;
+                        if totals.forwarded < 2 {
+                            egress_tx.set_armed(true);
+                        }
                     }
                 } else {
                     if Instant::now() >= deadline {
@@ -2889,6 +2959,7 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
         inbox_dropped_full,
         kernel_slots_clean: slots_clean,
         egress_tx_counters: tx_counters,
+        frame_metrics: egress_frame_metrics,
         shm_hot_alloc_calls,
         cold_alloc_calls: cold1.alloc_calls.saturating_add(cold2.alloc_calls),
         wire_tap_frame,

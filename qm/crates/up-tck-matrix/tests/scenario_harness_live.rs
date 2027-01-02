@@ -7,7 +7,7 @@
 //! `TraitPathRefusal`.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,9 +15,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use up_core::UStatusCode;
-use up_tck_matrix::evaluator::CapabilityBoard;
+use up_tck_matrix::catalog::matrix_catalog;
+use up_tck_matrix::evaluator::{CapabilityBoard, evaluate_row};
 use up_tck_matrix::model::{
-    CapabilityConformanceStatus, RowStatus, STANDING_DISCLOSURES, TraitOp, VerificationStatus,
+    CapabilityConformanceStatus, FailReason, FaultInjectionKind, ObservedReplayRefusal,
+    ProbeEvidence, ProbeOutcome, RowStatus, STANDING_DISCLOSURES, TraitOp, VerificationStatus,
     VerificationTool,
 };
 use up_tck_matrix::roles::WORKER_REPORT_PREFIX;
@@ -26,6 +28,8 @@ use up_tck_matrix::roles::endpoint::{
     SenderMode,
 };
 use up_tck_matrix::roles::streamer::{SafetyStreamerReport, SafetyStreamerSpec, StreamerMode};
+use up_tck_matrix::runner::run_scenario_with_worker_bin;
+use up_tck_matrix::scenario::builtin_scenario_for_row;
 use up_tck_matrix::wires::e2e::PROTOBUF_E2E_PROFILE1_ENCODING;
 use up_tck_matrix::wires::native::{NATIVE_E2E_PROFILE1_ENCODING, NATIVE_VALUE_ALIGN};
 use up_tck_matrix::wires::protobuf::{PROTOBUF_ENCODING, TopicFields};
@@ -954,4 +958,211 @@ fn safety_streamer_three_process_refusing_egress_tx_delivers_zero_frames_and_cle
     assert!(st_rep.kernel_slots_clean);
     assert_eq!(rx_rep.unexpected_deliveries, 0);
     assert_eq!(rx_rep.unexpected_egress_bytes, 0);
+}
+
+#[test]
+fn live_m09_evidence_mutants_fail_closed_in_public_scorer() {
+    let spec = matrix_catalog()
+        .into_iter()
+        .find(|row| row.id == "M09")
+        .expect("M09 row in catalog");
+    let scenario = builtin_scenario_for_row("M09")
+        .expect("load builtin M09 scenario")
+        .expect("M09 scenario present");
+    let ProbeOutcome::Executed(baseline_ev) =
+        run_scenario_with_worker_bin(&spec, &scenario, Path::new(matrix_bin()))
+    else {
+        panic!("expected executed live M09 evidence");
+    };
+
+    let score = |ev: ProbeEvidence| evaluate_row(spec.clone(), ProbeOutcome::Executed(ev)).status;
+    assert!(
+        matches!(
+            score(baseline_ev.clone()),
+            RowStatus::Pass {
+                verified_subcases: 1,
+                max_hot_alloc_calls: 0,
+                total_tx_slot_writes: 4,
+                total_rx_payload_borrows: 2,
+                total_rx_copy_out_calls: 2,
+                held_pointer_identities_verified: 2,
+                total_observed_deliveries: 2,
+                verified_fault_hooks: 2,
+                ..
+            }
+        ),
+        "live M09 baseline evidence must pass"
+    );
+
+    type MutantCase = (&'static str, fn(&mut ProbeEvidence));
+    let cases: &[MutantCase] = &[
+        ("duplicate_1_2_2_after_restart", |ev| {
+            let obs = &mut ev.subcases[0];
+            let repeated = obs.frame_observations[1].clone();
+            obs.observed_sent += 1;
+            obs.observed_egress_bytes += repeated
+                .black_channel_frames
+                .as_ref()
+                .unwrap()
+                .first_shm_egress_bytes
+                .len();
+            obs.deliveries.extend(repeated.deliveries.clone());
+            obs.frame_observations.push(repeated);
+        }),
+        ("valid_looking_held_ingress_hop0", |ev| {
+            let f = &mut ev.subcases[0].frame_observations[0];
+            let ptr = f.hop_instrumentation[1].held_pointer_identity;
+            let h = &mut f.hop_instrumentation[0];
+            h.rx_payload_borrow_calls = 1;
+            h.rx_copy_payload_into_calls = 0;
+            h.rx_held_evidence_calls = 1;
+            h.rx_source_access_evidence_calls = 0;
+            h.held_pointer_identity = ptr;
+        }),
+        ("zero_seen_mask_replay", |ev| {
+            let w = ev
+                .planted_fault_checks
+                .iter_mut()
+                .find(|f| f.fault == FaultInjectionKind::Replay)
+                .unwrap()
+                .replay_window
+                .as_mut()
+                .unwrap();
+            w.before_bitmap = 0;
+            w.after_bitmap = 0;
+        }),
+        ("zero_seen_mask_wrong_data_id", |ev| {
+            let w = ev
+                .planted_fault_checks
+                .iter_mut()
+                .find(|f| f.fault == FaultInjectionKind::WrongDataId)
+                .unwrap()
+                .replay_window
+                .as_mut()
+                .unwrap();
+            w.before_bitmap = 0;
+            w.after_bitmap = 0;
+        }),
+        ("below_floor_replay_window_joined_at_2", |ev| {
+            let f = ev
+                .planted_fault_checks
+                .iter_mut()
+                .find(|f| f.fault == FaultInjectionKind::Replay)
+                .unwrap();
+            let w = f.replay_window.as_mut().unwrap();
+            w.before_high_water = 2;
+            w.after_high_water = 2;
+            let r = f.replay_restart.as_mut().unwrap();
+            r.qm_restart.pre_restart_window_floor = 2;
+            r.qm_restart.pre_restart_window_high = 2;
+            r.qm_restart.post_restart_window_floor = 2;
+            r.qm_restart.post_restart_window_high = 2;
+            r.pre_judgment_window.floor = 2;
+            r.pre_judgment_window.high_water = 2;
+            r.followup_after_window.floor = 2;
+            r.followup_after_window.high_water = 3;
+        }),
+        ("non_duplicate_replay_refusal", |ev| {
+            ev.planted_fault_checks
+                .iter_mut()
+                .find(|f| f.fault == FaultInjectionKind::Replay)
+                .unwrap()
+                .replay_restart
+                .as_mut()
+                .unwrap()
+                .observed_replay_refusal = ObservedReplayRefusal::BelowFloor;
+        }),
+        ("reseed_at_followup_after_replay", |ev| {
+            ev.planted_fault_checks
+                .iter_mut()
+                .find(|f| f.fault == FaultInjectionKind::Replay)
+                .unwrap()
+                .replay_restart
+                .as_mut()
+                .unwrap()
+                .followup_after_window
+                .floor = 2;
+        }),
+        ("reseed_at_followup_after_wrong_id", |ev| {
+            ev.planted_fault_checks
+                .iter_mut()
+                .find(|f| f.fault == FaultInjectionKind::WrongDataId)
+                .unwrap()
+                .wrong_data_id
+                .as_mut()
+                .unwrap()
+                .followup_after_window
+                .floor = 2;
+        }),
+        ("seed_metadata_divergence_replay", |ev| {
+            ev.planted_fault_checks
+                .iter_mut()
+                .find(|f| f.fault == FaultInjectionKind::Replay)
+                .unwrap()
+                .replay_restart
+                .as_mut()
+                .unwrap()
+                .seed_frame
+                .black_channel_frames
+                .last_outer_metadata_bytes[0] ^= 0x01;
+        }),
+        ("followup_metadata_divergence_wrong_id", |ev| {
+            ev.planted_fault_checks
+                .iter_mut()
+                .find(|f| f.fault == FaultInjectionKind::WrongDataId)
+                .unwrap()
+                .wrong_data_id
+                .as_mut()
+                .unwrap()
+                .followup_frame
+                .black_channel_frames
+                .last_outer_metadata_bytes[0] ^= 0x01;
+        }),
+        ("extra_held_copy_on_wrong_id_frame", |ev| {
+            ev.planted_fault_checks
+                .iter_mut()
+                .find(|f| f.fault == FaultInjectionKind::WrongDataId)
+                .unwrap()
+                .wrong_data_id
+                .as_mut()
+                .unwrap()
+                .wrong_id_frame
+                .hop_instrumentation[1]
+                .rx_copy_payload_into_calls = 1;
+        }),
+        ("extra_held_copy_on_replay_followup", |ev| {
+            ev.planted_fault_checks
+                .iter_mut()
+                .find(|f| f.fault == FaultInjectionKind::Replay)
+                .unwrap()
+                .replay_restart
+                .as_mut()
+                .unwrap()
+                .followup_frame
+                .hop_instrumentation[1]
+                .rx_copy_payload_into_calls = 1;
+        }),
+    ];
+
+    for &(tag, mutate) in cases {
+        let mut ev = baseline_ev.clone();
+        mutate(&mut ev);
+        let status = score(ev);
+        assert!(
+            matches!(status, RowStatus::Fail { .. }),
+            "live M09 mutant '{tag}' must fail closed, got {status:?}"
+        );
+        if tag == "valid_looking_held_ingress_hop0" {
+            assert!(
+                matches!(
+                    status,
+                    RowStatus::Fail {
+                        reason: FailReason::LoanAccessClassMismatch { .. },
+                        ..
+                    }
+                ),
+                "Held ingress mutant must fail with LoanAccessClassMismatch, got {status:?}"
+            );
+        }
+    }
 }

@@ -11,7 +11,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use up_core::frame::LoanAccessClass;
-use up_wire_e2e::FrameKind;
+use up_wire_e2e::{FrameKind, ReplayRefusal};
 
 use crate::instrumentation::PointerIdentityObservation;
 
@@ -846,6 +846,96 @@ pub struct FrameObservation {
     pub black_channel_frames: Option<BlackChannelFrameEvidence>,
 }
 
+/// Point-in-time snapshot of a receiver `ReplayWindow`'s join floor,
+/// high-water mark, and 64-bit arrival mask (`M09`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayWindowState {
+    /// Counter at which this epoch was joined (`ReplayWindow::floor()`).
+    pub floor: u64,
+    /// Highest delivered counter in this epoch (`ReplayWindow::high()`).
+    pub high_water: u64,
+    /// 64-bit arrival mask (`ReplayWindow::seen_mask()`).
+    pub seen_mask: u64,
+}
+
+/// Specific `up_wire_e2e::ReplayRefusal` cause observed when the persistent
+/// safety receiver's `ReplayWindow` refuses a frame (`M09`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservedReplayRefusal {
+    /// Counter strictly below the epoch join floor.
+    BelowFloor,
+    /// Counter at least 64 positions behind the high-water mark.
+    OutOfWindow,
+    /// Counter already marked as seen in the window.
+    Duplicate,
+    /// Unseen in-window topic counter marked without delivery.
+    LateTopic,
+    /// Ineligible or incomplete restart run.
+    Stale,
+    /// Strict retirement refusal.
+    Retired,
+    /// Strict older-incarnation refusal.
+    Older,
+    /// Sender slot lock contended.
+    Contended,
+}
+
+impl ObservedReplayRefusal {
+    /// Converts a shipping `up_wire_e2e::ReplayRefusal` without collapsing variants.
+    #[must_use]
+    pub const fn from_replay_refusal(refusal: ReplayRefusal) -> Self {
+        match refusal {
+            ReplayRefusal::BelowFloor => Self::BelowFloor,
+            ReplayRefusal::OutOfWindow => Self::OutOfWindow,
+            ReplayRefusal::Duplicate => Self::Duplicate,
+            ReplayRefusal::LateTopic => Self::LateTopic,
+            ReplayRefusal::Stale => Self::Stale,
+            ReplayRefusal::Retired => Self::Retired,
+            ReplayRefusal::Older => Self::Older,
+            ReplayRefusal::Contended => Self::Contended,
+        }
+    }
+
+    /// Stable diagnostic tag for the observed replay refusal cause.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BelowFloor => "below_floor",
+            Self::OutOfWindow => "out_of_window",
+            Self::Duplicate => "duplicate",
+            Self::LateTopic => "late_topic",
+            Self::Stale => "stale",
+            Self::Retired => "retired",
+            Self::Older => "older",
+            Self::Contended => "contended",
+        }
+    }
+}
+
+/// Observed end-to-end wire bytes, canonical outer `UAttributes` metadata,
+/// freshness timestamps, and per-hop instrumentation for one transmitted frame
+/// inside a cross-restart Black-Channel fault exchange (`M09` seed, injected
+/// fault frame, or valid recovery follow-up).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaultFrameExchangeEvidence {
+    /// Expected 48-bit E2E Profile 1 sender sequence counter (`>= 1`).
+    pub expected_sender_counter: u64,
+    /// Expected plaintext inner payload bytes sealed inside the frame.
+    pub expected_payload_bytes: Vec<u8>,
+    /// Wire bytes and canonical outer metadata observed at first SHM egress and last SHM ingress.
+    pub black_channel_frames: BlackChannelFrameEvidence,
+    /// UUIDv7 creation timestamp (ms) of the frame.
+    pub frame_created_ms: u64,
+    /// TTL (ms) declared on the frame.
+    pub frame_ttl_ms: u32,
+    /// Wall-clock timestamp (ms) when the persistent safety receiver judged the frame.
+    pub receiver_judged_at_ms: u64,
+    /// Per-hop instrumentation strictly for this single frame (`required_hops` entries).
+    pub hop_instrumentation: Vec<HopInstrumentation>,
+}
+
 /// Observed QM streamer worker restart and persistent safety-receiver replay
 /// window progression evidence across a Black-Channel restart (`M09`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -868,73 +958,70 @@ pub struct QmRestartEvidence {
     pub pre_restart_window_floor: u64,
     /// Persistent receiver `ReplayWindow::high()` after pre-restart admission.
     pub pre_restart_window_high: u64,
+    /// Persistent receiver `ReplayWindow::seen_mask()` after pre-restart admission.
+    pub pre_restart_window_bitmap: u64,
     /// Persistent receiver `ReplayWindow::floor()` after post-restart judgment (must equal `pre_restart_window_floor`).
     pub post_restart_window_floor: u64,
     /// Persistent receiver `ReplayWindow::high()` after post-restart judgment.
     pub post_restart_window_high: u64,
+    /// Persistent receiver `ReplayWindow::seen_mask()` after post-restart judgment.
+    pub post_restart_window_bitmap: u64,
 }
 
 /// Observed post-restart `Replay` fault evidence across a restarted QM
-/// Black-Channel chain (`M09`), proving the replayed frame was valid and
-/// unexpired at judgment time, traversed restarted QM workers with strictly
-/// distinct new PIDs, left the seeded replay window unchanged, and allowed a
-/// subsequent valid follow-up frame to advance the window.
+/// Black-Channel chain (`M09`), proving the pre-restart seed frame, replayed
+/// frame, and valid follow-up frame all preserved wire bytes, canonical outer
+/// metadata, per-frame per-hop copy/alloc/custody budgets, and exact
+/// `ReplayWindow` continuity (`floor`, `high_water`, `seen_mask`) across
+/// distinct restarted QM worker PIDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayRestartEvidence {
-    /// Verified QM restart PID and persistent window-floor evidence.
+    /// Verified QM restart PID and persistent seed/post-refusal window evidence.
     pub qm_restart: QmRestartEvidence,
-    /// UUIDv7 creation timestamp (ms) of the replayed frame.
-    pub replayed_frame_created_ms: u64,
-    /// TTL (ms) declared on the replayed frame.
-    pub replayed_frame_ttl_ms: u32,
-    /// Wall-clock timestamp (ms) when the persistent safety receiver judged replay (`<= created_ms + ttl_ms`).
-    pub receiver_judged_at_ms: u64,
-    /// Wire frame bytes observed at the persistent safety receiver (`== pre_fault_e2e.frame_bytes`).
-    pub observed_receiver_frame_bytes: Vec<u8>,
-    /// Outer `UAttributes` metadata bytes observed at the persistent safety receiver (`== pre_fault_e2e.outer_metadata_bytes`).
-    pub observed_outer_metadata_bytes: Vec<u8>,
+    /// Complete pre-restart seed frame observed at both endpoints with per-hop instrumentation.
+    pub seed_frame: FaultFrameExchangeEvidence,
+    /// Persistent receiver `ReplayWindow` state immediately before judging the replayed frame.
+    pub pre_judgment_window: ReplayWindowState,
+    /// Specific `ReplayRefusal` returned by the persistent receiver (must be `Duplicate`).
+    pub observed_replay_refusal: ObservedReplayRefusal,
+    /// Complete post-restart replayed frame observed at both endpoints with per-hop instrumentation.
+    pub replay_frame: FaultFrameExchangeEvidence,
     /// Whether a subsequent valid follow-up frame advanced the seeded replay window after replay refusal.
     pub followup_valid_admitted: bool,
-    /// Persistent receiver `ReplayWindow::high()` after the valid follow-up frame was admitted.
-    pub followup_after_high_water: u64,
+    /// Complete post-restart valid follow-up frame observed at both endpoints with per-hop instrumentation.
+    pub followup_frame: FaultFrameExchangeEvidence,
+    /// Persistent receiver `ReplayWindow` state immediately after admitting the valid follow-up frame.
+    pub followup_after_window: ReplayWindowState,
 }
 
 /// Observed `WrongDataId` fault evidence (`M09`), proving a frame validly sealed
-/// under an unexpected `DataId` (with valid CRC-64/XZ, valid extent, unexpired
-/// TTL, and canonical outer `UAttributes` naming the legitimate route) was
-/// refused specifically as `WrongDataId` with zero deliveries and an unchanged
-/// seeded replay window, followed by clean admission of a valid frame at the
-/// same sequence counter.
+/// under an unexpected `DataId` (with exact expected incarnation, valid
+/// CRC-64/XZ, valid extent, advancing counter, unexpired TTL, and canonical
+/// outer `UAttributes` naming the legitimate route) was refused solely as
+/// `WrongDataId` with zero deliveries, per-frame per-hop copy/alloc/custody
+/// compliance, and an unchanged seeded replay window, followed by clean
+/// admission of a valid frame at the same sequence counter preserving the
+/// original join floor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrongDataIdEvidence {
-    /// Verified QM restart PID and persistent window-floor evidence when executed across QM restart.
+    /// Verified QM restart PID and persistent seed/post-refusal window evidence when executed across QM restart.
     pub qm_restart: Option<QmRestartEvidence>,
     /// Legitimate E2E Profile 1 `DataId` derived from the configured Publish route.
     pub expected_data_id: u32,
     /// Distinct wrong E2E Profile 1 `DataId` used to seal the faulted frame (`!= expected_data_id`).
     pub wrong_data_id: u32,
-    /// 48-bit E2E Profile 1 sender sequence counter sealed into the wrong-Data-ID frame (`>= 1`).
-    pub expected_sender_counter: u64,
-    /// Plaintext inner payload bytes sealed inside the wrong-Data-ID frame.
-    pub expected_payload_bytes: Vec<u8>,
-    /// Complete wire frame bytes committed by the sender (validly sealed under `wrong_data_id`).
-    pub frame_bytes: Vec<u8>,
-    /// Wire frame bytes observed at the safety receiver (`== frame_bytes`).
-    pub observed_receiver_frame_bytes: Vec<u8>,
-    /// Canonical outer Publish `UAttributes` metadata bytes committed by the sender.
-    pub outer_metadata_bytes: Vec<u8>,
-    /// Outer `UAttributes` metadata bytes observed at the safety receiver (`== outer_metadata_bytes`).
-    pub observed_outer_metadata_bytes: Vec<u8>,
-    /// UUIDv7 creation timestamp (ms) of the wrong-Data-ID frame.
-    pub frame_created_ms: u64,
-    /// TTL (ms) declared on the wrong-Data-ID frame.
-    pub frame_ttl_ms: u32,
-    /// Wall-clock timestamp (ms) when the safety receiver judged the wrong-Data-ID frame (`<= created_ms + ttl_ms`).
-    pub receiver_judged_at_ms: u64,
-    /// Whether a subsequent valid follow-up frame carrying `expected_data_id` at `expected_sender_counter` was admitted.
+    /// Complete pre-restart seed frame observed at both endpoints with per-hop instrumentation.
+    pub seed_frame: FaultFrameExchangeEvidence,
+    /// Persistent receiver `ReplayWindow` state immediately before judging the wrong-Data-ID frame.
+    pub pre_judgment_window: ReplayWindowState,
+    /// Complete post-restart wrong-Data-ID frame observed at both endpoints with per-hop instrumentation.
+    pub wrong_id_frame: FaultFrameExchangeEvidence,
+    /// Whether a subsequent valid follow-up frame carrying `expected_data_id` at the same counter was admitted.
     pub followup_valid_admitted: bool,
-    /// Persistent receiver `ReplayWindow::high()` after admitting the valid follow-up frame.
-    pub followup_after_high_water: u64,
+    /// Complete post-restart valid follow-up frame observed at both endpoints with per-hop instrumentation.
+    pub followup_frame: FaultFrameExchangeEvidence,
+    /// Persistent receiver `ReplayWindow` state immediately after admitting the valid follow-up frame.
+    pub followup_after_window: ReplayWindowState,
 }
 
 /// Raw observed evidence and API-level / `GlobalAlloc` instrumentation for one
