@@ -30,6 +30,7 @@ use up_rust::platform::WallClock;
 use up_rust::{
     AttributesCodec, BoxFuture, CommitError, Exposure, ExposureWitness, ListenerGuard, SendFuture,
     TransportId, TransportIdentity, UAttributes, UListener, UMessage, UStatus, UTransport,
+    WireDecoder, WireEncoder,
 };
 use up_streamer::{
     ClassicInboxListener, ClassicToShmBinding, ClassicToShmDriver, MetadataRejectReason,
@@ -62,7 +63,7 @@ use crate::transports::iceoryx2::{
 };
 use crate::wires::e2e::topic_payload_flip_offset;
 use crate::wires::native::NATIVE_WRITER_FINGERPRINT;
-use crate::wires::protobuf::{TopicFields, current_epoch_ms};
+use crate::wires::protobuf::{TopicFields, build_topic_uri, current_epoch_ms};
 
 const QM_ROUTE_ID: u32 = 1;
 const QM_ENCODING_FILTER_ID: u32 = 1;
@@ -770,6 +771,189 @@ pub struct WireTapFrame {
     pub payload_hex: String,
 }
 
+/// Independent differential witness observed on `qm-streamer-egress` during
+/// `KeyMutation`, receiving the exact same wire Zenoh sample via a peer
+/// `ZenohTransport` whose [`AttributesCodec`] reconciles ONLY
+/// `UAttributes.source` back to the published topic while preserving every
+/// other wire field (including `priority`, `id`, `ttl`, `encoding`, `payload`,
+/// and canonical metadata bytes).
+///
+/// Because `ZenohTransport`'s inbound `handle_classic_sample` checks
+/// `sample.priority() == raw_priority_to_zenoh(attrs.priority())` BEFORE
+/// `verify_sample_key_matches_attributes`, a clean witness delivery
+/// (`delivered == 1`, `malformed_dropped == 0`) independently proves from the
+/// actual wire Zenoh sample that the key discrepancy alone caused the primary
+/// receiver's drop.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyOnlyWitnessReport {
+    /// Deliveries admitted by the key-only differential witness (`1` expected).
+    pub delivered: u64,
+    /// Malformed drops observed by the key-only differential witness (`0` expected).
+    pub malformed_dropped: u64,
+    /// Wire priority corroborated by the admitted witness `UMessage`, if delivered.
+    pub observed_wire_priority: Option<i32>,
+    /// Hex-encoded raw wire metadata bytes observed by the witness codec.
+    pub observed_metadata_hex: String,
+    /// Hex-encoded payload bytes delivered to the witness listener.
+    pub observed_payload_hex: String,
+    /// Whether the witness codec verified raw metadata == canonical re-encoding.
+    pub metadata_canonical: bool,
+    /// Whether the witness codec observed `decoded.source() != published_topic`.
+    pub source_differed: bool,
+}
+
+struct KeyReconcilingWitnessCodec {
+    inner: QmProtobufAttributesCodec,
+    expected_published_source: UUri,
+    observed_raw_metadata: Mutex<Option<Vec<u8>>>,
+    metadata_canonical: AtomicBool,
+    source_differed: AtomicBool,
+}
+
+impl KeyReconcilingWitnessCodec {
+    fn new(expected_published_source: UUri) -> Self {
+        Self {
+            inner: QmProtobufAttributesCodec::CURRENT,
+            expected_published_source,
+            observed_raw_metadata: Mutex::new(None),
+            metadata_canonical: AtomicBool::new(false),
+            source_differed: AtomicBool::new(false),
+        }
+    }
+
+    fn observed_metadata_hex(&self) -> String {
+        self.observed_raw_metadata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_deref()
+            .map(encode_hex)
+            .unwrap_or_default()
+    }
+}
+
+impl WireEncoder<UAttributes> for KeyReconcilingWitnessCodec {
+    fn encode(&self, value: &UAttributes, out: &mut Vec<u8>) -> Result<(), UStatus> {
+        self.inner.encode(value, out)
+    }
+}
+
+impl WireDecoder<UAttributes> for KeyReconcilingWitnessCodec {
+    fn decode(&self, bytes: &[u8]) -> Result<UAttributes, UStatus> {
+        {
+            let mut slot = self
+                .observed_raw_metadata
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(bytes.to_vec());
+            }
+        }
+        let decoded = self.inner.decode(bytes)?;
+        let mut canonical = Vec::new();
+        self.inner.encode(&decoded, &mut canonical)?;
+        let canonical_ok = canonical.as_slice() == bytes;
+        self.metadata_canonical
+            .store(canonical_ok, Ordering::Release);
+        if !canonical_ok {
+            return Err(UStatus::fail(
+                UCode::InvalidArgument,
+                "witness rejected non-canonical wire metadata",
+            ));
+        }
+        let differed = decoded.source() != &self.expected_published_source;
+        self.source_differed.store(differed, Ordering::Release);
+        if !differed {
+            return Err(UStatus::fail(
+                UCode::InvalidArgument,
+                "witness observed no source discrepancy to reconcile",
+            ));
+        }
+        let mut view = decoded.as_attributes_ref();
+        view.source = Some(&self.expected_published_source);
+        UAttributes::try_from(&view).map_err(|err| {
+            UStatus::fail(
+                UCode::InvalidArgument,
+                format!("witness reconciled UAttributes invalid: {err}"),
+            )
+        })
+    }
+}
+
+struct KeyOnlyWitnessListener {
+    delivered: AtomicU64,
+    observed: Mutex<Option<(i32, String)>>,
+}
+
+impl KeyOnlyWitnessListener {
+    fn new() -> Self {
+        Self {
+            delivered: AtomicU64::new(0),
+            observed: Mutex::new(None),
+        }
+    }
+
+    fn delivered(&self) -> u64 {
+        self.delivered.load(Ordering::Acquire)
+    }
+
+    fn record(&self, message: &UMessage) {
+        let priority = message.attributes().priority();
+        let payload_hex = message
+            .try_payload()
+            .ok()
+            .flatten()
+            .map(encode_hex)
+            .unwrap_or_default();
+        let mut slot = self
+            .observed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some((priority, payload_hex));
+        }
+        drop(slot);
+        self.delivered.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn snapshot(&self) -> Option<(i32, String)> {
+        self.observed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl UListener for KeyOnlyWitnessListener {
+    fn on_receive(&self, message: UMessage) -> BoxFuture<'_, ()> {
+        self.record(&message);
+        Box::pin(async {})
+    }
+
+    fn try_on_receive(&self, message: UMessage) -> Result<(), UMessage> {
+        self.record(&message);
+        Ok(())
+    }
+}
+
+fn key_mutation_ready_topics(topic: &UUri) -> Result<(UUri, UUri), String> {
+    let primary_ready = build_topic_uri(
+        b"tck.ready.primary",
+        topic.uentity_type_id(),
+        topic.uentity_instance_id(),
+        topic.uentity_major_version(),
+        topic.resource_id(),
+    )?;
+    let witness_ready = build_topic_uri(
+        b"tck.ready.witness",
+        topic.uentity_type_id(),
+        topic.uentity_instance_id(),
+        topic.uentity_major_version(),
+        topic.resource_id(),
+    )?;
+    Ok((primary_ready, witness_ready))
+}
+
 impl TransportIdentity for CancellableFirstSendTransport {
     fn transport_id(&self) -> TransportId {
         self.inner.transport_id()
@@ -1014,21 +1198,75 @@ pub struct QmStreamerEgressReport {
     /// Raw wire sample captured via `ZenohTransport::subscribe` during `KeyMutation`.
     #[serde(default)]
     pub wire_tap_frame: Option<WireTapFrame>,
+    /// Independent key-only differential witness result captured during `KeyMutation`.
+    #[serde(default)]
+    pub key_only_witness: Option<KeyOnlyWitnessReport>,
 }
 
-fn parse_zenoh_locator(ready_content: &str) -> Result<String, String> {
-    ready_content
+struct ZenohPeerLocators {
+    primary: String,
+    witness: Option<String>,
+}
+
+fn parse_zenoh_locators(ready_content: &str) -> Result<ZenohPeerLocators, String> {
+    let primary = ready_content
         .lines()
         .find_map(|line| line.strip_prefix("locator="))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| format!("missing locator=... line in zenoh ready file: '{ready_content}'"))
+        .ok_or_else(|| {
+            format!("missing locator=... line in zenoh ready file: '{ready_content}'")
+        })?;
+    let witness = ready_content
+        .lines()
+        .find_map(|line| line.strip_prefix("witness_locator="))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(ZenohPeerLocators { primary, witness })
+}
+
+fn wait_for_zenoh_subscriber(
+    zenoh: &ZenohTransport,
+    topic: &UUri,
+    label: &str,
+    cancel: &Path,
+    deadline: Instant,
+) -> Result<(), String> {
+    let slice = Duration::from_millis(25);
+    loop {
+        if is_worker_cancelled(Some(cancel)) {
+            return Err(format!(
+                "qm-streamer-ingress cancelled while waiting for matching Zenoh subscriber ({label})"
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "qm-streamer-ingress timed out waiting for matching Zenoh subscriber ({label})"
+            ));
+        }
+        match zenoh.wait_for_matching_subscriber(
+            UMessageType::Publish,
+            topic,
+            None,
+            remaining.min(slice),
+        ) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(err) => {
+                return Err(format!(
+                    "qm-streamer-ingress wait_for_matching_subscriber ({label}) failed: {err}"
+                ));
+            }
+        }
+    }
 }
 
 fn open_zenoh_connector(
     local_authority: &str,
-    locator: &str,
+    locators: &ZenohPeerLocators,
     codec: Arc<dyn AttributesCodec>,
     topic: &UUri,
     cancel: &Path,
@@ -1037,42 +1275,43 @@ fn open_zenoh_connector(
     if is_worker_cancelled(Some(cancel)) {
         return Err("qm-streamer-ingress cancelled before opening Zenoh connector".to_owned());
     }
-    let cfg = ZenohTransportConfig::tcp_connector(local_authority, locator);
+    let cfg = match locators.witness.as_deref() {
+        Some(wl) => ZenohTransportConfig::tcp_peer(
+            local_authority,
+            Vec::new(),
+            vec![locators.primary.clone(), wl.to_owned()],
+        ),
+        None => ZenohTransportConfig::tcp_connector(local_authority, &locators.primary),
+    };
     let zenoh = ZenohTransport::open_with_codec(cfg, codec)
         .map_err(|err| format!("qm-streamer-ingress ZenohTransport open failed: {err}"))?;
     let deadline = Instant::now() + timeout;
-    let slice = Duration::from_millis(25);
-    loop {
-        if is_worker_cancelled(Some(cancel)) {
-            let _ = zenoh.close();
-            return Err(
-                "qm-streamer-ingress cancelled while waiting for matching Zenoh subscriber"
-                    .to_owned(),
-            );
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            let _ = zenoh.close();
-            return Err(
-                "qm-streamer-ingress timed out waiting for matching Zenoh subscriber".to_owned(),
-            );
-        }
-        match zenoh.wait_for_matching_subscriber(
-            UMessageType::Publish,
-            topic,
-            None,
-            remaining.min(slice),
-        ) {
-            Ok(true) => return Ok(Arc::new(zenoh)),
-            Ok(false) => {}
+    if let Err(err) = wait_for_zenoh_subscriber(&zenoh, topic, "route-topic", cancel, deadline) {
+        let _ = zenoh.close();
+        return Err(err);
+    }
+    if locators.witness.is_some() {
+        let (primary_ready, witness_ready) = match key_mutation_ready_topics(topic) {
+            Ok(pair) => pair,
             Err(err) => {
                 let _ = zenoh.close();
-                return Err(format!(
-                    "qm-streamer-ingress wait_for_matching_subscriber failed: {err}"
-                ));
+                return Err(err);
             }
+        };
+        if let Err(err) =
+            wait_for_zenoh_subscriber(&zenoh, &primary_ready, "primary-ready", cancel, deadline)
+        {
+            let _ = zenoh.close();
+            return Err(err);
+        }
+        if let Err(err) =
+            wait_for_zenoh_subscriber(&zenoh, &witness_ready, "witness-ready", cancel, deadline)
+        {
+            let _ = zenoh.close();
+            return Err(err);
         }
     }
+    Ok(Arc::new(zenoh))
 }
 
 fn wait_for_shm_sample_ready<const SLOTS: usize>(
@@ -1116,7 +1355,7 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
 
     let zenoh_ready_text =
         wait_for_ready_or_cancel(Path::new(&spec.wait_zenoh_ready), Some(cancel), timeout)?;
-    let locator = parse_zenoh_locator(&zenoh_ready_text)?;
+    let locators = parse_zenoh_locators(&zenoh_ready_text)?;
 
     // Complete Zenoh connection and subscriber matching BEFORE acquiring any
     // `iceoryx2` SHM subscriber so:
@@ -1125,7 +1364,7 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
     //    before Zenoh teardown on every early-return error path.
     let zenoh = open_zenoh_connector(
         &spec.zenoh_local_authority,
-        &locator,
+        &locators,
         Arc::clone(&codec),
         &topic,
         cancel,
@@ -2063,8 +2302,19 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
     )?
     .map_err(|err| format!("qm-streamer-egress register_listener failed: {err}"))?;
 
+    struct KeyOnlyWitnessState {
+        zenoh: Arc<ZenohTransport>,
+        classic_dyn: Arc<dyn UTransport>,
+        codec: Arc<KeyReconcilingWitnessCodec>,
+        listener: Arc<KeyOnlyWitnessListener>,
+        guard: ListenerGuard,
+        ready_sub: up_transport_zenoh::SubscriptionHandle,
+        primary_ready_sub: up_transport_zenoh::SubscriptionHandle,
+        locator: String,
+    }
+
     let wire_tap_cell: Arc<Mutex<Option<WireTapFrame>>> = Arc::new(Mutex::new(None));
-    let wire_tap_handle = if matches!(
+    let (wire_tap_handle, mut key_only_witness) = if matches!(
         spec.mode,
         QmEgressMode::ExpectZero {
             require_malformed_drop: true
@@ -2072,25 +2322,74 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
     ) {
         let cell = Arc::clone(&wire_tap_cell);
         let sub_filter = SubscriptionFilter::publish(topic.clone());
-        Some(
-            zenoh
-                .subscribe(&sub_filter, move |received| {
-                    let mut slot = cell
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if slot.is_none() {
-                        *slot = Some(WireTapFrame {
-                            key_expr: received.key_expr,
-                            metadata_hex: encode_hex(&received.metadata),
-                            payload_len: received.payload.len(),
-                            payload_hex: encode_hex(&received.payload),
-                        });
-                    }
-                })
-                .map_err(|err| format!("qm-streamer-egress wire tap subscribe failed: {err}"))?,
+        let tap = zenoh
+            .subscribe(&sub_filter, move |received| {
+                let mut slot = cell
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(WireTapFrame {
+                        key_expr: received.key_expr,
+                        metadata_hex: encode_hex(&received.metadata),
+                        payload_len: received.payload.len(),
+                        payload_hex: encode_hex(&received.payload),
+                    });
+                }
+            })
+            .map_err(|err| format!("qm-streamer-egress wire tap subscribe failed: {err}"))?;
+
+        let (primary_ready_topic, witness_ready_topic) = key_mutation_ready_topics(&topic)?;
+        let primary_ready_sub = zenoh
+            .subscribe(&SubscriptionFilter::publish(primary_ready_topic), |_| {})
+            .map_err(|err| format!("qm-streamer-egress primary ready subscribe failed: {err}"))?;
+
+        let witness_codec = Arc::new(KeyReconcilingWitnessCodec::new(topic.clone()));
+        let witness_codec_dyn: Arc<dyn AttributesCodec> =
+            Arc::clone(&witness_codec) as Arc<dyn AttributesCodec>;
+        let witness_cfg = ZenohTransportConfig::tcp_listener(
+            format!("{}.witness", spec.zenoh_local_authority),
+            "tcp/127.0.0.1:0",
+        );
+        let witness_zenoh = Arc::new(
+            ZenohTransport::open_with_codec(witness_cfg, witness_codec_dyn)
+                .map_err(|err| format!("qm-streamer-egress witness Zenoh open failed: {err}"))?,
+        );
+        let witness_locator = witness_zenoh
+            .listening_locators()
+            .map_err(|err| format!("qm-streamer-egress witness locators failed: {err}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "qm-streamer-egress witness reported no listening locator".to_owned())?;
+        let witness_classic_dyn: Arc<dyn UTransport> =
+            Arc::clone(&witness_zenoh) as Arc<dyn UTransport>;
+        let witness_listener = Arc::new(KeyOnlyWitnessListener::new());
+        let witness_listener_dyn: Arc<dyn UListener> =
+            Arc::clone(&witness_listener) as Arc<dyn UListener>;
+        let witness_guard = block_on_timeout_or_cancel(
+            witness_classic_dyn.register_listener(&topic, None, witness_listener_dyn),
+            Some(cancel),
+            timeout,
+        )?
+        .map_err(|err| format!("qm-streamer-egress witness register_listener failed: {err}"))?;
+        let witness_ready_sub = witness_zenoh
+            .subscribe(&SubscriptionFilter::publish(witness_ready_topic), |_| {})
+            .map_err(|err| format!("qm-streamer-egress witness ready subscribe failed: {err}"))?;
+
+        (
+            Some(tap),
+            Some(KeyOnlyWitnessState {
+                zenoh: witness_zenoh,
+                classic_dyn: witness_classic_dyn,
+                codec: witness_codec,
+                listener: witness_listener,
+                guard: witness_guard,
+                ready_sub: witness_ready_sub,
+                primary_ready_sub,
+                locator: witness_locator,
+            }),
         )
     } else {
-        None
+        (None, None)
     };
 
     // Open egress SHM publisher once safety-receiver is ready, warm connections, then advertise Zenoh locator.
@@ -2118,10 +2417,14 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
         measure_cold_alloc_window(|| egress_tx.inner().inner().update_connections());
     warm2.map_err(|err| format!("qm-streamer-egress warm2 failed: {err}"))?;
 
-    write_ready_file_atomic(
-        Path::new(&spec.zenoh_ready_file),
-        &format!("pid={pid}\nlocator={locator}\n"),
-    )?;
+    let ready_payload = match &key_only_witness {
+        Some(w) => format!(
+            "pid={pid}\nlocator={locator}\nwitness_locator={}\n",
+            w.locator
+        ),
+        None => format!("pid={pid}\nlocator={locator}\n"),
+    };
+    write_ready_file_atomic(Path::new(&spec.zenoh_ready_file), &ready_payload)?;
 
     let binding = ClassicToShmBinding {
         route_id: QM_ROUTE_ID,
@@ -2247,6 +2550,9 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .is_none()
+                    || key_only_witness.as_ref().is_some_and(|w| {
+                        w.listener.delivered() == 0 && w.zenoh.malformed_dropped() == 0
+                    })
                 {
                     if is_worker_cancelled(Some(cancel)) {
                         return Err(
@@ -2255,7 +2561,7 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
                     }
                     if Instant::now() >= deadline {
                         return Err(
-                            "qm-streamer-egress timed out waiting for Zenoh malformed_dropped >= 1 and wire tap"
+                            "qm-streamer-egress timed out waiting for Zenoh malformed_dropped >= 1, wire tap, and key-only witness"
                                 .to_owned(),
                         );
                     }
@@ -2311,6 +2617,36 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
     if let Some(sub_handle) = wire_tap_handle {
         let _ = zenoh.unregister(sub_handle);
     }
+    let key_only_witness_report = if let Some(w) = key_only_witness.take() {
+        let _ = zenoh.unregister(w.primary_ready_sub);
+        let _ = w.zenoh.unregister(w.ready_sub);
+        if block_on_timeout_or_cancel(w.guard.unregister(), Some(cancel), timeout).is_err() {
+            let _ = w.guard.revoke();
+        }
+        drop(w.guard);
+        let delivered = w.listener.delivered();
+        let witness_malformed = w.zenoh.malformed_dropped();
+        let (observed_wire_priority, observed_payload_hex) = match w.listener.snapshot() {
+            Some((prio, payload_hex)) => (Some(prio), payload_hex),
+            None => (None, String::new()),
+        };
+        let observed_metadata_hex = w.codec.observed_metadata_hex();
+        let metadata_canonical = w.codec.metadata_canonical.load(Ordering::Acquire);
+        let source_differed = w.codec.source_differed.load(Ordering::Acquire);
+        drop(w.classic_dyn);
+        close_zenoh_transport(w.zenoh);
+        Some(KeyOnlyWitnessReport {
+            delivered,
+            malformed_dropped: witness_malformed,
+            observed_wire_priority,
+            observed_metadata_hex,
+            observed_payload_hex,
+            metadata_canonical,
+            source_differed,
+        })
+    } else {
+        None
+    };
     let wire_tap_frame = wire_tap_cell
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2333,5 +2669,6 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
         shm_hot_alloc_calls,
         cold_alloc_calls: cold1.alloc_calls.saturating_add(cold2.alloc_calls),
         wire_tap_frame,
+        key_only_witness: key_only_witness_report,
     })
 }

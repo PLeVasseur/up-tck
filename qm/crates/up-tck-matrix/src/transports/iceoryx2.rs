@@ -794,6 +794,27 @@ pub(crate) fn flip_byte_in_shm_file(path: &Path, offset: usize, mask: u8) -> Res
     Ok(())
 }
 
+/// Reads `len` bytes starting at `offset` from a mapped `/dev/shm/*.data`
+/// backing file without `unsafe` code, capturing exact source-memory contents
+/// after an in-place shared-memory mutation.
+pub(crate) fn read_bytes_from_shm_file(
+    path: &Path,
+    offset: usize,
+    len: usize,
+) -> Result<Vec<u8>, String> {
+    let offset_u64 = u64::try_from(offset).map_err(|_| "shm offset exceeds u64".to_owned())?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|err| format!("open shm file '{}' ro failed: {err}", path.display()))?;
+    file.seek(SeekFrom::Start(offset_u64))
+        .map_err(|err| format!("seek shm file '{}' failed: {err}", path.display()))?;
+    let mut buf = vec![0_u8; len];
+    file.read_exact(&mut buf)
+        .map_err(|err| format!("read {len} shm bytes '{}' failed: {err}", path.display()))?;
+    Ok(buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

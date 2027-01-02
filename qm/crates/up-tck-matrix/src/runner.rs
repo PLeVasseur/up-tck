@@ -30,9 +30,10 @@ use crate::instrumentation::RxApiCounters;
 use crate::model::{
     AbortScrubEvidence, BitFlipEvidence, BlackChannelFrameEvidence, CancelRecoveryEvidence,
     DeliveryObservation, FaultCheckEvidence, FaultInjectionKind, HopInstrumentation,
-    KeyMutationEvidence, MatrixRowResult, MatrixRowSpec, PreFaultE2eFrameEvidence, ProbeEvidence,
-    ProbeOutcome, RefusalCause, SubcaseKind, SubcaseObservation, SubcaseProtection, TraitOp,
-    TraitPathRefusalEvidence, TraitRefusalOutcome, VerificationTool,
+    KeyMutationEvidence, MatrixRowResult, MatrixRowSpec, MidCopySourceMutationEvidence,
+    PreFaultE2eFrameEvidence, ProbeEvidence, ProbeOutcome, RefusalCause, SubcaseKind,
+    SubcaseObservation, SubcaseProtection, TraitOp, TraitPathRefusalEvidence, TraitRefusalOutcome,
+    VerificationTool,
 };
 use crate::process_harness::{
     ChildKillGuard, PrivateTempDir, WORKER_STDIN_SHUTDOWN_ENV, decode_hex, next_fresh_nonce,
@@ -64,7 +65,7 @@ use crate::wires::native::{
 };
 use crate::wires::protobuf::{
     PROTOBUF_ENCODING, TopicFields, current_epoch_ms, encode_plain_status_wire, fresh_uuid_v7,
-    uuid_v7_at_ms,
+    uuid_v7_at_ms, verify_unknown_uattributes_suffix,
 };
 
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -433,6 +434,7 @@ fn failed_fault(fault: FaultInjectionKind, err: String) -> FaultCheckEvidence {
         key_mutation: None,
         bit_flip: None,
         pre_fault_e2e: None,
+        mid_copy_source_mutation: None,
         detail: err.replace('!', ""),
     }
 }
@@ -2060,6 +2062,7 @@ fn verify_m08_prefault_e2e_frame(
                 canonical_meta.len()
             ));
         }
+        verify_unknown_uattributes_suffix(&meta_bytes[canonical_meta.len()..])?;
     } else if meta_bytes != canonical_meta.as_slice() {
         return Err(format!(
             "outer metadata non-canonical (obs={} canon={})",
@@ -2246,6 +2249,7 @@ fn run_black_channel_fault(
                     observed_outer_metadata_bytes: rx_meta,
                 }),
                 pre_fault_e2e: None,
+                mid_copy_source_mutation: None,
                 detail: format!(
                     "M08 Classic Zenoh bit-flip pre_flip_e2e={pre_diag} post_flip_e2e={post_diag} exact_flip={exact_flip_ok} forwarded={} inbox_rx={} rx_refusal={}",
                     ex.egress.forwarded, ex.egress.inbox_received, ex.rx.refusal
@@ -2288,6 +2292,7 @@ fn run_black_channel_fault(
 
             let mut key_evidence: Option<KeyMutationEvidence> = None;
             let mut exact_key_cause_ok = false;
+            let witness = ex.egress.key_only_witness.as_ref();
 
             if let (Some(km), Some(tap)) = (
                 ex.ingress.key_mutation.as_ref(),
@@ -2306,12 +2311,26 @@ fn run_black_channel_fault(
                     None,
                 )
                 .is_ok_and(|route_key| route_key == km.published_key_expr);
+                let witness_ok = witness.is_some_and(|w| {
+                    w.delivered == 1
+                        && w.malformed_dropped == 0
+                        && w.observed_wire_priority == Some(orig_attrs.priority())
+                        && w.observed_metadata_hex == km.published_metadata_hex
+                        && w.observed_payload_hex == ex.tx.egress_hex
+                        && w.metadata_canonical
+                        && w.source_differed
+                });
 
                 let mut derived_expected_key = String::new();
                 if let Ok(decoded_attrs) =
                     QmProtobufAttributesCodec::CURRENT.decode(&pub_meta_bytes)
                     && decoded_attrs.validate(true).is_ok()
                 {
+                    let mut canonical_pub_meta = Vec::new();
+                    let canonical_pub_meta_ok = QmProtobufAttributesCodec::CURRENT
+                        .encode(&decoded_attrs, &mut canonical_pub_meta)
+                        .is_ok()
+                        && canonical_pub_meta.as_slice() == pub_meta_bytes.as_slice();
                     let non_key_fields_match = decoded_attrs.kind() == UMessageType::Publish
                         && km.published_kind == UMessageType::Publish.as_wire_u8()
                         && decoded_attrs.id() == orig_attrs.id()
@@ -2333,6 +2352,8 @@ fn run_black_channel_fault(
                         derived_expected_key = expected_key.clone();
                         exact_key_cause_ok = tap_matches_published
                             && route_key_ok
+                            && canonical_pub_meta_ok
+                            && witness_ok
                             && non_key_fields_match
                             && decoded_attrs.source() != orig_attrs.source()
                             && km.expected_key_expr.as_deref() == Some(expected_key.as_str())
@@ -2346,6 +2367,9 @@ fn run_black_channel_fault(
                     published_priority: km.published_priority,
                     published_metadata_bytes: pub_meta_bytes,
                     malformed_dropped: ex.egress.malformed_dropped,
+                    observed_wire_priority: witness.and_then(|w| w.observed_wire_priority),
+                    key_only_witness_delivered: witness.map_or(0, |w| w.delivered),
+                    key_only_witness_malformed_dropped: witness.map_or(0, |w| w.malformed_dropped),
                 });
             }
 
@@ -2391,9 +2415,14 @@ fn run_black_channel_fault(
                     frame_bytes: tx_frame_bytes,
                     outer_metadata_bytes: tx_meta_bytes,
                 }),
+                mid_copy_source_mutation: None,
                 detail: format!(
-                    "M08 key mutation pre_fault_e2e={pre_diag} exact_key_cause={exact_key_cause_ok} malformed_dropped={} egress_forwarded={} rx_unexpected={}",
-                    ex.egress.malformed_dropped, ex.egress.forwarded, ex.rx.unexpected_deliveries
+                    "M08 key mutation pre_fault_e2e={pre_diag} exact_key_cause={exact_key_cause_ok} malformed_dropped={} witness_deliv={} witness_drop={} egress_forwarded={} rx_unexpected={}",
+                    ex.egress.malformed_dropped,
+                    witness.map_or(0, |w| w.delivered),
+                    witness.map_or(0, |w| w.malformed_dropped),
+                    ex.egress.forwarded,
+                    ex.rx.unexpected_deliveries
                 ),
             })
         }
@@ -2471,6 +2500,7 @@ fn run_black_channel_fault(
                     frame_bytes: tx_frame_bytes,
                     outer_metadata_bytes: tx_meta_bytes,
                 }),
+                mid_copy_source_mutation: None,
                 detail: format!(
                     "M08 unknown metadata pre_fault_e2e={pre_diag} refusal={} classic_sends={} egress_forwarded={}",
                     ex.ingress.refusal, ex.ingress.classic_send_calls, ex.egress.forwarded
@@ -2551,6 +2581,7 @@ fn run_black_channel_fault(
                     frame_bytes: tx_frame_bytes,
                     outer_metadata_bytes: tx_meta_bytes,
                 }),
+                mid_copy_source_mutation: None,
                 detail: format!(
                     "M08 withheld release pre_fault_e2e={pre_diag} refusal={} classic_sends={} slots_clean={}",
                     ex.ingress.refusal,
@@ -2650,6 +2681,9 @@ fn run_black_channel_fault(
                 && ex.egress.inbox_dropped_full == 0
                 && ex.egress.kernel_slots_clean
                 && ex.rx.first_frame_observations == 0
+                && ex.rx.first_inner_hex.is_none()
+                && ex.rx.first_meta_hex.is_none()
+                && ex.rx.first_ingress_hex.is_none()
                 && ex.rx.delivered == 1
                 && ex.rx.refusal == "none"
                 && ex.rx.unexpected_deliveries == 0
@@ -2679,6 +2713,7 @@ fn run_black_channel_fault(
                     kernel_slots_clean: ex.ingress.kernel_slots_clean
                         && ex.egress.kernel_slots_clean,
                     followup_deliveries: ex.rx.delivered,
+                    first_frame_evidence: None,
                 }),
                 key_mutation: None,
                 bit_flip: None,
@@ -2689,6 +2724,7 @@ fn run_black_channel_fault(
                     frame_bytes: first_frame,
                     outer_metadata_bytes: first_meta,
                 }),
+                mid_copy_source_mutation: None,
                 detail: format!(
                     "M08 cancel-before-exposure pre_fault_e2e={pre_diag} refusal={} witness={:?} attempts={} handoffs={} first_rx={} aggregate_loss={} followup_rx={}",
                     ex.ingress.refusal,
@@ -2771,12 +2807,26 @@ fn run_black_channel_fault(
                 .as_deref()
                 .and_then(|hex| decode_hex(hex).ok())
                 .is_some_and(|bytes| bytes == expected_f1);
+            let rx_first_frame = ex
+                .rx
+                .first_ingress_hex
+                .as_deref()
+                .and_then(|hex| decode_hex(hex).ok());
+            let rx_first_meta = ex
+                .rx
+                .first_meta_hex
+                .as_deref()
+                .and_then(|hex| decode_hex(hex).ok());
+            let observed_f1_wire_ok = rx_first_frame.as_deref() == Some(first_frame.as_slice());
+            let observed_f1_meta_ok = rx_first_meta.as_deref() == Some(first_meta.as_slice());
             let observed_f2 = decode_hex(&ex.rx.inner_hex)?;
             let observed_uncertain =
                 ex.ingress.post_cancel_exposure == Some(ObservedExposure::Uncertain);
             let ok = pre_f1_check.is_ok()
                 && pre_f2_check.is_ok()
                 && observed_f1_ok
+                && observed_f1_wire_ok
+                && observed_f1_meta_ok
                 && ex.tx.committed == 2
                 && ex.tx.encoding == ex.encoding_id
                 && ex.tx.data_id == Some(ex.expected_data_id)
@@ -2810,6 +2860,17 @@ fn run_black_channel_fault(
                 (Err(e1), _) => format!("Err(f1:{e1})"),
                 (_, Err(e2)) => format!("Err(f2:{e2})"),
             };
+            let first_frame_evidence = match (rx_first_frame, rx_first_meta) {
+                (Some(last_shm_ingress_bytes), Some(last_outer_metadata_bytes)) => {
+                    Some(BlackChannelFrameEvidence {
+                        first_shm_egress_bytes: first_frame.clone(),
+                        last_shm_ingress_bytes,
+                        first_outer_metadata_bytes: first_meta.clone(),
+                        last_outer_metadata_bytes,
+                    })
+                }
+                _ => None,
+            };
             Ok(FaultCheckEvidence {
                 fault: FaultInjectionKind::CancelAfterExposure,
                 injected_events: 1,
@@ -2828,6 +2889,7 @@ fn run_black_channel_fault(
                     kernel_slots_clean: ex.ingress.kernel_slots_clean
                         && ex.egress.kernel_slots_clean,
                     followup_deliveries: ex.rx.delivered,
+                    first_frame_evidence,
                 }),
                 key_mutation: None,
                 bit_flip: None,
@@ -2838,8 +2900,9 @@ fn run_black_channel_fault(
                     frame_bytes: first_frame,
                     outer_metadata_bytes: first_meta,
                 }),
+                mid_copy_source_mutation: None,
                 detail: format!(
-                    "M08 cancel-after-exposure pre_fault_e2e={pre_diag} refusal={} witness={:?} attempts={} handoffs={} first_rx={} aggregate_loss={} followup_rx={}",
+                    "M08 cancel-after-exposure pre_fault_e2e={pre_diag} f1_wire={observed_f1_wire_ok} f1_meta={observed_f1_meta_ok} refusal={} witness={:?} attempts={} handoffs={} first_rx={} aggregate_loss={} followup_rx={}",
                     ex.ingress.refusal,
                     ex.ingress.post_cancel_exposure,
                     ex.ingress.cancelled_frame_attempts,
@@ -2929,6 +2992,7 @@ fn run_black_channel_fault(
                     frame_bytes: tx_frame_bytes,
                     outer_metadata_bytes: tx_meta_bytes,
                 }),
+                mid_copy_source_mutation: None,
                 detail: format!(
                     "M08 native fallback pre_fault_e2e={pre_diag} refusal={} rx_polls={} classic_sends={}",
                     ex.ingress.refusal,
@@ -3031,6 +3095,7 @@ fn run_black_channel_fault(
                     frame_bytes: tx_frame_bytes,
                     outer_metadata_bytes: tx_meta_bytes,
                 }),
+                mid_copy_source_mutation: None,
                 detail: format!(
                     "M08 trait refusal pre_fault_e2e={pre_diag} op={:?} outcome={:?} status={} expected={} poll_calls={} poll_hits={} classic_sends={}",
                     ex.ingress.refused_op,
@@ -3138,6 +3203,7 @@ fn run_direct_abort_fault(
         key_mutation: None,
         bit_flip: None,
         pre_fault_e2e: None,
+        mid_copy_source_mutation: None,
         detail: "1-slot SHM Tx::abort scrubbed in /dev/shm and advanced sender counter".to_owned(),
     })
 }
@@ -3220,6 +3286,7 @@ fn run_direct_bitflip_fault(
                     observed_outer_metadata_bytes: rx_meta,
                 }),
                 pre_fault_e2e: None,
+                mid_copy_source_mutation: None,
                 detail: format!(
                     "E2E Profile 1 1-bit flip pre_ok={pre_ok} post_corrupt={post_corrupt_ok} receiver refusal={}",
                     ex.rx.refusal
@@ -3290,6 +3357,7 @@ fn run_direct_bitflip_fault(
                 key_mutation: None,
                 bit_flip: None,
                 pre_fault_e2e: None,
+                mid_copy_source_mutation: None,
                 detail: format!(
                     "Native multi-span covered bit-flip pre_ok={pre_ok} post_corrupt={post_corrupt_ok} receiver refusal={}",
                     ex.rx.refusal
@@ -3330,6 +3398,7 @@ fn run_direct_native_extent_fault(
         key_mutation: None,
         bit_flip: None,
         pre_fault_e2e: None,
+        mid_copy_source_mutation: None,
         detail: format!("Native truncated extent receiver refusal={}", ex.rx.refusal),
     })
 }
@@ -3368,6 +3437,7 @@ fn run_direct_native_expired_ttl_fault(
         key_mutation: None,
         bit_flip: None,
         pre_fault_e2e: None,
+        mid_copy_source_mutation: None,
         detail: format!("Native expired TTL receiver refusal={}", ex.rx.refusal),
     })
 }
@@ -3406,6 +3476,7 @@ fn run_direct_native_replay_fault(
         key_mutation: None,
         bit_flip: None,
         pre_fault_e2e: None,
+        mid_copy_source_mutation: None,
         detail: format!("Native duplicate replay receiver refusal={}", ex.rx.refusal),
     })
 }
@@ -3557,6 +3628,7 @@ fn run_direct_trait_refusal_fault(
         key_mutation: None,
         bit_flip: None,
         pre_fault_e2e: None,
+        mid_copy_source_mutation: None,
         detail: format!(
             "refusal op={:?} outcome={:?} status={} expected={} poll_calls={} poll_hits={} inherent_ready_probes={}",
             rx.refused_op,
@@ -3596,6 +3668,78 @@ fn run_streamer_midcopy_mutation_fault(
         any_worker_started,
     )?;
 
+    let expected_topic = scenario.topic_uri()?;
+    let expected_id = DataId::new(ex.expected_data_id);
+    let expected_stamp = e2e_stamp_for_nonce(ex.nonce)?;
+    let expected_covered =
+        expected_covered_span_bytes(&build_native_value_bytes(ex.nonce)).to_vec();
+    let declared = [expected_id];
+    let wire = build_native_protected_wire(&declared)?;
+
+    let pre_frame = decode_hex(&ex.tx.egress_hex)?;
+    let post_frame = ex
+        .tx
+        .post_mutation_egress_hex
+        .as_deref()
+        .map(decode_hex)
+        .transpose()?
+        .unwrap_or_default();
+    let rx_frame = decode_hex(&ex.rx.ingress_hex)?;
+    let tx_meta = decode_hex(&ex.tx.meta_hex)?;
+    let rx_meta = decode_hex(&ex.rx.meta_hex)?;
+
+    let pre_spans_ok = pre_frame.len() == NATIVE_PROTECTED_OUTER_LEN
+        && E2eProfile1::verify_spans(
+            FrameKind::Topic,
+            expected_id,
+            &declared,
+            &pre_frame,
+            wire.covered_spans(),
+        )
+        .is_ok_and(|verified| {
+            if verified.data_id() != expected_id || verified.stamp() != expected_stamp {
+                return false;
+            }
+            let mut collected = Vec::with_capacity(expected_covered.len());
+            for idx in 0..NATIVE_COVERED_SPANS.len() {
+                let Some(span) = verified.span(idx) else {
+                    return false;
+                };
+                collected.extend_from_slice(span);
+            }
+            collected == expected_covered
+        });
+
+    let meta_ok = !tx_meta.is_empty()
+        && tx_meta == rx_meta
+        && QmProtobufAttributesCodec::CURRENT
+            .decode(&tx_meta)
+            .is_ok_and(|decoded| {
+                let mut canonical = Vec::new();
+                decoded.validate(true).is_ok()
+                    && decoded.kind() == UMessageType::Publish
+                    && decoded.source() == &expected_topic
+                    && decoded.encoding() == Some(NATIVE_E2E_PROFILE1_ENCODING)
+                    && QmProtobufAttributesCodec::CURRENT
+                        .encode(&decoded, &mut canonical)
+                        .is_ok()
+                    && canonical.as_slice() == tx_meta.as_slice()
+            });
+
+    let exact_diff_ok = post_frame.len() == NATIVE_PROTECTED_OUTER_LEN
+        && verify_exact_single_bit_flip(&pre_frame, &post_frame, NATIVE_COVERED_FLIP_WIRE_OFFSET)
+        && rx_frame == post_frame;
+    let post_corrupt_ok = matches!(
+        E2eProfile1::verify_spans(
+            FrameKind::Topic,
+            expected_id,
+            &declared,
+            &post_frame,
+            wire.covered_spans(),
+        ),
+        Err(E2eError::Corrupt)
+    );
+
     let streamer_opaque_ok = ex.streamer.forwarded == 1
         && ex.streamer.mutation_hook_triggered
         && ex.streamer.kernel_slots_clean
@@ -3611,13 +3755,14 @@ fn run_streamer_midcopy_mutation_fault(
         && ex.rx.rx_counters.lease_evidence_source_access_calls == 0;
     let receiver_rejected =
         ex.rx.delivered == 0 && ex.rx.refusal == "invalid_e2e_integrity" && receiver_held_ok;
+    let midcopy_valid = pre_spans_ok && meta_ok && exact_diff_ok && post_corrupt_ok;
 
     Ok(FaultCheckEvidence {
         fault: FaultInjectionKind::MidCopySourceMutation,
         injected_events: 1,
         observed_deliveries: ex.rx.delivered,
         observed_egress_bytes: NATIVE_PROTECTED_OUTER_LEN,
-        observed_refusal_cause: (streamer_opaque_ok && receiver_rejected)
+        observed_refusal_cause: (midcopy_valid && streamer_opaque_ok && receiver_rejected)
             .then_some(RefusalCause::InvalidE2eIntegrity),
         abort_scrub: None,
         trait_path_refusal: None,
@@ -3626,8 +3771,19 @@ fn run_streamer_midcopy_mutation_fault(
         key_mutation: None,
         bit_flip: None,
         pre_fault_e2e: None,
+        mid_copy_source_mutation: Some(MidCopySourceMutationEvidence {
+            expected_data_id: ex.expected_data_id,
+            expected_sender_counter: expected_stamp.counter.get(),
+            expected_covered_payload_bytes: expected_covered,
+            pre_mutation_frame_bytes: pre_frame,
+            post_mutation_frame_bytes: post_frame,
+            observed_receiver_frame_bytes: rx_frame,
+            expected_flip_offset: NATIVE_COVERED_FLIP_WIRE_OFFSET,
+            source_outer_metadata_bytes: tx_meta,
+            observed_outer_metadata_bytes: rx_meta,
+        }),
         detail: format!(
-            "MidCopySourceMutation streamer_forwarded={} hook_triggered={} copy_out={} in_sa={} in_held={} rx_held={} rx_refusal={}",
+            "MidCopySourceMutation pre_spans={pre_spans_ok} meta={meta_ok} exact_diff={exact_diff_ok} post_corrupt={post_corrupt_ok} streamer_forwarded={} hook_triggered={} copy_out={} in_sa={} in_held={} rx_held={} rx_refusal={}",
             ex.streamer.forwarded,
             ex.streamer.mutation_hook_triggered,
             ex.streamer.ingress_rx_counters.copy_payload_into_calls,
@@ -3706,6 +3862,7 @@ fn run_streamer_trait_refusal_fault(
         key_mutation: None,
         bit_flip: None,
         pre_fault_e2e: None,
+        mid_copy_source_mutation: None,
         detail: format!(
             "streamer refusal op={:?} outcome={:?} status={} expected={} poll_calls={} poll_hits={} egress_commits={}",
             ex.streamer.refused_op,

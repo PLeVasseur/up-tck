@@ -716,7 +716,9 @@ pub struct PreFaultE2eFrameEvidence {
 
 /// Observed Zenoh key-vs-attributes discrepancy evidence for
 /// `FaultInjectionKind::KeyMutation` (`M08`), proving the metadata bytes decode
-/// cleanly and match all non-key fields (including priority) while differing
+/// cleanly, equal their canonical re-encoding, and match all non-key fields
+/// (including actual wire QoS priority verified independently of the sender's
+/// self-report by a differential key-only witness receiver) while differing
 /// strictly in the Zenoh key expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyMutationEvidence {
@@ -730,6 +732,15 @@ pub struct KeyMutationEvidence {
     pub published_metadata_bytes: Vec<u8>,
     /// Count of malformed samples dropped by the receiving Zenoh transport (`>= 1`).
     pub malformed_dropped: u64,
+    /// Wire Zenoh QoS priority independently corroborated by the key-only
+    /// differential witness receiver (`Some(priority)` only when the same wire
+    /// sample passed all non-key Zenoh admission checks, including
+    /// `sample.priority() == raw_priority_to_zenoh(attrs.priority())`).
+    pub observed_wire_priority: Option<i32>,
+    /// Deliveries observed by the key-only differential witness (`1` required).
+    pub key_only_witness_delivered: u64,
+    /// Malformed drops observed by the key-only differential witness (`0` required).
+    pub key_only_witness_malformed_dropped: u64,
 }
 
 /// Observed before/after wire frame evidence for `FaultInjectionKind::BitFlip`
@@ -761,7 +772,7 @@ pub struct BitFlipEvidence {
 
 /// Observed settlement and slot-recovery evidence for `CancelBeforeExposure`
 /// and `CancelAfterExposure` fault checks (`M08`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CancelRecoveryEvidence {
     /// Observed post-cancel `SendFuture` exposure witness (`false` =
     /// `Exposure::NotExposed`, `true` = `Exposure::Uncertain`).
@@ -782,6 +793,41 @@ pub struct CancelRecoveryEvidence {
     pub kernel_slots_clean: bool,
     /// Number of subsequent follow-up frames delivered cleanly end-to-end (`1`).
     pub followup_deliveries: u32,
+    /// Observed frame-1 Black-Channel wire bytes and outer `UAttributes`
+    /// metadata (required `Some(...)` matching `pre_fault_e2e` when frame 1 is
+    /// expected on the wire in `CancelAfterExposure`; required `None` for
+    /// `CancelBeforeExposure`).
+    pub first_frame_evidence: Option<BlackChannelFrameEvidence>,
+}
+
+/// Observed before/after `/dev/shm` source-frame evidence for
+/// `FaultInjectionKind::MidCopySourceMutation` (`M06`), proving that the
+/// committed source frame passed `E2eProfile1::verify_spans` against the
+/// expected `DataId`, sender counter, and covered payload spans before
+/// mutation, that the post-mutation source bytes differ by an exact 1-bit XOR
+/// at the intended covered offset and match the receiver-observed frame, and
+/// that the post-mutation bytes fail `E2eProfile1::verify_spans` with
+/// `E2eError::Corrupt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MidCopySourceMutationEvidence {
+    /// Expected E2E Profile 1 `DataId` derived from the configured Publish route.
+    pub expected_data_id: u32,
+    /// Expected 48-bit E2E Profile 1 sender sequence counter (`>= 1`).
+    pub expected_sender_counter: u64,
+    /// Expected concatenated covered-span payload bytes (`NATIVE_COVERED_BYTES_LEN`).
+    pub expected_covered_payload_bytes: Vec<u8>,
+    /// Pre-mutation committed source wire frame bytes (`NATIVE_PROTECTED_OUTER_LEN`).
+    pub pre_mutation_frame_bytes: Vec<u8>,
+    /// Post-mutation source wire frame bytes read back from `/dev/shm` after mutation.
+    pub post_mutation_frame_bytes: Vec<u8>,
+    /// Wire frame bytes observed at the final receiver (`== post_mutation_frame_bytes`).
+    pub observed_receiver_frame_bytes: Vec<u8>,
+    /// Expected byte offset of the single flipped bit (`NATIVE_COVERED_FLIP_WIRE_OFFSET`).
+    pub expected_flip_offset: usize,
+    /// Committed canonical outer `UAttributes` metadata bytes before mutation.
+    pub source_outer_metadata_bytes: Vec<u8>,
+    /// Outer `UAttributes` metadata bytes observed at the final receiver.
+    pub observed_outer_metadata_bytes: Vec<u8>,
 }
 
 /// Raw observed evidence and API-level / `GlobalAlloc` instrumentation for one
@@ -856,6 +902,9 @@ pub struct FaultCheckEvidence {
     /// Profile 1 frame and outer metadata evidence proving the baseline frame
     /// was valid before the single intended fault took effect.
     pub pre_fault_e2e: Option<PreFaultE2eFrameEvidence>,
+    /// Required for `FaultInjectionKind::MidCopySourceMutation` (`M06`): pre-
+    /// and post-mutation `/dev/shm` source-frame verification evidence.
+    pub mid_copy_source_mutation: Option<MidCopySourceMutationEvidence>,
     /// Diagnostic detail captured during the break-test.
     pub detail: String,
 }

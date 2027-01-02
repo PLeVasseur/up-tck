@@ -13,11 +13,19 @@ use up_core::{
     AuthorityName, EncodingId, EntityId, NoEnvelope, TopicAddress, UAttributes, UAttributesRef,
     UMessageType, UPriority, UStatusCode, UUID, UUri,
 };
-use up_wire_protobuf_core::{OwnedStatus, ProtobufAttributesCodec, ProtobufStatusCodec};
+use up_wire_protobuf_core::{
+    OwnedStatus, ProtobufAttributesCodec, ProtobufStatusCodec, read_tag, skip_field,
+};
 
 /// Registry-assigned plain Protobuf payload encoding identifier (`2`,
 /// `UPAYLOAD_FORMAT_PROTOBUF`), used strictly for unprotected Protobuf payloads.
 pub const PROTOBUF_ENCODING: EncodingId = EncodingId(2);
+
+/// Largest known field number defined in the published `uprotocol.v1.UAttributes`
+/// Protobuf schema (`1..=12`: `id`, `type`, `source`, `sink`, `priority`, `ttl`,
+/// `permission_level`, `commstatus`, `reqid`, `token`, `traceparent`,
+/// `payload_format`/`payload_encoding_id`).
+pub(crate) const UATTRIBUTES_MAX_KNOWN_FIELD: u32 = 12;
 
 pub(crate) const MAX_ATTRIBUTES_WIRE_LEN: usize = 128;
 pub(crate) const MAX_PAYLOAD_WIRE_LEN: usize = 256;
@@ -153,6 +161,54 @@ pub(crate) fn decode_attributes_wire(
         .decode_into(metadata, &mut decoded)
         .map_err(|code| format!("{label} ProtobufAttributesCodec decode failed: {code:?}"))?;
     Ok(decoded)
+}
+
+/// Validates that `suffix` is non-empty and consists strictly of one or more
+/// well-formed Protobuf fields (parsed via proved `up_wire_protobuf_core`
+/// [`read_tag`] and [`skip_field`]) whose field numbers are ALL absent from
+/// the `uprotocol.v1.UAttributes` schema (`> 12` and outside the Protobuf
+/// reserved field range `19000..=19999`), with zero unconsumed trailing bytes.
+pub(crate) fn verify_unknown_uattributes_suffix(suffix: &[u8]) -> Result<usize, String> {
+    if suffix.is_empty() {
+        return Err("missing trailing unknown Protobuf field bytes".to_owned());
+    }
+    let mut offset = 0_usize;
+    let mut field_count = 0_usize;
+    while offset < suffix.len() {
+        let rest = &suffix[offset..];
+        let Some((tag, key_len)) = read_tag(rest) else {
+            return Err(format!(
+                "malformed Protobuf tag in unknown-metadata suffix at byte offset {offset}"
+            ));
+        };
+        let field_num = tag.field_number();
+        if field_num <= UATTRIBUTES_MAX_KNOWN_FIELD {
+            return Err(format!(
+                "suffix field #{field_num} at offset {offset} is a known UAttributes schema field (1..={UATTRIBUTES_MAX_KNOWN_FIELD}), not an unknown field"
+            ));
+        }
+        if (19_000..=19_999).contains(&field_num) {
+            return Err(format!(
+                "suffix field #{field_num} at offset {offset} falls in Protobuf reserved range 19000..=19999"
+            ));
+        }
+        let body = &rest[key_len..];
+        let body_len = skip_field(field_num, tag.wire_type(), body).map_err(|err| {
+            format!(
+                "malformed Protobuf field #{field_num} body (wire_type={}) at offset {offset}: {err}",
+                tag.wire_type()
+            )
+        })?;
+        offset = offset
+            .checked_add(key_len)
+            .and_then(|n| n.checked_add(body_len))
+            .ok_or_else(|| "unknown-metadata suffix offset overflow".to_owned())?;
+        field_count = field_count.saturating_add(1);
+    }
+    if field_count == 0 {
+        return Err("unknown-metadata suffix contained 0 fields".to_owned());
+    }
+    Ok(field_count)
 }
 
 pub(crate) fn build_status_payload(prefix: &str, nonce: u64) -> Result<OwnedStatus<64>, String> {
@@ -379,5 +435,60 @@ mod tests {
                 now_ms: max_deadline + 1,
             })
         );
+    }
+
+    #[test]
+    fn verify_unknown_uattributes_suffix_accepts_unknown_and_rejects_known_or_malformed() {
+        // Field #99 varint 1 (`[0x98, 0x06, 0x01]`): accepted.
+        assert_eq!(
+            verify_unknown_uattributes_suffix(&[0x98, 0x06, 0x01]),
+            Ok(1)
+        );
+        // Field #100 length-delimited 2 bytes (`[0xa2, 0x06, 0x02, 0xab, 0xcd]`) + field #13 fixed32: accepted.
+        assert_eq!(
+            verify_unknown_uattributes_suffix(&[
+                0xa2, 0x06, 0x02, 0xab, 0xcd, 0x6d, 0x01, 0x02, 0x03, 0x04
+            ]),
+            Ok(2)
+        );
+
+        // Empty suffix (no trailing unknown field): rejected.
+        assert!(verify_unknown_uattributes_suffix(&[]).is_err());
+
+        // Duplicate known TTL field #6 = 5000 (`[0x30, 0x88, 0x27]`): rejected.
+        let dup_ttl = verify_unknown_uattributes_suffix(&[0x30, 0x88, 0x27])
+            .expect_err("duplicate known TTL field must fail");
+        assert!(dup_ttl.contains("#6"), "{dup_ttl}");
+
+        // Every known UAttributes schema field 1..=12 rejected.
+        for field_num in 1_u8..=12 {
+            let tag = field_num << 3; // wire_type 0 varint
+            assert!(
+                verify_unknown_uattributes_suffix(&[tag, 0x01]).is_err(),
+                "known field #{field_num} must be rejected"
+            );
+        }
+
+        // Mixed [unknown, known] and [known, unknown] suffixes rejected.
+        assert!(verify_unknown_uattributes_suffix(&[0x98, 0x06, 0x01, 0x30, 0x88, 0x27]).is_err());
+        assert!(verify_unknown_uattributes_suffix(&[0x30, 0x88, 0x27, 0x98, 0x06, 0x01]).is_err());
+
+        // Protobuf reserved range field #19000 ((19000 << 3) | 0 = 152000 -> [0xc0, 0xa3, 0x09]): rejected.
+        assert!(verify_unknown_uattributes_suffix(&[0xc0, 0xa3, 0x09, 0x01]).is_err());
+
+        // Malformed / truncated bodies, reserved wire types, standalone end-group, field 0: rejected.
+        for malformed in [
+            &[0x98_u8, 0x06][..],          // truncated varint body
+            &[0xa2, 0x06, 0x05, 0x01][..], // truncated length-delimited
+            &[0x9e, 0x06, 0x01][..],       // reserved wire type 6
+            &[0x9f, 0x06, 0x01][..],       // reserved wire type 7
+            &[0x9c, 0x06][..],             // standalone end-group (wire type 4)
+            &[0x00, 0x01][..],             // invalid field 0
+        ] {
+            assert!(
+                verify_unknown_uattributes_suffix(malformed).is_err(),
+                "malformed suffix {malformed:02x?} must be rejected"
+            );
+        }
     }
 }

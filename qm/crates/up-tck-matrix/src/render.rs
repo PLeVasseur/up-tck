@@ -589,6 +589,7 @@ mod tests {
                             key_mutation: None,
                             bit_flip: None,
                             pre_fault_e2e: None,
+                            mid_copy_source_mutation: None,
                             detail: "rejected".to_owned(),
                         })
                         .collect(),
@@ -703,6 +704,7 @@ mod tests {
                             key_mutation: None,
                             bit_flip: None,
                             pre_fault_e2e: None,
+                            mid_copy_source_mutation: None,
                             detail: "rejected".to_owned(),
                         })
                         .collect(),

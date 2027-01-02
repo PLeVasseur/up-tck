@@ -31,7 +31,8 @@ use crate::transports::iceoryx2::{
     open_m03_publisher, open_m03_subscriber, prepare_publish_rx_route,
     prepare_publish_rx_route_with_path, prepare_publish_tx_route,
     prepare_publish_tx_route_with_align, publish_over_tx_hot, read_aborted_slot_over_tx,
-    receive_over_rx_hot, receive_over_rx_in_place_hot, single_slot_shm_config,
+    read_bytes_from_shm_file, receive_over_rx_hot, receive_over_rx_in_place_hot,
+    single_slot_shm_config,
 };
 use crate::wires::e2e::{
     ProtectedAdmissionError, ProtectedRouteConfig, SealStatusRequest,
@@ -39,10 +40,10 @@ use crate::wires::e2e::{
     seal_protected_status_frame, topic_payload_flip_offset,
 };
 use crate::wires::native::{
-    NATIVE_COVERED_FLIP_WIRE_OFFSET, NATIVE_TRUNCATED_PLAIN_LEN, NATIVE_VALUE_ALIGN,
-    NativeAdmissionError, admit_native_plain_in_place, admit_native_protected_in_place,
-    build_native_plain_wire, build_native_protected_wire, build_native_value_bytes,
-    seal_native_protected_frame,
+    NATIVE_COVERED_FLIP_WIRE_OFFSET, NATIVE_PROTECTED_OUTER_LEN, NATIVE_TRUNCATED_PLAIN_LEN,
+    NATIVE_VALUE_ALIGN, NativeAdmissionError, admit_native_plain_in_place,
+    admit_native_protected_in_place, build_native_plain_wire, build_native_protected_wire,
+    build_native_value_bytes, seal_native_protected_frame,
 };
 use crate::wires::protobuf::{
     PlainAdmissionError, PlainRouteExpectation, TopicFields, admit_plain_publish_frame_at,
@@ -177,6 +178,10 @@ pub struct SafetySenderReport {
     /// Hex-encoded SHM payload bytes of frame 1 (`e2e_sequence` mode).
     #[serde(default)]
     pub first_egress_hex: Option<String>,
+    /// Hex-encoded post-mutation `/dev/shm` source wire frame read back
+    /// immediately after `MidCopySourceMutation` (`M06`).
+    #[serde(default)]
+    pub post_mutation_egress_hex: Option<String>,
 }
 
 /// Operating mode and mode-specific parameters for `safety-receiver`.
@@ -343,6 +348,12 @@ pub struct SafetyReceiverReport {
     /// Hex-encoded inner Protobuf payload bytes of frame 1 on two-frame cancel-recovery checks (`M08`).
     #[serde(default)]
     pub first_inner_hex: Option<String>,
+    /// Hex-encoded outer `UAttributes` metadata bytes of frame 1 on two-frame cancel-recovery checks (`M08`).
+    #[serde(default)]
+    pub first_meta_hex: Option<String>,
+    /// Hex-encoded SHM wire payload bytes of frame 1 on two-frame cancel-recovery checks (`M08`).
+    #[serde(default)]
+    pub first_ingress_hex: Option<String>,
 }
 
 struct DoneFileGuard<'a> {
@@ -787,6 +798,7 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                 "safety-sender-native-e2e",
             )?;
             let mut committed = 1_u32;
+            let mut post_mutation_egress_hex: Option<String> = None;
 
             if let (Some(trigger_file), Some(done_file)) =
                 (mutate_mid_copy_trigger_file, mutate_mid_copy_done_file)
@@ -798,6 +810,9 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                     .checked_add(NATIVE_COVERED_FLIP_WIRE_OFFSET)
                     .ok_or("mid-copy flip offset overflow")?;
                 flip_byte_in_shm_file(&shm_path, flip_pos, 0x01)?;
+                let post_mutation =
+                    read_bytes_from_shm_file(&shm_path, frame_offset, payload.len())?;
+                post_mutation_egress_hex = Some(encode_hex(&post_mutation));
                 write_ready_file_atomic(Path::new(done_file), &format!("pid={pid}\n"))?;
             } else if let (Some(ack_file), Some(sent2_file)) = (replay_ack_file, replay_sent2_file)
             {
@@ -833,6 +848,7 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                 tx_counters: tx.counters(),
                 hot_alloc_calls: hot_alloc.alloc_calls,
                 cold_alloc_calls: cold_alloc.alloc_calls,
+                post_mutation_egress_hex,
                 ..Default::default()
             })?;
             drop(tx);
@@ -1229,6 +1245,8 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
             let mut second_seen = 0_u32;
             let mut unexpected_deliveries = 0_u32;
             let mut first_inner_hex: Option<String> = None;
+            let mut first_meta_hex: Option<String> = None;
+            let mut first_ingress_hex: Option<String> = None;
             let mut second_inner_hex = String::new();
             let mut second_meta_hex = String::new();
             let mut second_ingress_hex = String::new();
@@ -1273,6 +1291,8 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                             first_seen = first_seen.saturating_add(1);
                             if first_inner_hex.is_none() {
                                 first_inner_hex = Some(encode_hex(&admitted1.inner_bytes));
+                                first_meta_hex = Some(encode_hex(meta_slice));
+                                first_ingress_hex = Some(encode_hex(payload_slice));
                             }
                             if !expect_first_frame || first_seen > 1 {
                                 unexpected_deliveries = unexpected_deliveries.saturating_add(1);
@@ -1325,6 +1345,8 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 unexpected_egress_bytes: extra_bytes,
                 first_frame_observations: first_seen,
                 first_inner_hex,
+                first_meta_hex,
+                first_ingress_hex,
                 ..Default::default()
             })?;
             done_guard.finish()
@@ -1750,8 +1772,14 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
             let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), cancel, timeout)?;
 
             let now1 = current_epoch_ms()?;
+            let mut raw_frame1 = [0_u8; NATIVE_PROTECTED_OUTER_LEN];
+            let mut raw_frame1_len = 0_usize;
             let (frame1, hot_alloc) =
                 receive_over_rx_in_place_hot(&mut rx, route, align_u32, |attrs, ev, payload| {
+                    if payload.len() <= raw_frame1.len() {
+                        raw_frame1[..payload.len()].copy_from_slice(payload);
+                        raw_frame1_len = payload.len();
+                    }
                     admit_native_protected_in_place(
                         &wire,
                         &route_cfg,
@@ -1862,6 +1890,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                     delivered,
                     refusal,
                     meta_hex,
+                    ingress_hex: encode_hex(&raw_frame1[..raw_frame1_len]),
                     rx_counters: rx.counters(),
                     hot_alloc_calls: hot_alloc.alloc_calls,
                     cold_alloc_calls: cold_alloc.alloc_calls,

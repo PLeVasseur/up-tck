@@ -28,7 +28,11 @@ use crate::model::{
     SubcaseSpec, TraitOp, TraitRefusalOutcome, VerificationStatus, VerificationTool,
 };
 use crate::wires::e2e::derive_publish_data_id;
-use crate::wires::protobuf::encode_attributes_wire;
+use crate::wires::native::{
+    NATIVE_COVERED_BYTES_LEN, NATIVE_COVERED_FLIP_WIRE_OFFSET, NATIVE_COVERED_SPANS,
+    NATIVE_E2E_PROFILE1_ENCODING, NATIVE_PROTECTED_OUTER_LEN, build_native_protected_wire,
+};
+use crate::wires::protobuf::{encode_attributes_wire, verify_unknown_uattributes_suffix};
 
 /// Pluggable probe executor invoked per matrix row.
 pub trait ProbeAdapter {
@@ -535,11 +539,43 @@ fn score_fault_check(
         }
     }
 
+    let require_pre_fault_e2e = row_category == RowCategory::CrossDomainBlackChannel
+        && matches!(
+            req.fault,
+            FaultInjectionKind::KeyMutation
+                | FaultInjectionKind::UnknownMetadata
+                | FaultInjectionKind::WithheldRelease
+                | FaultInjectionKind::CancelBeforeExposure
+                | FaultInjectionKind::CancelAfterExposure
+                | FaultInjectionKind::ForcedClassicFallbackOnLoan
+                | FaultInjectionKind::TraitPathRefusal
+        );
+    let pre_fault_meta = if require_pre_fault_e2e || check.pre_fault_e2e.is_some() {
+        let Some(pre) = check.pre_fault_e2e.as_ref() else {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "missing pre_fault_e2e frame evidence proving valid pre-fault baseline ({})",
+                    check.detail
+                ),
+            });
+        };
+        let allow_unknown_meta_suffix = req.fault == FaultInjectionKind::UnknownMetadata;
+        Some(verify_pre_fault_e2e_frame(
+            check.fault,
+            pre,
+            allow_unknown_meta_suffix,
+            &check.detail,
+        )?)
+    } else {
+        None
+    };
+
     if matches!(
         req.fault,
         FaultInjectionKind::CancelBeforeExposure | FaultInjectionKind::CancelAfterExposure
     ) {
-        let Some(rec) = check.cancel_recovery else {
+        let Some(rec) = check.cancel_recovery.as_ref() else {
             return Err(FailReason::FalseGreenDetected {
                 fault: check.fault,
                 detail: format!(
@@ -578,39 +614,57 @@ fn score_fault_check(
                 ),
             });
         }
-    }
-
-    let require_pre_fault_e2e = row_category == RowCategory::CrossDomainBlackChannel
-        && matches!(
-            req.fault,
-            FaultInjectionKind::KeyMutation
-                | FaultInjectionKind::UnknownMetadata
-                | FaultInjectionKind::WithheldRelease
-                | FaultInjectionKind::CancelBeforeExposure
-                | FaultInjectionKind::CancelAfterExposure
-                | FaultInjectionKind::ForcedClassicFallbackOnLoan
-                | FaultInjectionKind::TraitPathRefusal
-        );
-    let pre_fault_meta = if require_pre_fault_e2e || check.pre_fault_e2e.is_some() {
-        let Some(pre) = check.pre_fault_e2e.as_ref() else {
+        if expect_uncertain {
+            let Some(f1) = rec.first_frame_evidence.as_ref() else {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "CancelAfterExposure missing first_frame_evidence binding exposed frame-1 wire bytes and outer metadata ({})",
+                        check.detail
+                    ),
+                });
+            };
+            if f1.first_shm_egress_bytes.is_empty()
+                || f1.first_outer_metadata_bytes.is_empty()
+                || f1.first_shm_egress_bytes != f1.last_shm_ingress_bytes
+                || f1.first_outer_metadata_bytes != f1.last_outer_metadata_bytes
+            {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "CancelAfterExposure frame-1 wire bytes or outer metadata mismatch: tx_wire={} rx_wire={} tx_meta={} rx_meta={} ({})",
+                        f1.first_shm_egress_bytes.len(),
+                        f1.last_shm_ingress_bytes.len(),
+                        f1.first_outer_metadata_bytes.len(),
+                        f1.last_outer_metadata_bytes.len(),
+                        check.detail
+                    ),
+                });
+            }
+            if let Some(pre) = check.pre_fault_e2e.as_ref()
+                && (f1.first_shm_egress_bytes != pre.frame_bytes
+                    || f1.last_shm_ingress_bytes != pre.frame_bytes
+                    || f1.first_outer_metadata_bytes != pre.outer_metadata_bytes
+                    || f1.last_outer_metadata_bytes != pre.outer_metadata_bytes)
+            {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "CancelAfterExposure frame-1 evidence disagrees with sender pre_fault_e2e baseline ({})",
+                        check.detail
+                    ),
+                });
+            }
+        } else if rec.first_frame_evidence.is_some() {
             return Err(FailReason::FalseGreenDetected {
                 fault: check.fault,
                 detail: format!(
-                    "missing pre_fault_e2e frame evidence proving valid pre-fault baseline ({})",
+                    "CancelBeforeExposure must not record frame-1 wire/metadata observations ({})",
                     check.detail
                 ),
             });
-        };
-        let allow_unknown_meta_suffix = req.fault == FaultInjectionKind::UnknownMetadata;
-        Some(verify_pre_fault_e2e_frame(
-            check.fault,
-            pre,
-            allow_unknown_meta_suffix,
-            &check.detail,
-        )?)
-    } else {
-        None
-    };
+        }
+    }
 
     if req.fault == FaultInjectionKind::KeyMutation {
         let Some(km) = check.key_mutation.as_ref() else {
@@ -702,6 +756,45 @@ fn score_fault_check(
                 detail: format!(
                     "key_mutation priority mismatch: outer frame priority={} vs decoded metadata priority={} ({})",
                     km.published_priority, attrs_ref.priority, check.detail
+                ),
+            });
+        }
+        let canonical_pub_meta = match encode_attributes_wire(&decoded_attrs) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "key_mutation published metadata canonical re-encode failed ({err}; {})",
+                        check.detail
+                    ),
+                });
+            }
+        };
+        if km.published_metadata_bytes != canonical_pub_meta.as_slice() {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "key_mutation published metadata is non-canonical (observed_len={}, canonical_len={}; {})",
+                    km.published_metadata_bytes.len(),
+                    canonical_pub_meta.len(),
+                    check.detail
+                ),
+            });
+        }
+        if km.key_only_witness_delivered != 1
+            || km.key_only_witness_malformed_dropped != 0
+            || km.observed_wire_priority != Some(attrs_ref.priority)
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "key_mutation independent wire QoS / key-only witness failed: delivered={} (expected 1), malformed={} (expected 0), observed_wire_priority={:?} (expected Some({})); {}",
+                    km.key_only_witness_delivered,
+                    km.key_only_witness_malformed_dropped,
+                    km.observed_wire_priority,
+                    attrs_ref.priority,
+                    check.detail
                 ),
             });
         }
@@ -928,6 +1021,258 @@ fn score_fault_check(
         }
     }
 
+    if req.fault == FaultInjectionKind::MidCopySourceMutation {
+        let Some(mc) = check.mid_copy_source_mutation.as_ref() else {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "missing mid_copy_source_mutation before/after /dev/shm frame evidence ({})",
+                    check.detail
+                ),
+            });
+        };
+        if mc.source_outer_metadata_bytes.is_empty()
+            || mc.source_outer_metadata_bytes != mc.observed_outer_metadata_bytes
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "mid_copy_source_mutation outer metadata missing or mutated (source_len={}, observed_len={}; {})",
+                    mc.source_outer_metadata_bytes.len(),
+                    mc.observed_outer_metadata_bytes.len(),
+                    check.detail
+                ),
+            });
+        }
+        let mut decoded_meta = UAttributes::<0, 0>::EMPTY;
+        if let Err(code) = ProtobufAttributesCodec::<0, 0>::CURRENT
+            .decode_into(&mc.source_outer_metadata_bytes, &mut decoded_meta)
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "mid_copy_source_mutation outer metadata decode failed ({code:?}; {})",
+                    check.detail
+                ),
+            });
+        }
+        let attrs_ref = decoded_meta.as_attributes_ref();
+        if let Err(err) = attrs_ref.validate(true) {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "mid_copy_source_mutation outer metadata invalid ({err:?}; {})",
+                    check.detail
+                ),
+            });
+        }
+        if attrs_ref.kind != Some(UMessageType::Publish)
+            || attrs_ref.encoding != Some(NATIVE_E2E_PROFILE1_ENCODING)
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "mid_copy_source_mutation outer metadata kind/encoding mismatch (kind={:?}, encoding={:?}; {})",
+                    attrs_ref.kind, attrs_ref.encoding, check.detail
+                ),
+            });
+        }
+        let Some(source_uri) = attrs_ref.source else {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "mid_copy_source_mutation outer metadata missing source ({})",
+                    check.detail
+                ),
+            });
+        };
+        let expected_id = DataId::new(mc.expected_data_id);
+        match derive_publish_data_id(source_uri, source_uri.resource_id()) {
+            Ok(derived) if derived == expected_id => {}
+            Ok(derived) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "mid_copy_source_mutation derived DataId 0x{:08x} != expected 0x{:08x} ({})",
+                        derived.raw, expected_id.raw, check.detail
+                    ),
+                });
+            }
+            Err(err) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "mid_copy_source_mutation DataId derivation failed ({err}; {})",
+                        check.detail
+                    ),
+                });
+            }
+        }
+        match encode_attributes_wire(&decoded_meta) {
+            Ok(canonical) if canonical == mc.source_outer_metadata_bytes => {}
+            Ok(canonical) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "mid_copy_source_mutation outer metadata is non-canonical (observed_len={}, canonical_len={}; {})",
+                        mc.source_outer_metadata_bytes.len(),
+                        canonical.len(),
+                        check.detail
+                    ),
+                });
+            }
+            Err(err) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "mid_copy_source_mutation canonical re-encode failed ({err}; {})",
+                        check.detail
+                    ),
+                });
+            }
+        }
+        if mc.expected_sender_counter == 0
+            || mc.expected_covered_payload_bytes.len() != NATIVE_COVERED_BYTES_LEN
+            || mc.pre_mutation_frame_bytes.len() != NATIVE_PROTECTED_OUTER_LEN
+            || mc.post_mutation_frame_bytes.len() != NATIVE_PROTECTED_OUTER_LEN
+            || mc.observed_receiver_frame_bytes != mc.post_mutation_frame_bytes
+            || mc.expected_flip_offset != NATIVE_COVERED_FLIP_WIRE_OFFSET
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "mid_copy_source_mutation frame geometry or receiver parity invalid (counter={}, covered_len={}, pre_len={}, post_len={}, rx_matches_post={}, offset={}; {})",
+                    mc.expected_sender_counter,
+                    mc.expected_covered_payload_bytes.len(),
+                    mc.pre_mutation_frame_bytes.len(),
+                    mc.post_mutation_frame_bytes.len(),
+                    mc.observed_receiver_frame_bytes == mc.post_mutation_frame_bytes,
+                    mc.expected_flip_offset,
+                    check.detail
+                ),
+            });
+        }
+
+        let declared = [expected_id];
+        let wire = match build_native_protected_wire(&declared) {
+            Ok(w) => w,
+            Err(err) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "mid_copy_source_mutation NativeWire setup failed ({err}; {})",
+                        check.detail
+                    ),
+                });
+            }
+        };
+        let verified = match E2eProfile1::verify_spans(
+            FrameKind::Topic,
+            expected_id,
+            &declared,
+            &mc.pre_mutation_frame_bytes,
+            wire.covered_spans(),
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "mid_copy_source_mutation pre-mutation frame failed E2eProfile1::verify_spans with {err:?} ({})",
+                        check.detail
+                    ),
+                });
+            }
+        };
+        if verified.data_id() != expected_id
+            || verified.stamp().counter.get() != mc.expected_sender_counter
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "mid_copy_source_mutation pre-mutation verified DataId/counter mismatch: data_id=0x{:08x} counter={} ({})",
+                    verified.data_id().raw,
+                    verified.stamp().counter.get(),
+                    check.detail
+                ),
+            });
+        }
+        let mut verified_covered = Vec::with_capacity(NATIVE_COVERED_BYTES_LEN);
+        for idx in 0..NATIVE_COVERED_SPANS.len() {
+            let Some(span) = verified.span(idx) else {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "mid_copy_source_mutation pre-mutation missing verified span {idx} ({})",
+                        check.detail
+                    ),
+                });
+            };
+            verified_covered.extend_from_slice(span);
+        }
+        if verified_covered != mc.expected_covered_payload_bytes {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "mid_copy_source_mutation pre-mutation covered payload bytes mismatch ({})",
+                    check.detail
+                ),
+            });
+        }
+
+        let mut diffs = Vec::new();
+        for (idx, (&a, &b)) in mc
+            .pre_mutation_frame_bytes
+            .iter()
+            .zip(mc.post_mutation_frame_bytes.iter())
+            .enumerate()
+        {
+            if a != b {
+                diffs.push((idx, a ^ b));
+            }
+        }
+        if diffs.len() != 1 || diffs[0].0 != mc.expected_flip_offset || diffs[0].1.count_ones() != 1
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "mid_copy_source_mutation expected exact 1-bit XOR at covered offset {}, observed diffs={diffs:?} ({})",
+                    mc.expected_flip_offset, check.detail
+                ),
+            });
+        }
+
+        match E2eProfile1::verify_spans(
+            FrameKind::Topic,
+            expected_id,
+            &declared,
+            &mc.post_mutation_frame_bytes,
+            wire.covered_spans(),
+        ) {
+            Err(E2eError::Corrupt) => {
+                debug_assert_eq!(E2eError::Corrupt.to_status_code(), UStatusCode::DATA_LOSS);
+            }
+            Ok(_) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "mid_copy_source_mutation post-mutation bytes unexpectedly passed E2eProfile1::verify_spans ({})",
+                        check.detail
+                    ),
+                });
+            }
+            Err(other) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "mid_copy_source_mutation post-mutation bytes failed with unexpected E2eError::{other:?} instead of E2eError::Corrupt ({})",
+                        check.detail
+                    ),
+                });
+            }
+        }
+    }
+
     if req.fault == FaultInjectionKind::Replay {
         let Some(snap) = check.replay_window else {
             return Err(FailReason::FalseGreenDetected {
@@ -1087,6 +1432,16 @@ fn verify_pre_fault_e2e_slices(
                     "unknown-metadata outer metadata is not canonical base plus trailing unknown field bytes (observed_len={}, canonical_len={}; {detail})",
                     ev.outer_metadata_bytes.len(),
                     canonical_meta.len()
+                ),
+            });
+        }
+        if let Err(err) =
+            verify_unknown_uattributes_suffix(&ev.outer_metadata_bytes[canonical_meta.len()..])
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault,
+                detail: format!(
+                    "unknown-metadata trailing suffix is not a well-formed schema-absent Protobuf field: {err} ({detail})"
                 ),
             });
         }
@@ -1985,12 +2340,16 @@ mod tests {
     use crate::model::{
         AbortScrubEvidence, BitFlipEvidence, BlackChannelFrameEvidence, CancelRecoveryEvidence,
         CapabilityConformanceStatus, DeliveryObservation, FaultCheckEvidence, HopInstrumentation,
-        KeyMutationEvidence, RefusalCause, ReplayWindowSnapshot, RowCategory, STANDING_DISCLOSURES,
-        TraitOp, TraitPathRefusalEvidence, TraitRefusalOutcome, VerificationStatus,
-        VerificationTool,
+        KeyMutationEvidence, MidCopySourceMutationEvidence, RefusalCause, ReplayWindowSnapshot,
+        RowCategory, STANDING_DISCLOSURES, TraitOp, TraitPathRefusalEvidence, TraitRefusalOutcome,
+        VerificationStatus, VerificationTool,
     };
     use crate::wires::e2e::{
         PROTOBUF_E2E_PROFILE1_ENCODING, derive_publish_data_id, topic_payload_flip_offset,
+    };
+    use crate::wires::native::{
+        NATIVE_PADDING_OFFSET_A, build_native_value_bytes, expected_covered_span_bytes,
+        seal_native_protected_frame,
     };
     use crate::wires::protobuf::{
         PROTOBUF_ENCODING, build_publish_attributes, build_topic_uri, encode_attributes_wire,
@@ -2274,16 +2633,34 @@ mod tests {
                             aggregate_failed_loss_count: 1,
                             kernel_slots_clean: true,
                             followup_deliveries: 1,
+                            first_frame_evidence: None,
                         }),
-                        FaultInjectionKind::CancelAfterExposure => Some(CancelRecoveryEvidence {
-                            uncertain_exposure: true,
-                            cancelled_frame_attempts: 1,
-                            cancelled_frame_handoffs: 1,
-                            first_frame_receiver_observations: 1,
-                            aggregate_failed_loss_count: 1,
-                            kernel_slots_clean: true,
-                            followup_deliveries: 1,
-                        }),
+                        FaultInjectionKind::CancelAfterExposure => {
+                            let data_id = test_default_data_id(0x8001);
+                            let inner =
+                                format!("up-tck-m08-{}-0000000000000001", req.fault.as_str())
+                                    .into_bytes();
+                            let frame_bytes = test_sealed_e2e_topic_frame(data_id, 1, &inner);
+                            let outer_metadata_bytes = test_publish_metadata_bytes(
+                                0x8001,
+                                PROTOBUF_E2E_PROFILE1_ENCODING.0,
+                            );
+                            Some(CancelRecoveryEvidence {
+                                uncertain_exposure: true,
+                                cancelled_frame_attempts: 1,
+                                cancelled_frame_handoffs: 1,
+                                first_frame_receiver_observations: 1,
+                                aggregate_failed_loss_count: 1,
+                                kernel_slots_clean: true,
+                                followup_deliveries: 1,
+                                first_frame_evidence: Some(BlackChannelFrameEvidence {
+                                    first_shm_egress_bytes: frame_bytes.clone(),
+                                    last_shm_ingress_bytes: frame_bytes,
+                                    first_outer_metadata_bytes: outer_metadata_bytes.clone(),
+                                    last_outer_metadata_bytes: outer_metadata_bytes,
+                                }),
+                            })
+                        }
                         _ => None,
                     },
                     key_mutation: if req.fault == FaultInjectionKind::KeyMutation {
@@ -2311,6 +2688,9 @@ mod tests {
                             published_priority: up_core::UPriority::CS1.to_i32(),
                             published_metadata_bytes: meta,
                             malformed_dropped: 1,
+                            observed_wire_priority: Some(up_core::UPriority::CS1.to_i32()),
+                            key_only_witness_delivered: 1,
+                            key_only_witness_malformed_dropped: 0,
                         })
                     } else {
                         None
@@ -2365,6 +2745,42 @@ mod tests {
                             expected_payload_bytes: inner,
                             frame_bytes,
                             outer_metadata_bytes,
+                        })
+                    } else {
+                        None
+                    },
+                    mid_copy_source_mutation: if req.fault
+                        == FaultInjectionKind::MidCopySourceMutation
+                    {
+                        let data_id = test_default_data_id(0x8001);
+                        let declared = [data_id];
+                        let wire = build_native_protected_wire(&declared).expect("native wire");
+                        let nonce = 0x0011_2233_4455_6677_u64;
+                        let start = StartMillis::new(10_042).expect("start");
+                        let stamp = SequenceStamp::new(
+                            SequenceCounter::new(1).expect("seq"),
+                            Incarnation::from_start(start, 0x1234_5678),
+                        );
+                        let pre =
+                            seal_native_protected_frame(&wire, data_id, stamp, nonce, false, false)
+                                .expect("seal native")
+                                .to_vec();
+                        let mut post = pre.clone();
+                        post[NATIVE_COVERED_FLIP_WIRE_OFFSET] ^= 0x01;
+                        let covered =
+                            expected_covered_span_bytes(&build_native_value_bytes(nonce)).to_vec();
+                        let meta =
+                            test_publish_metadata_bytes(0x8001, NATIVE_E2E_PROFILE1_ENCODING.0);
+                        Some(MidCopySourceMutationEvidence {
+                            expected_data_id: data_id.raw,
+                            expected_sender_counter: 1,
+                            expected_covered_payload_bytes: covered,
+                            pre_mutation_frame_bytes: pre,
+                            post_mutation_frame_bytes: post.clone(),
+                            observed_receiver_frame_bytes: post,
+                            expected_flip_offset: NATIVE_COVERED_FLIP_WIRE_OFFSET,
+                            source_outer_metadata_bytes: meta.clone(),
+                            observed_outer_metadata_bytes: meta,
                         })
                     } else {
                         None
@@ -4363,6 +4779,399 @@ mod tests {
             RowStatus::Fail {
                 reason: FailReason::FalseGreenDetected {
                     fault: FaultInjectionKind::TraitPathRefusal,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn break_test_m08_key_mutation_rejects_wire_qos_mismatch_and_noncanonical_metadata() {
+        let m08 = row_by_id("M08");
+
+        // 1. Wire QoS mismatch: sender self-reports CS1, differential witness drops.
+        let mut wire_qos_drop = passing_evidence_for(&m08);
+        let km = wire_qos_drop
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::KeyMutation)
+            .unwrap()
+            .key_mutation
+            .as_mut()
+            .unwrap();
+        km.observed_wire_priority = None;
+        km.key_only_witness_delivered = 0;
+        km.key_only_witness_malformed_dropped = 1;
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(wire_qos_drop)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::KeyMutation,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("wire QoS")
+        ));
+
+        // 2. Author variant: witness reports wrong wire priority (CS2 vs decoded CS1).
+        let mut wrong_wire_prio = passing_evidence_for(&m08);
+        wrong_wire_prio
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::KeyMutation)
+            .unwrap()
+            .key_mutation
+            .as_mut()
+            .unwrap()
+            .observed_wire_priority = Some(up_core::UPriority::CS2.to_i32());
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(wrong_wire_prio)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::KeyMutation,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 3. Non-canonical published metadata with trailing unknown field bytes.
+        let mut km_extra = passing_evidence_for(&m08);
+        km_extra
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::KeyMutation)
+            .unwrap()
+            .key_mutation
+            .as_mut()
+            .unwrap()
+            .published_metadata_bytes
+            .extend_from_slice(&[0x98, 0x06, 0x01]);
+        assert!(matches!(
+            evaluate_row(m08, ProbeOutcome::Executed(km_extra)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::KeyMutation,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("non-canonical")
+        ));
+    }
+
+    #[test]
+    fn break_test_m08_unknown_metadata_rejects_duplicate_known_field_and_malformed_suffix() {
+        let m08 = row_by_id("M08");
+
+        // 1. Duplicate known TTL field #6 = 5000 (`[0x30, 0x88, 0x27]`).
+        let mut dup_ttl = passing_evidence_for(&m08);
+        let base_meta = test_publish_metadata_bytes(0x8001, PROTOBUF_E2E_PROFILE1_ENCODING.0);
+        let mut with_dup_ttl = base_meta.clone();
+        with_dup_ttl.extend_from_slice(&[0x30, 0x88, 0x27]);
+        dup_ttl
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::UnknownMetadata)
+            .unwrap()
+            .pre_fault_e2e
+            .as_mut()
+            .unwrap()
+            .outer_metadata_bytes = with_dup_ttl;
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(dup_ttl)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::UnknownMetadata,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("#6")
+        ));
+
+        // 2. Author variant: unknown field followed by duplicate known TTL field.
+        let mut mixed_suffix = passing_evidence_for(&m08);
+        let mut with_mixed = base_meta.clone();
+        with_mixed.extend_from_slice(&[0x98, 0x06, 0x01, 0x30, 0x88, 0x27]);
+        mixed_suffix
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::UnknownMetadata)
+            .unwrap()
+            .pre_fault_e2e
+            .as_mut()
+            .unwrap()
+            .outer_metadata_bytes = with_mixed;
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(mixed_suffix)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::UnknownMetadata,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 3. Author variant: valid length-delimited unknown field #100 passes.
+        let mut valid_ld = passing_evidence_for(&m08);
+        let mut with_ld = base_meta;
+        with_ld.extend_from_slice(&[0xa2, 0x06, 0x02, 0xab, 0xcd]);
+        valid_ld
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::UnknownMetadata)
+            .unwrap()
+            .pre_fault_e2e
+            .as_mut()
+            .unwrap()
+            .outer_metadata_bytes = with_ld;
+        assert!(matches!(
+            evaluate_row(m08, ProbeOutcome::Executed(valid_ld)).status,
+            RowStatus::Pass { .. }
+        ));
+    }
+
+    #[test]
+    fn break_test_m08_cancel_after_exposure_binds_frame1_wire_and_outer_metadata() {
+        let m08 = row_by_id("M08");
+
+        // 1. Frame-1 received outer metadata carries a mutated TTL (5001 vs 5000).
+        let mut ttl_mut = passing_evidence_for(&m08);
+        let topic = build_topic_uri(b"veh.tck", 0x10AB, 1, 1, 0x8001).expect("topic");
+        let uuid = uuid_v7_at_ms(1_798_851_970_000, 0x42);
+        let mutated_attrs =
+            build_publish_attributes(uuid, &topic, PROTOBUF_E2E_PROFILE1_ENCODING, 5_001)
+                .expect("attrs 5001");
+        let mutated_meta = encode_attributes_wire(&mutated_attrs).expect("encode 5001");
+        ttl_mut
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::CancelAfterExposure)
+            .unwrap()
+            .cancel_recovery
+            .as_mut()
+            .unwrap()
+            .first_frame_evidence
+            .as_mut()
+            .unwrap()
+            .last_outer_metadata_bytes = mutated_meta;
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(ttl_mut)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::CancelAfterExposure,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 2. Author variant: frame-1 received wire bytes differ from sender egress wire bytes.
+        let mut wire_mut = passing_evidence_for(&m08);
+        wire_mut
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::CancelAfterExposure)
+            .unwrap()
+            .cancel_recovery
+            .as_mut()
+            .unwrap()
+            .first_frame_evidence
+            .as_mut()
+            .unwrap()
+            .last_shm_ingress_bytes[0] ^= 0x01;
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(wire_mut)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::CancelAfterExposure,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 3. Author variant: CancelAfterExposure missing first_frame_evidence MUST FAIL.
+        let mut missing_f1 = passing_evidence_for(&m08);
+        missing_f1
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::CancelAfterExposure)
+            .unwrap()
+            .cancel_recovery
+            .as_mut()
+            .unwrap()
+            .first_frame_evidence = None;
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(missing_f1)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::CancelAfterExposure,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 4. Author variant: CancelBeforeExposure reporting unexpected frame-1 evidence MUST FAIL.
+        let mut unexpected_f1 = passing_evidence_for(&m08);
+        let pre = unexpected_f1
+            .planted_fault_checks
+            .iter()
+            .find(|c| c.fault == FaultInjectionKind::CancelBeforeExposure)
+            .unwrap()
+            .pre_fault_e2e
+            .as_ref()
+            .unwrap()
+            .clone();
+        unexpected_f1
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::CancelBeforeExposure)
+            .unwrap()
+            .cancel_recovery
+            .as_mut()
+            .unwrap()
+            .first_frame_evidence = Some(BlackChannelFrameEvidence {
+            first_shm_egress_bytes: pre.frame_bytes.clone(),
+            last_shm_ingress_bytes: pre.frame_bytes,
+            first_outer_metadata_bytes: pre.outer_metadata_bytes.clone(),
+            last_outer_metadata_bytes: pre.outer_metadata_bytes,
+        });
+        assert!(matches!(
+            evaluate_row(m08, ProbeOutcome::Executed(unexpected_f1)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::CancelBeforeExposure,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn break_test_m06_midcopy_source_mutation_rejects_precorrupted_noop_and_wrong_offset() {
+        let m06 = row_by_id("M06");
+        assert!(matches!(
+            evaluate_row(
+                m06.clone(),
+                ProbeOutcome::Executed(passing_evidence_for(&m06))
+            )
+            .status,
+            RowStatus::Pass { .. }
+        ));
+
+        // 1. Frame pre-corrupted before publish with no mid-copy mutation (mask 0x00).
+        let mut pre_noop = passing_evidence_for(&m06);
+        let mc = pre_noop
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::MidCopySourceMutation)
+            .unwrap()
+            .mid_copy_source_mutation
+            .as_mut()
+            .unwrap();
+        mc.pre_mutation_frame_bytes[NATIVE_COVERED_FLIP_WIRE_OFFSET] ^= 0x01;
+        mc.post_mutation_frame_bytes = mc.pre_mutation_frame_bytes.clone();
+        mc.observed_receiver_frame_bytes = mc.post_mutation_frame_bytes.clone();
+        assert!(matches!(
+            evaluate_row(m06.clone(), ProbeOutcome::Executed(pre_noop)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::MidCopySourceMutation,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("verify_spans")
+        ));
+
+        // 2. Valid pre-mutation frame with no mid-copy bit flip (0-bit diff).
+        let mut noop = passing_evidence_for(&m06);
+        let mc = noop
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::MidCopySourceMutation)
+            .unwrap()
+            .mid_copy_source_mutation
+            .as_mut()
+            .unwrap();
+        mc.post_mutation_frame_bytes = mc.pre_mutation_frame_bytes.clone();
+        mc.observed_receiver_frame_bytes = mc.post_mutation_frame_bytes.clone();
+        assert!(matches!(
+            evaluate_row(m06.clone(), ProbeOutcome::Executed(noop)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::MidCopySourceMutation,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("exact 1-bit XOR")
+        ));
+
+        // 3. Author variant: pre-corrupted CRC BEFORE publish + 1-bit covered flip during mid-copy.
+        let mut pre_crc = passing_evidence_for(&m06);
+        let mc = pre_crc
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::MidCopySourceMutation)
+            .unwrap()
+            .mid_copy_source_mutation
+            .as_mut()
+            .unwrap();
+        mc.pre_mutation_frame_bytes[FrameKind::Topic.crc_offset()] ^= 0x01;
+        mc.post_mutation_frame_bytes[FrameKind::Topic.crc_offset()] ^= 0x01;
+        mc.observed_receiver_frame_bytes = mc.post_mutation_frame_bytes.clone();
+        assert!(matches!(
+            evaluate_row(m06.clone(), ProbeOutcome::Executed(pre_crc)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::MidCopySourceMutation,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("verify_spans")
+        ));
+
+        // 4. Author variant: mid-copy flips an interior padding byte instead of covered offset.
+        let mut pad_flip = passing_evidence_for(&m06);
+        let mc = pad_flip
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::MidCopySourceMutation)
+            .unwrap()
+            .mid_copy_source_mutation
+            .as_mut()
+            .unwrap();
+        mc.post_mutation_frame_bytes = mc.pre_mutation_frame_bytes.clone();
+        mc.post_mutation_frame_bytes[FrameKind::Topic.header_size() + NATIVE_PADDING_OFFSET_A] ^=
+            0x01;
+        mc.observed_receiver_frame_bytes = mc.post_mutation_frame_bytes.clone();
+        assert!(matches!(
+            evaluate_row(m06.clone(), ProbeOutcome::Executed(pad_flip)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::MidCopySourceMutation,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 5. Author variant: missing mid_copy_source_mutation evidence MUST FAIL.
+        let mut missing_mc = passing_evidence_for(&m06);
+        missing_mc
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::MidCopySourceMutation)
+            .unwrap()
+            .mid_copy_source_mutation = None;
+        assert!(matches!(
+            evaluate_row(m06, ProbeOutcome::Executed(missing_mc)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::MidCopySourceMutation,
                     ..
                 },
                 ..

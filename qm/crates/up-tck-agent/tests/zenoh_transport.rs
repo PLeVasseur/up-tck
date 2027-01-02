@@ -20,7 +20,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use up_core::{UMessageType, UUri};
+use up_core::{EncodingId, UMessageType, UUri};
 use up_tck_agent::json::{JsonValue, parse_json, to_json_string};
 use up_tck_agent::protocol::{AgentSession, UCode};
 use up_tck_agent::zenoh_backend::ZenohBackend;
@@ -163,6 +163,12 @@ fn two_endpoint_zenoh_register_send_receive_unregister_stops_delivery() {
         .recv_message_timeout(Duration::from_secs(5))
         .expect("receiver must receive message 1 while registered");
     assert_eq!(received.attributes.source(), &topic_uri);
+    assert_eq!(received.attributes.encoding(), Some(EncodingId(7)));
+    assert_eq!(
+        received.onreceive_data["attributes"]["encoding"],
+        json!(7),
+        "UPAYLOAD_FORMAT_TEXT must arrive on the wire as encoding 7"
+    );
     assert_eq!(
         received.payload.as_deref(),
         Some(b"hello-before-unregister".as_slice())
@@ -895,4 +901,222 @@ fn two_process_zenoh_agent_binaries_exchange_send_and_onreceive_then_stop_after_
 
     assert!(rx_child.wait().expect("wait rx").success());
     assert!(tx_child.wait().expect("wait tx").success());
+}
+
+#[test]
+fn all_published_payload_format_names_roundtrip_and_unknown_rejected_before_publish() {
+    let mut rx = AgentSession::new("rust_rx_fmt", ZenohBackend::new());
+    let mut tx = AgentSession::new("rust_tx_fmt", ZenohBackend::new());
+
+    let init_rx = rx.handle_message(&json!({
+        "action": "initialize_transport",
+        "data": {
+            "authority_name": "tck.fmt.rx",
+            "listen_endpoints": ["tcp/127.0.0.1:0"]
+        },
+        "test_id": "fmt-rx-init"
+    }));
+    assert_eq!(resp_code(&init_rx), UCode::Ok.number(), "{init_rx}");
+    let locator = rx.backend().listening_locators().expect("locators")[0].clone();
+
+    let init_tx = tx.handle_message(&json!({
+        "action": "initialize_transport",
+        "data": {
+            "authority_name": "tck.fmt.tx",
+            "connect_endpoints": [locator]
+        },
+        "test_id": "fmt-tx-init"
+    }));
+    assert_eq!(resp_code(&init_tx), UCode::Ok.number(), "{init_tx}");
+
+    let topic = "//tck.fmt.tx/2/1/1/8001";
+    let reg = rx.handle_message(&json!({
+        "action": "registerlistener",
+        "data": {"source": topic},
+        "test_id": "fmt-reg"
+    }));
+    assert_eq!(resp_code(&reg), UCode::Ok.number(), "{reg}");
+
+    let topic_uri = UUri::parse(topic.as_bytes()).expect("topic uri");
+    assert!(
+        tx.backend()
+            .wait_for_matching_subscriber(
+                UMessageType::Publish,
+                &topic_uri,
+                None,
+                Duration::from_secs(5),
+            )
+            .expect("wait match")
+    );
+
+    let published_formats = [
+        ("UPAYLOAD_FORMAT_UNSPECIFIED", 0_u16),
+        ("UPAYLOAD_FORMAT_PROTOBUF_WRAPPED_IN_ANY", 1),
+        ("UPAYLOAD_FORMAT_PROTOBUF", 2),
+        ("UPAYLOAD_FORMAT_JSON", 3),
+        ("UPAYLOAD_FORMAT_SOMEIP", 4),
+        ("UPAYLOAD_FORMAT_SOMEIP_TLV", 5),
+        ("UPAYLOAD_FORMAT_RAW", 6),
+        ("UPAYLOAD_FORMAT_TEXT", 7),
+        ("UPAYLOAD_FORMAT_SHM", 8),
+    ];
+
+    for (name, expected_encoding) in published_formats {
+        let send_resp = tx.handle_message(&json!({
+            "action": "send",
+            "data": {
+                "attributes": {
+                    "type": "UMESSAGE_TYPE_PUBLISH",
+                    "source": topic,
+                    "priority": "UPRIORITY_CS1",
+                    "payload_format": name
+                },
+                "payload": format!("BYTES:probe-{expected_encoding}")
+            },
+            "test_id": format!("fmt-send-{expected_encoding}")
+        }));
+        assert_eq!(
+            resp_code(&send_resp),
+            UCode::Ok.number(),
+            "{name}: {send_resp}"
+        );
+
+        let received = rx
+            .backend()
+            .recv_message_timeout(Duration::from_secs(3))
+            .unwrap_or_else(|| panic!("expected delivery for {name}"));
+        assert_eq!(
+            received.attributes.encoding(),
+            Some(EncodingId(expected_encoding)),
+            "decoded attributes encoding mismatch for {name}"
+        );
+        assert_eq!(
+            received.onreceive_data["attributes"]["encoding"],
+            json!(expected_encoding),
+            "onreceive JSON encoding integer mismatch for {name}"
+        );
+    }
+
+    for unknown in ["UPAYLOAD_FORMAT_BOGUS", "UPAYLOAD_FORMAT_CBOR", "TEXT"] {
+        let bad_resp = tx.handle_message(&json!({
+            "action": "send",
+            "data": {
+                "attributes": {
+                    "type": "UMESSAGE_TYPE_PUBLISH",
+                    "source": topic,
+                    "priority": "UPRIORITY_CS1",
+                    "payload_format": unknown
+                },
+                "payload": "BYTES:must-not-publish"
+            },
+            "test_id": format!("fmt-bad-{unknown}")
+        }));
+        assert_eq!(
+            resp_code(&bad_resp),
+            UCode::InvalidArgument.number(),
+            "unknown format '{unknown}' must be rejected before publish: {bad_resp}"
+        );
+    }
+    assert!(
+        rx.backend()
+            .recv_message_timeout(Duration::from_millis(250))
+            .is_none(),
+        "unknown payload_format names must never publish onto Zenoh"
+    );
+}
+
+#[test]
+fn independent_zenoh_backends_mint_distinct_message_ids_when_omitted() {
+    let mut rx = AgentSession::new("rust_rx_ids", ZenohBackend::new());
+    let mut tx_a = AgentSession::new("rust_tx_alice", ZenohBackend::new());
+    let mut tx_b = AgentSession::new("rust_tx_bob", ZenohBackend::new());
+
+    let init_rx = rx.handle_message(&json!({
+        "action": "initialize_transport",
+        "data": {
+            "authority_name": "tck.ids.rx",
+            "listen_endpoints": ["tcp/127.0.0.1:0"]
+        },
+        "test_id": "ids-rx-init"
+    }));
+    assert_eq!(resp_code(&init_rx), UCode::Ok.number(), "{init_rx}");
+    let locator = rx.backend().listening_locators().expect("locators")[0].clone();
+
+    let topic_a = "//tck.ids.alice/2/1/1/8001";
+    let topic_b = "//tck.ids.bob/2/1/1/8001";
+    for (label, topic) in [("reg-a", topic_a), ("reg-b", topic_b)] {
+        let reg = rx.handle_message(&json!({
+            "action": "registerlistener",
+            "data": {"source": topic},
+            "test_id": label
+        }));
+        assert_eq!(resp_code(&reg), UCode::Ok.number(), "{reg}");
+    }
+    for (tx, auth, label) in [
+        (&mut tx_a, "tck.ids.alice", "tx-a-init"),
+        (&mut tx_b, "tck.ids.bob", "tx-b-init"),
+    ] {
+        let init = tx.handle_message(&json!({
+            "action": "initialize_transport",
+            "data": {
+                "authority_name": auth,
+                "connect_endpoints": [locator.clone()]
+            },
+            "test_id": label
+        }));
+        assert_eq!(resp_code(&init), UCode::Ok.number(), "{init}");
+    }
+    for (tx, topic) in [(&tx_a, topic_a), (&tx_b, topic_b)] {
+        let uri = UUri::parse(topic.as_bytes()).expect("topic uri");
+        assert!(
+            tx.backend()
+                .wait_for_matching_subscriber(
+                    UMessageType::Publish,
+                    &uri,
+                    None,
+                    Duration::from_secs(5),
+                )
+                .expect("wait match")
+        );
+    }
+
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for pair in 0..8 {
+        for (tx, topic, tag) in [
+            (&mut tx_a, topic_a, format!("a-{pair}")),
+            (&mut tx_b, topic_b, format!("b-{pair}")),
+        ] {
+            let st = tx.handle_message(&json!({
+                "action": "send",
+                "data": {
+                    "attributes": {
+                        "type": 1,
+                        "source": topic,
+                        "encoding": 6
+                    },
+                    "payload": "BYTES:sample"
+                },
+                "test_id": tag
+            }));
+            assert_eq!(resp_code(&st), UCode::Ok.number(), "{st}");
+        }
+        let first = rx
+            .backend()
+            .recv_message_timeout(Duration::from_secs(3))
+            .expect("receive pair item 1");
+        let second = rx
+            .backend()
+            .recv_message_timeout(Duration::from_secs(3))
+            .expect("receive pair item 2");
+        assert!(first.attributes.id().is_uprotocol());
+        assert!(second.attributes.id().is_uprotocol());
+        assert_ne!(
+            first.attributes.id(),
+            second.attributes.id(),
+            "paired sends at pair {pair} collided"
+        );
+        assert!(seen_ids.insert((first.attributes.id().msb(), first.attributes.id().lsb())));
+        assert!(seen_ids.insert((second.attributes.id().msb(), second.attributes.id().lsb())));
+    }
+    assert_eq!(seen_ids.len(), 16);
 }

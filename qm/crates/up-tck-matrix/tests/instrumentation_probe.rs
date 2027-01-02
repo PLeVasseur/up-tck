@@ -185,6 +185,7 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                     key_mutation: None,
                     bit_flip: None,
                     pre_fault_e2e: None,
+                    mid_copy_source_mutation: None,
                     detail: "abort scrubbed".to_owned(),
                 },
                 FaultCheckEvidence {
@@ -200,6 +201,7 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                     key_mutation: None,
                     bit_flip: None,
                     pre_fault_e2e: None,
+                    mid_copy_source_mutation: None,
                     detail: "bitflip refused".to_owned(),
                 },
                 FaultCheckEvidence {
@@ -224,6 +226,7 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                     key_mutation: None,
                     bit_flip: None,
                     pre_fault_e2e: None,
+                    mid_copy_source_mutation: None,
                     detail: "trait refused".to_owned(),
                 },
             ],

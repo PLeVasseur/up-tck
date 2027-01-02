@@ -16,21 +16,24 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::fs::File;
 use std::future::Future;
+use std::io::Read;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use up_core::{
     AuthorityName, EncodingId, EntityId, UAttributesRef, UCode as CoreUCode, UMessageType,
     UPriority, UStatusCode, UUID, UUri,
 };
+use up_rust::platform::{EntropySource, SystemWallClock};
 use up_rust::{
     AttributesCodec, AuthToken, BoxFuture, CommitError, Exposure, ListenerGuard, LocalAuthority,
     MessageFilter, SendFuture, UAttributes, UListener, UMessage, UStatus, UTransport,
+    UuidGenerator,
 };
 use up_transport_zenoh::{ZenohTransport, ZenohTransportConfig};
 use up_wire_protobuf::ProtobufAttributesCodec;
@@ -47,7 +50,51 @@ pub const DEFAULT_OP_TIMEOUT: Duration = Duration::from_secs(5);
 /// newest messages fail-closed to bound memory.
 const MAX_INBOUND_QUEUE: usize = 256;
 
-static NEXT_UUID_NONCE: AtomicU64 = AtomicU64::new(1);
+#[derive(Debug)]
+struct OsEntropySource {
+    urandom: Mutex<Option<File>>,
+}
+
+impl OsEntropySource {
+    fn new() -> Self {
+        Self {
+            urandom: Mutex::new(None),
+        }
+    }
+}
+
+impl EntropySource for OsEntropySource {
+    fn fill_u64(&self) -> Result<u64, UStatus> {
+        let mut guard = self
+            .urandom
+            .lock()
+            .map_err(|_| UStatus::fail(CoreUCode::Internal, "OS entropy source mutex poisoned"))?;
+        let file = match guard.as_mut() {
+            Some(file) => file,
+            None => {
+                let opened = File::open("/dev/urandom").map_err(|err| {
+                    UStatus::fail(
+                        CoreUCode::Unavailable,
+                        format!("failed opening /dev/urandom for UUIDv7 entropy: {err}"),
+                    )
+                })?;
+                guard.insert(opened)
+            }
+        };
+        let mut buf = [0_u8; 8];
+        file.read_exact(&mut buf).map_err(|err| {
+            UStatus::fail(
+                CoreUCode::Unavailable,
+                format!("failed reading 8 entropy bytes from /dev/urandom: {err}"),
+            )
+        })?;
+        Ok(u64::from_be_bytes(buf))
+    }
+}
+
+fn new_agent_uuid_generator() -> UuidGenerator {
+    UuidGenerator::with_providers(Arc::new(SystemWallClock), Arc::new(OsEntropySource::new()))
+}
 
 struct ThreadWaker(Thread);
 
@@ -167,30 +214,6 @@ fn map_commit_error(err: &CommitError) -> Status {
             ),
         ),
     }
-}
-
-fn fresh_uuid_v7() -> Result<UUID, Status> {
-    let millis_u128 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| {
-            Status::error(
-                UCode::Internal,
-                "system wall clock is before Unix epoch; cannot mint UUIDv7",
-            )
-        })?
-        .as_millis();
-    let millis = u64::try_from(millis_u128).map_err(|_| {
-        Status::error(
-            UCode::Internal,
-            "system wall clock milliseconds exceed u64 range",
-        )
-    })?;
-    let nonce = NEXT_UUID_NONCE.fetch_add(1, Ordering::Relaxed);
-    let masked_ms = millis & 0x0000_FFFF_FFFF_FFFF;
-    let rand_a = (nonce >> 48) & 0x0FFF;
-    let msb = (masked_ms << 16) | 0x7000 | rand_a;
-    let lsb = 0x8000_0000_0000_0000 | (nonce & 0x3FFF_FFFF_FFFF_FFFF);
-    Ok(UUID::from_words(msb, lsb))
 }
 
 fn parse_u64_flexible(val: &JsonValue, field: &str) -> Result<u64, Status> {
@@ -449,13 +472,15 @@ fn parse_priority(val: &JsonValue) -> Result<i32, Status> {
 fn parse_encoding(val: &JsonValue) -> Result<EncodingId, Status> {
     if let Some(s) = val.as_str() {
         return match s {
+            "UPAYLOAD_FORMAT_UNSPECIFIED" => Ok(EncodingId(0)),
             "UPAYLOAD_FORMAT_PROTOBUF_WRAPPED_IN_ANY" => Ok(EncodingId(1)),
             "UPAYLOAD_FORMAT_PROTOBUF" => Ok(EncodingId(2)),
             "UPAYLOAD_FORMAT_JSON" => Ok(EncodingId(3)),
             "UPAYLOAD_FORMAT_SOMEIP" => Ok(EncodingId(4)),
-            "UPAYLOAD_FORMAT_TEXT" => Ok(EncodingId(5)),
+            "UPAYLOAD_FORMAT_SOMEIP_TLV" => Ok(EncodingId(5)),
             "UPAYLOAD_FORMAT_RAW" => Ok(EncodingId(6)),
-            "UPAYLOAD_FORMAT_SHM" => Ok(EncodingId(7)),
+            "UPAYLOAD_FORMAT_TEXT" => Ok(EncodingId(7)),
+            "UPAYLOAD_FORMAT_SHM" => Ok(EncodingId(8)),
             other => Err(Status::error(
                 UCode::InvalidArgument,
                 format!("unsupported payload_format/encoding '{other}'"),
@@ -760,7 +785,11 @@ fn parse_listener_filter(data: &JsonValue) -> Result<(UUri, Option<UUri>), Statu
     }
 }
 
-fn parse_send_message(data: &JsonValue, payload: Option<&JsonValue>) -> Result<UMessage, Status> {
+fn parse_send_message(
+    data: &JsonValue,
+    payload: Option<&JsonValue>,
+    uuid_generator: &UuidGenerator,
+) -> Result<UMessage, Status> {
     let Some(root) = data.as_object() else {
         return Err(Status::error(
             UCode::InvalidArgument,
@@ -810,7 +839,9 @@ fn parse_send_message(data: &JsonValue, payload: Option<&JsonValue>) -> Result<U
             .ok_or_else(|| Status::error(UCode::InvalidArgument, "attributes missing 'type'"))?,
     )?;
     let id = match attrs_obj.get("id") {
-        None | Some(JsonValue::Null) => fresh_uuid_v7()?,
+        None | Some(JsonValue::Null) => {
+            uuid_generator.generate().map_err(|err| map_ustatus(&err))?
+        }
         Some(v) => parse_uuid_value(v)?,
     };
     let source =
@@ -1254,6 +1285,7 @@ pub struct ZenohBackend {
     next_handle: u64,
     registrations: BTreeMap<NormalizedFilterKey, ActiveRegistration>,
     mailbox: Arc<InboundMailbox>,
+    uuid_generator: Box<UuidGenerator>,
     op_timeout: Duration,
 }
 
@@ -1286,6 +1318,7 @@ impl ZenohBackend {
             next_handle: 1,
             registrations: BTreeMap::new(),
             mailbox: Arc::new(InboundMailbox::new()),
+            uuid_generator: Box::new(new_agent_uuid_generator()),
             op_timeout: DEFAULT_OP_TIMEOUT,
         }
     }
@@ -1452,7 +1485,7 @@ impl TransportBackend for ZenohBackend {
                 "Zenoh transport is not initialized; call initialize_transport first",
             );
         };
-        let message = match parse_send_message(data, payload) {
+        let message = match parse_send_message(data, payload, &self.uuid_generator) {
             Ok(msg) => msg,
             Err(status) => return status,
         };
@@ -1715,8 +1748,9 @@ mod tests {
                 .expect("wait match")
         );
 
+        let uuid_gen = new_agent_uuid_generator();
         let make_msg = |body: &[u8]| {
-            let attrs = UAttributes::publish(fresh_uuid_v7().expect("uuid"), filter_a.clone())
+            let attrs = UAttributes::publish(uuid_gen.generate().expect("uuid"), filter_a.clone())
                 .expect("attrs")
                 .with_priority(UPriority::CS1)
                 .with_encoding(EncodingId(6));
@@ -1876,6 +1910,98 @@ mod tests {
         assert!(
             rereg.is_ok(),
             "re-register after reconciled teardown must succeed: {rereg:?}"
+        );
+    }
+
+    #[test]
+    fn parse_encoding_maps_all_published_payload_formats_and_rejects_unknown() {
+        let published = [
+            ("UPAYLOAD_FORMAT_UNSPECIFIED", 0_u16),
+            ("UPAYLOAD_FORMAT_PROTOBUF_WRAPPED_IN_ANY", 1),
+            ("UPAYLOAD_FORMAT_PROTOBUF", 2),
+            ("UPAYLOAD_FORMAT_JSON", 3),
+            ("UPAYLOAD_FORMAT_SOMEIP", 4),
+            ("UPAYLOAD_FORMAT_SOMEIP_TLV", 5),
+            ("UPAYLOAD_FORMAT_RAW", 6),
+            ("UPAYLOAD_FORMAT_TEXT", 7),
+            ("UPAYLOAD_FORMAT_SHM", 8),
+        ];
+        for (name, expected) in published {
+            assert_eq!(
+                parse_encoding(&json!(name)),
+                Ok(EncodingId(expected)),
+                "published format '{name}' must map to {expected}"
+            );
+        }
+        for unknown in [
+            "UPAYLOAD_FORMAT_UNKNOWN",
+            "UPAYLOAD_FORMAT_CBOR",
+            "TEXT",
+            "RAW",
+            "UNSPECIFIED",
+            "",
+        ] {
+            let err = parse_encoding(&json!(unknown)).expect_err("unknown format must fail");
+            assert_eq!(err.code, UCode::InvalidArgument, "for '{unknown}': {err:?}");
+        }
+    }
+
+    #[test]
+    fn independent_uuid_generators_at_same_millisecond_and_ordinal_produce_distinct_ids() {
+        struct FixedClock(Mutex<Option<u64>>);
+        impl up_rust::platform::WallClock for FixedClock {
+            fn now_ms(&self) -> Option<u64> {
+                *self.0.lock().ok()?
+            }
+        }
+
+        const FIXED_MS: u64 = 1_798_851_970_000;
+        const RAND_B_MASK: u64 = (1_u64 << 62) - 1;
+
+        let clock_a = Arc::new(FixedClock(Mutex::new(Some(FIXED_MS))));
+        let clock_b = Arc::new(FixedClock(Mutex::new(Some(FIXED_MS))));
+        let gen_a =
+            UuidGenerator::with_providers(clock_a.clone(), Arc::new(OsEntropySource::new()));
+        let gen_b = UuidGenerator::with_providers(clock_b, Arc::new(OsEntropySource::new()));
+
+        for ordinal in 0_u64..16 {
+            let id_a = gen_a.generate().expect("gen_a uuid");
+            let id_b = gen_b.generate().expect("gen_b uuid");
+            assert!(id_a.is_uprotocol());
+            assert!(id_b.is_uprotocol());
+            assert_eq!(id_a.timestamp_ms(), FIXED_MS);
+            assert_eq!(id_b.timestamp_ms(), FIXED_MS);
+            assert_eq!(id_a.msb() & 0x0FFF, ordinal);
+            assert_eq!(id_b.msb() & 0x0FFF, ordinal);
+            assert_ne!(
+                id_a, id_b,
+                "independent generators at same ms and ordinal {ordinal} must not collide"
+            );
+            assert_ne!(
+                id_a.lsb() & RAND_B_MASK,
+                id_b.lsb() & RAND_B_MASK,
+                "rand_b entropy must differ across independent generators at ordinal {ordinal}"
+            );
+        }
+
+        // Fallible clock: missing clock and rollback both fail closed without minting an ID.
+        *clock_a.0.lock().expect("lock") = None;
+        let missing_err = gen_a
+            .generate()
+            .expect_err("unavailable clock must fail closed");
+        assert_eq!(
+            map_ustatus(&missing_err).code,
+            UCode::FailedPrecondition,
+            "{missing_err:?}"
+        );
+        *clock_a.0.lock().expect("lock") = Some(FIXED_MS - 1);
+        let rollback_err = gen_a
+            .generate()
+            .expect_err("clock rollback must fail closed");
+        assert_eq!(
+            map_ustatus(&rollback_err).code,
+            UCode::FailedPrecondition,
+            "{rollback_err:?}"
         );
     }
 }
