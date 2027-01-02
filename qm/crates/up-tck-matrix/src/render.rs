@@ -1,24 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Markdown and deterministic `serde_json` renderers for the capability board
-//! and standalone `LOCAL_IPC_ONLY` live `up-streamer` smoke receipts.
+//! Markdown and deterministic `serde_json` renderers for the capability board.
 //!
 //! All compatibility and verification totals are computed dynamically from
-//! evaluated row results, `planned_tools` are rendered separately from
-//! `executed_tools` and `unrun_planned_tools`, copy counts are explicitly
-//! labelled as probe-declared, and volatile IPC smoke runtime diagnostics
-//! (PIDs, host paths, stderr text) are separated into `ipc_smoke_runtime` so
-//! canonical JSON remains deterministic across runs.
+//! evaluated row results, and `planned_tools` are rendered separately from
+//! `executed_tools` and `unrun_planned_tools`.
 
 use std::fmt::Write as _;
 
 use serde::Serialize;
 
 use crate::evaluator::CapabilityBoard;
-use crate::ipc_smoke::IpcSmokeReport;
 use crate::model::{
-    BoardSummary, CopyExpectation, MatrixRowResult, RowStatus, STANDING_DISCLOSURE_ITEMS,
-    STANDING_DISCLOSURES, VerificationStatus,
+    CopyExpectation, MatrixRowResult, RowStatus, STANDING_DISCLOSURE_ITEMS, STANDING_DISCLOSURES,
+    VerificationStatus,
 };
 use crate::scenario::ScenarioConfig;
 
@@ -68,50 +63,10 @@ struct RowJson<'a> {
 }
 
 #[derive(Serialize)]
-struct IpcSmokeJson<'a> {
-    status: &'static str,
-    scope: &'a str,
-    streamer_bin_sha256: &'a str,
-    tck_revision: &'a str,
-    streamer_revision: &'a str,
-    disallowed_egress_bytes: usize,
-    delivered_frames: usize,
-    wire_bytes: usize,
-    metadata_bytes: usize,
-    payload_bytes: usize,
-    byte_equal: bool,
-    telemetry_forwarded: u64,
-    telemetry_refused: u64,
-    planted_bug_silent_drop_error: &'a str,
-    planted_bug_echo_leak_error: &'a str,
-}
-
-#[derive(Serialize)]
-struct IpcSmokeRuntimeJson<'a> {
-    streamer_bin: String,
-    tck_pid: u32,
-    streamer_pid: u32,
-    planted_bug_silent_drop_child_pid: u32,
-    planted_bug_echo_leak_child_pid: u32,
-    streamer_stderr: &'a str,
-}
-
-#[derive(Serialize)]
 struct BoardJson<'a> {
     standing_disclosures: &'static [&'static str; 5],
     summary: SummaryJson,
     rows: Vec<RowJson<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ipc_smoke: Option<IpcSmokeJson<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ipc_smoke_runtime: Option<IpcSmokeRuntimeJson<'a>>,
-}
-
-#[derive(Serialize)]
-struct IpcSmokeOnlyJson<'a> {
-    standing_disclosures: &'static [&'static str; 5],
-    ipc_smoke: IpcSmokeJson<'a>,
-    ipc_smoke_runtime: IpcSmokeRuntimeJson<'a>,
 }
 
 #[derive(Serialize)]
@@ -137,29 +92,6 @@ impl CapabilityBoard {
         match format {
             BoardFormat::Markdown => self.render_markdown(),
             BoardFormat::Json => self.render_json(),
-        }
-    }
-
-    /// Renders the capability board optionally accompanied by a separate
-    /// `LOCAL_IPC_ONLY` live streamer IPC smoke section. `M01..M16` totals are
-    /// computed dynamically from `self.summary()` and remain unaffected by `ipc_smoke`.
-    #[must_use]
-    pub fn render_with_ipc_smoke(
-        &self,
-        format: BoardFormat,
-        ipc_smoke: Option<&IpcSmokeReport>,
-    ) -> String {
-        match (format, ipc_smoke) {
-            (BoardFormat::Markdown, None) => self.render_markdown(),
-            (BoardFormat::Json, None) => self.render_json(),
-            (BoardFormat::Markdown, Some(report)) => {
-                let summary = self.summary();
-                let mut out = self.render_markdown();
-                out.push('\n');
-                write_ipc_smoke_markdown_section(&mut out, report, Some(summary));
-                out
-            }
-            (BoardFormat::Json, Some(report)) => self.render_json_with_ipc_smoke(Some(report)),
         }
     }
 
@@ -200,10 +132,6 @@ impl CapabilityBoard {
     /// Renders a deterministic RFC 8259 JSON capability board via `serde_json`.
     #[must_use]
     pub fn render_json(&self) -> String {
-        self.render_json_with_ipc_smoke(None)
-    }
-
-    fn render_json_with_ipc_smoke(&self, ipc_smoke: Option<&IpcSmokeReport>) -> String {
         let summary = self.summary();
         let payload = BoardJson {
             standing_disclosures: &STANDING_DISCLOSURE_ITEMS,
@@ -217,8 +145,6 @@ impl CapabilityBoard {
                 verification_not_run: summary.verification_not_run,
             },
             rows: self.rows.iter().map(row_to_json).collect(),
-            ipc_smoke: ipc_smoke.map(ipc_smoke_to_json),
-            ipc_smoke_runtime: ipc_smoke.map(ipc_smoke_runtime_to_json),
         };
         let mut rendered =
             serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned());
@@ -311,145 +237,6 @@ fn write_markdown_row(out: &mut String, row: &MatrixRowResult) {
         escape_md_cell(&verification),
         escape_md_cell(&detail),
     );
-}
-
-/// Renders a standalone `LOCAL_IPC_ONLY` live streamer IPC smoke report
-/// (when `--ipc-smoke` is run without `--board`).
-#[must_use]
-pub fn render_ipc_smoke_only(report: &IpcSmokeReport, format: BoardFormat) -> String {
-    match format {
-        BoardFormat::Markdown => {
-            let mut out = String::new();
-            let _ = writeln!(out, "> {STANDING_DISCLOSURES}");
-            let _ = writeln!(out);
-            write_ipc_smoke_markdown_section(&mut out, report, None);
-            out
-        }
-        BoardFormat::Json => {
-            let payload = IpcSmokeOnlyJson {
-                standing_disclosures: &STANDING_DISCLOSURE_ITEMS,
-                ipc_smoke: ipc_smoke_to_json(report),
-                ipc_smoke_runtime: ipc_smoke_runtime_to_json(report),
-            };
-            let mut rendered =
-                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned());
-            rendered.push('\n');
-            rendered
-        }
-    }
-}
-
-fn write_ipc_smoke_markdown_section(
-    out: &mut String,
-    report: &IpcSmokeReport,
-    summary: Option<BoardSummary>,
-) {
-    let _ = writeln!(out, "## Live Streamer IPC Smoke ({})", report.scope);
-    let _ = writeln!(out);
-    match summary {
-        Some(s) => {
-            let _ = writeln!(
-                out,
-                "Scope: `{}` (local Unix domain socket opaque frame forwarding; zero safety, zero-copy, or SHM claim; evaluated `M01..M16` matrix totals: Compatibility `{}/{} PASS`, `{} FAIL`, `{} NOT_RUN`; Verification `{}/{} COMPLETE`, `{} PARTIAL`, `{} NOT_RUN`).",
-                report.scope,
-                s.pass,
-                s.total,
-                s.fail,
-                s.not_run,
-                s.verification_complete,
-                s.total,
-                s.verification_partial,
-                s.verification_not_run,
-            );
-        }
-        None => {
-            let _ = writeln!(
-                out,
-                "Scope: `{}` (local Unix domain socket opaque frame forwarding; zero safety, zero-copy, or SHM claim; standalone smoke run without evaluating `M01..M16`).",
-                report.scope
-            );
-        }
-    }
-    let _ = writeln!(out);
-    let _ = writeln!(out, "- `IPC_SMOKE`: `PASS`");
-    let _ = writeln!(
-        out,
-        "- Harness (`up-tck`) PID / rev: `{}` / `{}`",
-        report.tck_pid, report.tck_revision
-    );
-    let _ = writeln!(
-        out,
-        "- Child (`up-streamer`) PID / inferred rev: `{}` / `{}`",
-        report.streamer_pid, report.streamer_revision
-    );
-    let _ = writeln!(
-        out,
-        "- Streamer binary: `{}` (sha256=`{}`)",
-        report.streamer_bin.display(),
-        report.streamer_bin_sha256
-    );
-    let _ = writeln!(
-        out,
-        "- Disallowed-encoding probe: `{}` egress bytes observed (child refusal telemetry: `forwarded={}`, `refused={}`)",
-        report.disallowed_egress_bytes, report.telemetry.forwarded, report.telemetry.refused
-    );
-    let _ = writeln!(
-        out,
-        "- Valid opaque frame delivery: `{}` frame received, `wire_bytes={}`, `metadata_bytes={}`, `payload_bytes={}`, `byte_equal={}`",
-        report.delivered_frames,
-        report.wire_bytes,
-        report.metadata_bytes,
-        report.payload_bytes,
-        report.byte_equal
-    );
-    let _ = writeln!(
-        out,
-        "- Planted-bug break-test (spawned silent-drop child pid=`{}`): `FAILED_RED_AS_EXPECTED` (`{}`)",
-        report.planted_bug.silent_drop_child_pid, report.planted_bug.silent_drop_error
-    );
-    let _ = writeln!(
-        out,
-        "- Planted-bug break-test (spawned echo-leak child pid=`{}`): `FAILED_RED_AS_EXPECTED` (`{}`)",
-        report.planted_bug.echo_leak_child_pid, report.planted_bug.echo_leak_error
-    );
-    if !report.streamer_stderr.is_empty() {
-        let _ = writeln!(
-            out,
-            "- Child stderr telemetry: `{}`",
-            report.streamer_stderr.replace('\n', " | ")
-        );
-    }
-}
-
-fn ipc_smoke_to_json(report: &IpcSmokeReport) -> IpcSmokeJson<'_> {
-    IpcSmokeJson {
-        status: "PASS",
-        scope: report.scope,
-        streamer_bin_sha256: &report.streamer_bin_sha256,
-        tck_revision: &report.tck_revision,
-        streamer_revision: &report.streamer_revision,
-        disallowed_egress_bytes: report.disallowed_egress_bytes,
-        delivered_frames: report.delivered_frames,
-        wire_bytes: report.wire_bytes,
-        metadata_bytes: report.metadata_bytes,
-        payload_bytes: report.payload_bytes,
-        byte_equal: report.byte_equal,
-        telemetry_forwarded: report.telemetry.forwarded,
-        telemetry_refused: report.telemetry.refused,
-        planted_bug_silent_drop_error: &report.planted_bug.silent_drop_error,
-        planted_bug_echo_leak_error: &report.planted_bug.echo_leak_error,
-    }
-}
-
-fn ipc_smoke_runtime_to_json(report: &IpcSmokeReport) -> IpcSmokeRuntimeJson<'_> {
-    IpcSmokeRuntimeJson {
-        streamer_bin: report.streamer_bin.display().to_string(),
-        tck_pid: report.tck_pid,
-        streamer_pid: report.streamer_pid,
-        planted_bug_silent_drop_child_pid: report.planted_bug.silent_drop_child_pid,
-        planted_bug_echo_leak_child_pid: report.planted_bug.echo_leak_child_pid,
-        streamer_stderr: &report.streamer_stderr,
-    }
 }
 
 fn verification_cell(row: &MatrixRowResult) -> String {
@@ -550,49 +337,11 @@ fn escape_md_cell(raw: &str) -> String {
 mod tests {
     use super::*;
     use crate::evaluator::{ProbeAdapter, UnwiredAdapter};
-    use crate::ipc_smoke::{IPC_SMOKE_SCOPE, PlantedBugReceipt, StreamerTelemetry};
     use crate::model::{
         AbortScrubEvidence, DeliveryObservation, FaultCheckEvidence, FaultInjectionKind,
         HopCopyCount, MatrixRowSpec, ProbeEvidence, ProbeOutcome, SubcaseKind, SubcaseObservation,
         VerificationTool,
     };
-    use std::path::PathBuf;
-
-    fn sample_ipc_report(
-        bin: &str,
-        tck_pid: u32,
-        streamer_pid: u32,
-        silent_pid: u32,
-        echo_pid: u32,
-        stderr: &str,
-    ) -> IpcSmokeReport {
-        IpcSmokeReport {
-            scope: IPC_SMOKE_SCOPE,
-            streamer_bin: PathBuf::from(bin),
-            streamer_bin_sha256: "0".repeat(64),
-            tck_pid,
-            streamer_pid,
-            tck_revision: "abc1234".to_owned(),
-            streamer_revision: "def5678".to_owned(),
-            disallowed_egress_bytes: 0,
-            delivered_frames: 1,
-            wire_bytes: 96,
-            metadata_bytes: 16,
-            payload_bytes: 48,
-            byte_equal: true,
-            telemetry: StreamerTelemetry {
-                forwarded: 1,
-                refused: 1,
-            },
-            planted_bug: PlantedBugReceipt {
-                silent_drop_child_pid: silent_pid,
-                silent_drop_error: "missing delivery: expected 1 frame (96 wire bytes), observed 0 frames (0 raw bytes)".to_owned(),
-                echo_leak_child_pid: echo_pid,
-                echo_leak_error: "disallowed-encoding frame leaked 83 bytes on egress (expected 0)".to_owned(),
-            },
-            streamer_stderr: stderr.to_owned(),
-        }
-    }
 
     struct SplitDemoAdapter;
 
@@ -809,73 +558,5 @@ mod tests {
             m03["unrun_planned_tools"],
             serde_json::json!(["StaticVectors", "Miri", "Kani", "Aeneas", "ELF-QEMU"])
         );
-    }
-
-    #[test]
-    fn ipc_smoke_markdown_and_json_separate_volatile_runtime_from_deterministic_canonical_fields() {
-        let board = CapabilityBoard::evaluate(&SplitDemoAdapter);
-        let report_a = sample_ipc_report(
-            "/tmp/host-a/up-streamer",
-            100,
-            200,
-            201,
-            202,
-            "run-a: forwarded=1 refused=1",
-        );
-        let report_b = sample_ipc_report(
-            "/opt/host-b/up-streamer",
-            9100,
-            9200,
-            9201,
-            9202,
-            "run-b: forwarded=1 refused=1",
-        );
-
-        let md = board.render_with_ipc_smoke(BoardFormat::Markdown, Some(&report_a));
-        assert!(md.contains(
-            "Compatibility `2/16 PASS`, `1 FAIL`, `13 NOT_RUN`; Verification `1/16 COMPLETE`, `1 PARTIAL`, `14 NOT_RUN`"
-        ));
-        assert!(!md.contains('!'));
-
-        let json_a_str = board.render_with_ipc_smoke(BoardFormat::Json, Some(&report_a));
-        let json_b_str = board.render_with_ipc_smoke(BoardFormat::Json, Some(&report_b));
-        let doc_a: serde_json::Value = serde_json::from_str(&json_a_str).expect("parse json_a");
-        let doc_b: serde_json::Value = serde_json::from_str(&json_b_str).expect("parse json_b");
-
-        // Canonical board + ipc_smoke JSON must be byte-identical across volatile runtime changes.
-        assert_eq!(doc_a["standing_disclosures"], doc_b["standing_disclosures"]);
-        assert_eq!(doc_a["summary"], doc_b["summary"]);
-        assert_eq!(doc_a["rows"], doc_b["rows"]);
-        assert_eq!(doc_a["ipc_smoke"], doc_b["ipc_smoke"]);
-
-        // Volatile fields must live exclusively in ipc_smoke_runtime.
-        for volatile_key in [
-            "tck_pid",
-            "streamer_pid",
-            "planted_bug_silent_drop_child_pid",
-            "planted_bug_echo_leak_child_pid",
-            "streamer_stderr",
-            "streamer_bin",
-        ] {
-            assert!(
-                doc_a["ipc_smoke"].get(volatile_key).is_none(),
-                "volatile key '{volatile_key}' must not appear in deterministic ipc_smoke block"
-            );
-            assert!(
-                doc_a["ipc_smoke_runtime"].get(volatile_key).is_some(),
-                "volatile key '{volatile_key}' must be preserved in ipc_smoke_runtime"
-            );
-        }
-        assert_ne!(doc_a["ipc_smoke_runtime"], doc_b["ipc_smoke_runtime"]);
-
-        // Standalone --ipc-smoke --json follows the exact same deterministic/runtime split.
-        let only_a: serde_json::Value =
-            serde_json::from_str(&render_ipc_smoke_only(&report_a, BoardFormat::Json))
-                .expect("parse standalone json_a");
-        let only_b: serde_json::Value =
-            serde_json::from_str(&render_ipc_smoke_only(&report_b, BoardFormat::Json))
-                .expect("parse standalone json_b");
-        assert_eq!(only_a["ipc_smoke"], only_b["ipc_smoke"]);
-        assert_ne!(only_a["ipc_smoke_runtime"], only_b["ipc_smoke_runtime"]);
     }
 }

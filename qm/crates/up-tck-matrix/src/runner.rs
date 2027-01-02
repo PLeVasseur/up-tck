@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Generic multi-process scenario runner supporting both `DirectTwoProcess`
-//! and `BlackChannelFourProcess` topologies from declarative [`ScenarioConfig`]
-//! definitions.
+//! Generic multi-process scenario runner supporting `DirectTwoProcess`
+//! topologies from declarative [`ScenarioConfig`] definitions.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -15,9 +14,9 @@ use serde::de::DeserializeOwned;
 use crate::catalog::matrix_catalog;
 use crate::evaluator::evaluate_row;
 use crate::model::{
-    AbortScrubEvidence, BlackChannelFrameEvidence, DeliveryObservation, FaultCheckEvidence,
-    FaultInjectionKind, HopCopyCount, MatrixRowResult, MatrixRowSpec, ProbeEvidence, ProbeOutcome,
-    RefusalCause, SubcaseObservation, VerificationTool,
+    AbortScrubEvidence, DeliveryObservation, FaultCheckEvidence, FaultInjectionKind, HopCopyCount,
+    MatrixRowResult, MatrixRowSpec, ProbeEvidence, ProbeOutcome, RefusalCause, SubcaseObservation,
+    VerificationTool,
 };
 use crate::process_harness::{
     ChildKillGuard, PrivateTempDir, decode_hex, next_fresh_nonce, resolve_self_matrix_binary,
@@ -28,23 +27,17 @@ use crate::roles::endpoint::{
     ReceiverMode, SafetyReceiverReport, SafetyReceiverSpec, SafetySenderReport, SafetySenderSpec,
     SenderMode,
 };
-use crate::roles::qm_relay::{
-    QmRelayReport, QmRelaySpec, RelayDirection, route_source_key_for_uri,
-};
 use crate::scenario::{
     ProtectionKind, ScenarioConfig, ScenarioFault, ScenarioFaultKind, ScenarioSubcase,
     TopologyKind, load_scenario_file,
 };
 use crate::transports::iceoryx2::prepare_shm_subdir;
-use crate::transports::zenoh::canonical_zenoh_uri_string;
 use crate::wires::protobuf::{
     PROTOBUF_ENCODING, TopicFields, encode_plain_status_wire, fresh_uuid_v7,
 };
 
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DIRECT_WORKER_MS: u64 = 8_000;
-const BC_TIMEOUT: Duration = Duration::from_secs(20);
-const BC_WORKER_MS: u64 = 15_000;
 
 fn spawn_role<S: Serialize>(bin: &Path, role: &str, spec: &S) -> Result<ChildKillGuard, String> {
     let json = serde_json::to_string(spec).map_err(|e| format!("serialize {role}: {e}"))?;
@@ -101,14 +94,6 @@ fn run_direct_pair(
         ("safety-sender", tx_out.pid, tx.pid),
     ])?;
     Ok((rx, tx))
-}
-
-fn hamming_distance_bits(lhs: &[u8], rhs: &[u8]) -> Option<u32> {
-    (lhs.len() == rhs.len()).then(|| {
-        lhs.iter().zip(rhs.iter()).fold(0_u32, |acc, (&a, &b)| {
-            acc.saturating_add((a ^ b).count_ones())
-        })
-    })
 }
 
 fn empty_evidence() -> ProbeOutcome {
@@ -401,259 +386,6 @@ fn run_direct_bitflip_fault(
     })
 }
 
-struct BlackChannelCohort {
-    tx: SafetySenderReport,
-    relay_a: QmRelayReport,
-    relay_b: QmRelayReport,
-    rx: SafetyReceiverReport,
-}
-
-fn run_black_channel_cohort(
-    bin: &Path,
-    tmp: &PrivateTempDir,
-    scenario: &ScenarioConfig,
-    subdir: &str,
-    params: (&str, u64, bool),
-) -> Result<BlackChannelCohort, String> {
-    let (status_prefix, nonce, inject_flip) = params;
-    let route = scenario.protected_route()?;
-    let relay_a_auth = scenario
-        .relay_a_authority
-        .as_deref()
-        .ok_or("missing relay_a")?;
-    let relay_b_auth = scenario
-        .relay_b_authority
-        .as_deref()
-        .ok_or("missing relay_b")?;
-    let (root, sync_dir) = prepare_shm_subdir(tmp, subdir)?;
-    let f = |n: &str| sync_dir.join(n).display().to_string();
-    let (a_ready, b_ready, z_ready, rb_ready, rb_done, rx_done) = (
-        f("service_a.ready"),
-        f("service_b.ready"),
-        f("zenoh_listener.ready"),
-        f("relay_b.ready"),
-        f("relay_b.done"),
-        f("receiver.done"),
-    );
-    let uuid = fresh_uuid_v7(nonce);
-    let svc_a = format!("uprotocol/v0/tck/black_channel/{subdir}_ingress_{nonce:016x}");
-    let svc_b = format!("uprotocol/v0/tck/black_channel/{subdir}_egress_{nonce:016x}");
-    let source_key = route_source_key_for_uri(&route.declared_source);
-    let z_topic = canonical_zenoh_uri_string(&route.declared_source)?;
-    let topic = TopicFields::from_uri(&route.declared_source);
-    let enc = route.protected_encoding.0;
-
-    let tx_spec = SafetySenderSpec {
-        mode: SenderMode::E2e {
-            uuid_msb: uuid.msb(),
-            uuid_lsb: uuid.lsb(),
-            inject_bitflip: false,
-        },
-        root: root.clone(),
-        service: svc_a.clone(),
-        wait_ready: a_ready.clone(),
-        wait_done: rx_done.clone(),
-        nonce,
-        source: topic.clone(),
-        encoding_id: enc,
-        ttl_ms: scenario.route.ttl_ms,
-        status_prefix: status_prefix.to_owned(),
-        timeout_ms: BC_WORKER_MS,
-    };
-    let ra_spec = QmRelaySpec {
-        direction: RelayDirection::ShmToZenoh {
-            ingress_ready_file: a_ready,
-            inject_zenoh_bitflip: inject_flip,
-        },
-        root: root.clone(),
-        service: svc_a,
-        zenoh_ready_file: z_ready.clone(),
-        relay_b_ready_file: rb_ready.clone(),
-        relay_b_done_file: rb_done.clone(),
-        zenoh_authority: relay_a_auth.to_owned(),
-        zenoh_topic_uri: z_topic.clone(),
-        source_key,
-        allowed_encoding: enc,
-        timeout_ms: BC_WORKER_MS,
-    };
-    let rb_spec = QmRelaySpec {
-        direction: RelayDirection::ZenohToShm {
-            wait_egress_ready: b_ready.clone(),
-            wait_receiver_done: rx_done.clone(),
-        },
-        root: root.clone(),
-        service: svc_b.clone(),
-        zenoh_ready_file: z_ready,
-        relay_b_ready_file: rb_ready,
-        relay_b_done_file: rb_done,
-        zenoh_authority: relay_b_auth.to_owned(),
-        zenoh_topic_uri: z_topic,
-        source_key,
-        allowed_encoding: enc,
-        timeout_ms: BC_WORKER_MS,
-    };
-    let rx_spec = SafetyReceiverSpec {
-        mode: ReceiverMode::E2e {
-            nonce,
-            uuid_msb: uuid.msb(),
-            uuid_lsb: uuid.lsb(),
-            declared: topic,
-            expected_encoding: enc,
-            declared_data_id: Some(route.declared_data_id.raw),
-            expect_bitflip: inject_flip,
-        },
-        root,
-        service: svc_b,
-        ready_file: b_ready,
-        done_file: rx_done,
-        timeout_ms: BC_WORKER_MS,
-    };
-
-    let outs = wait_group_bounded(
-        vec![
-            ("safety-sender", spawn_role(bin, "safety-sender", &tx_spec)?),
-            ("qm-relay-a", spawn_role(bin, "qm-relay", &ra_spec)?),
-            ("qm-relay-b", spawn_role(bin, "qm-relay", &rb_spec)?),
-            (
-                "safety-receiver",
-                spawn_role(bin, "safety-receiver", &rx_spec)?,
-            ),
-        ],
-        BC_TIMEOUT,
-    )?;
-    let [tx_o, ra_o, rb_o, rx_o]: [_; 4] = outs.try_into().map_err(|_| "expected 4 outputs")?;
-    let tx: SafetySenderReport = parse_report(&tx_o.stdout, "safety-sender")?;
-    let relay_a: QmRelayReport = parse_report(&ra_o.stdout, "qm-relay-a")?;
-    let relay_b: QmRelayReport = parse_report(&rb_o.stdout, "qm-relay-b")?;
-    let rx: SafetyReceiverReport = parse_report(&rx_o.stdout, "safety-receiver")?;
-    verify_distinct_pids(&[
-        ("safety-sender", tx_o.pid, tx.pid),
-        ("qm-relay-a", ra_o.pid, relay_a.pid),
-        ("qm-relay-b", rb_o.pid, relay_b.pid),
-        ("safety-receiver", rx_o.pid, rx.pid),
-    ])?;
-    Ok(BlackChannelCohort {
-        tx,
-        relay_a,
-        relay_b,
-        rx,
-    })
-}
-
-fn run_black_channel_subcase(
-    bin: &Path,
-    tmp: &PrivateTempDir,
-    scenario: &ScenarioConfig,
-    sub: &ScenarioSubcase,
-) -> Result<SubcaseObservation, String> {
-    let route = scenario.protected_route()?;
-    let nonce = next_fresh_nonce();
-    let expected_inner = encode_plain_status_wire(&sub.status_prefix, nonce)?;
-    let c = run_black_channel_cohort(
-        bin,
-        tmp,
-        scenario,
-        &sub.id,
-        (&sub.status_prefix, nonce, false),
-    )?;
-    if c.tx.delivered != 1
-        || c.tx.encoding != route.protected_encoding.0
-        || c.tx.data_id != Some(route.declared_data_id.raw)
-        || c.relay_a.forwarded != 1
-        || c.relay_a.bitflip_injected
-        || c.relay_b.forwarded != 1
-        || c.relay_b.delivered != 1
-        || c.rx.delivered != 1
-        || c.rx.refusal != "none"
-        || c.rx.encoding != Some(route.protected_encoding.0)
-        || c.rx.data_id != Some(route.declared_data_id.raw)
-    {
-        return Err("black-channel positive roundtrip verification failed".to_owned());
-    }
-    let first_egress = decode_hex(&c.tx.egress_hex)?;
-    let last_ingress = decode_hex(&c.rx.ingress_hex)?;
-    let (first_meta, last_meta) = if scenario.verify_outer_metadata_equality {
-        (decode_hex(&c.tx.meta_hex)?, decode_hex(&c.rx.meta_hex)?)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    Ok(SubcaseObservation {
-        subcase_id: sub.id.clone(),
-        observed_sent: 1,
-        expected_payload_bytes: expected_inner,
-        deliveries: vec![DeliveryObservation {
-            recipient_id: "safety-receiver".to_owned(),
-            observed_payload_bytes: decode_hex(&c.rx.inner_hex)?,
-        }],
-        declared_hop_copies: sub
-            .declared_hops
-            .iter()
-            .map(|h| HopCopyCount {
-                hop_id: h.hop_id.clone(),
-                declared_copies: h.declared_copies,
-            })
-            .collect(),
-        observed_egress_bytes: first_egress.len(),
-        observed_refusal_cause: None,
-        replay_window: None,
-        black_channel_frames: Some(BlackChannelFrameEvidence {
-            first_shm_egress_bytes: first_egress,
-            last_shm_ingress_bytes: last_ingress,
-            first_outer_metadata_bytes: first_meta,
-            last_outer_metadata_bytes: last_meta,
-        }),
-    })
-}
-
-fn run_black_channel_bitflip_fault(
-    bin: &Path,
-    tmp: &PrivateTempDir,
-    scenario: &ScenarioConfig,
-    fault: &ScenarioFault,
-) -> Result<FaultCheckEvidence, String> {
-    let nonce = next_fresh_nonce();
-    let c = run_black_channel_cohort(
-        bin,
-        tmp,
-        scenario,
-        "fault_bitflip",
-        (&fault.status_prefix, nonce, true),
-    )?;
-    if c.relay_a.forwarded != 1
-        || !c.relay_a.bitflip_injected
-        || c.relay_b.forwarded != 1
-        || c.relay_b.delivered != 1
-    {
-        return Err("QM relay forwarding or bitflip injection verification failed".to_owned());
-    }
-    let (first_egress, last_ingress) = (
-        decode_hex(&c.tx.egress_hex)?,
-        decode_hex(&c.rx.ingress_hex)?,
-    );
-    if hamming_distance_bits(&first_egress, &last_ingress) != Some(1) {
-        return Err("Zenoh hop bit-flip did not alter exactly 1 bit".to_owned());
-    }
-    if scenario.verify_outer_metadata_equality {
-        let (first_meta, last_meta) = (decode_hex(&c.tx.meta_hex)?, decode_hex(&c.rx.meta_hex)?);
-        if first_meta.is_empty() || first_meta != last_meta {
-            return Err("outer UAttributes metadata mutated during Zenoh hop bit-flip".to_owned());
-        }
-    }
-    Ok(FaultCheckEvidence {
-        fault: FaultInjectionKind::BitFlip,
-        injected_events: 1,
-        observed_deliveries: c.rx.delivered,
-        observed_egress_bytes: last_ingress.len(),
-        observed_refusal_cause: (c.rx.delivered == 0 && c.rx.refusal == "invalid_e2e_integrity")
-            .then_some(RefusalCause::InvalidE2eIntegrity),
-        abort_scrub: None,
-        detail: format!(
-            "Zenoh hop 1-bit flip safety-receiver refusal={}",
-            c.rx.refusal
-        ),
-    })
-}
-
 /// Executes a validated [`ScenarioConfig`] against its catalog [`MatrixRowSpec`]
 /// by spawning isolated child `up-tck-matrix` worker processes.
 #[must_use]
@@ -685,9 +417,6 @@ pub fn run_scenario_with_worker_bin(
         .map(|s| {
             match scenario.topology {
                 TopologyKind::DirectTwoProcess => run_direct_subcase(worker_bin, &tmp, scenario, s),
-                TopologyKind::BlackChannelFourProcess => {
-                    run_black_channel_subcase(worker_bin, &tmp, scenario, s)
-                }
             }
             .unwrap_or_else(|_| failed_subcase(&s.id))
         })
@@ -704,17 +433,6 @@ pub fn run_scenario_with_worker_bin(
             (TopologyKind::DirectTwoProcess, ScenarioFaultKind::BitFlip) => {
                 run_direct_bitflip_fault(worker_bin, &tmp, scenario, f)
                     .unwrap_or_else(|e| failed_fault(FaultInjectionKind::BitFlip, e))
-            }
-            (TopologyKind::BlackChannelFourProcess, ScenarioFaultKind::BitFlip) => {
-                run_black_channel_bitflip_fault(worker_bin, &tmp, scenario, f)
-                    .unwrap_or_else(|e| failed_fault(FaultInjectionKind::BitFlip, e))
-            }
-            (TopologyKind::BlackChannelFourProcess, ScenarioFaultKind::CodecAbortAfterReserve) => {
-                failed_fault(
-                    FaultInjectionKind::CodecAbortAfterReserve,
-                    "codec_abort_after_reserve unsupported on black_channel_four_process"
-                        .to_owned(),
-                )
             }
         })
         .collect();
@@ -746,21 +464,4 @@ pub fn run_scenario_file(path: &Path) -> Result<(ScenarioConfig, MatrixRowResult
         })?;
     let outcome = run_scenario(&spec, &scenario);
     Ok((scenario, evaluate_row(spec, outcome)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hamming_distance_counts_exact_single_bit_flip_and_rejects_length_skew() {
-        let orig = [0xAA_u8, 0x55, 0x0F, 0xF0];
-        let mut flipped = orig;
-        flipped[3] ^= 0x01;
-        assert_eq!(hamming_distance_bits(&orig, &orig), Some(0));
-        assert_eq!(hamming_distance_bits(&orig, &flipped), Some(1));
-        flipped[0] ^= 0x80;
-        assert_eq!(hamming_distance_bits(&orig, &flipped), Some(2));
-        assert_eq!(hamming_distance_bits(&orig, &orig[..3]), None);
-    }
 }

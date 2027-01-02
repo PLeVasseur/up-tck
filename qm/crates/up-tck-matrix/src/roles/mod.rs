@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Reusable child-process role executors (`safety-sender`, `safety-receiver`,
-//! `qm-relay`) dispatched via `--internal-scenario-worker <role> <spec-json>`.
+//! Reusable child-process role executors (`safety-sender`, `safety-receiver`)
+//! dispatched via `--internal-scenario-worker <role> <spec-json>`.
 
 use std::io::Write;
 
 use serde::Serialize;
 
 pub mod endpoint;
-pub mod qm_relay;
 
 /// Prefix written to stdout before a worker's single-line JSON report.
 pub const WORKER_REPORT_PREFIX: &str = "SCENARIO_WORKER_REPORT ";
@@ -27,7 +26,7 @@ pub(crate) fn emit_worker_report<T: Serialize>(report: &T) -> Result<(), String>
 /// # Errors
 ///
 /// Returns a plain-text error description on unknown role, malformed JSON spec,
-/// transport failure, streamer refusal, codec/E2E failure, or timeout.
+/// transport failure, codec/E2E failure, or timeout.
 pub fn run_internal_scenario_worker(role: &str, args: &[String]) -> Result<(), String> {
     let spec_json = args
         .first()
@@ -36,7 +35,6 @@ pub fn run_internal_scenario_worker(role: &str, args: &[String]) -> Result<(), S
     match role {
         "safety-sender" => endpoint::run_safety_sender(spec_json),
         "safety-receiver" => endpoint::run_safety_receiver(spec_json),
-        "qm-relay" => qm_relay::run_qm_relay(spec_json),
         other => Err(format!("unknown scenario worker role '{other}'")),
     }
 }

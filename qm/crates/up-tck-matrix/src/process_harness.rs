@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared multi-process harness primitives for `up-tck-matrix` live probes and
-//! local IPC smoke runners.
+//! Shared multi-process harness primitives for `up-tck-matrix` live probes.
 //!
 //! Centralizes bounded child-process lifecycle management (`ChildKillGuard`
 //! with bounded 64 KiB stdout/stderr pipe readers and deadline waits),
 //! private exclusive `0o700` temporary directories (`PrivateTempDir`),
 //! executable binary resolution (`resolve_self_matrix_binary`), atomic
-//! ready-file synchronization, and CLI flag/hex parsing helpers.
+//! ready-file synchronization, and hex helpers.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -22,7 +21,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Maximum captured stdout/stderr bytes per spawned child process (64 KiB).
-pub const MAX_CHILD_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_CHILD_OUTPUT_BYTES: usize = 64 * 1024;
 
 const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const READY_FILE_POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -130,33 +129,14 @@ pub(crate) struct BoundedChildOutput {
 /// Failure modes while waiting on a guarded child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ChildWaitError {
-    AlreadyReaped {
-        pid: u32,
-    },
-    Timeout {
-        pid: u32,
-        timeout_ms: u128,
-        stderr: String,
-    },
-    Io {
-        pid: u32,
-        detail: String,
-    },
+    AlreadyReaped { pid: u32 },
+    Io { pid: u32, detail: String },
 }
 
 impl fmt::Display for ChildWaitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AlreadyReaped { pid } => write!(f, "child pid={pid} already reaped"),
-            Self::Timeout {
-                pid,
-                timeout_ms,
-                stderr,
-            } => write!(
-                f,
-                "child pid={pid} exceeded exit deadline ({timeout_ms} ms) and was killed and reaped (stderr='{}')",
-                stderr.trim()
-            ),
             Self::Io { pid, detail } => write!(f, "child pid={pid} try_wait failed: {detail}"),
         }
     }
@@ -237,28 +217,6 @@ impl ChildKillGuard {
                     detail: err.to_string(),
                 })
             }
-        }
-    }
-
-    pub(crate) fn wait_bounded(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<BoundedChildOutput, ChildWaitError> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(output) = self.try_take_exited()? {
-                return Ok(output);
-            }
-            if Instant::now() >= deadline {
-                self.kill_and_reap();
-                let (_stdout, stderr) = self.join_readers();
-                return Err(ChildWaitError::Timeout {
-                    pid: self.pid,
-                    timeout_ms: timeout.as_millis(),
-                    stderr,
-                });
-            }
-            thread::sleep(CHILD_WAIT_POLL_INTERVAL);
         }
     }
 }
@@ -442,14 +400,6 @@ pub(crate) fn resolve_self_matrix_binary() -> Result<PathBuf, BinaryCheckError> 
     })
 }
 
-/// Failure modes while waiting for a child process to publish its atomic ready file.
-#[derive(Debug)]
-pub(crate) enum ReadyWaitError {
-    ChildExited(BoundedChildOutput),
-    Timeout(String),
-    Io(String),
-}
-
 /// Publishes a small readiness/sync marker file atomically via PID-scoped temp write + rename.
 pub(crate) fn write_ready_file_atomic(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent()
@@ -482,33 +432,6 @@ pub(crate) fn wait_for_ready_file(path: &Path, timeout: Duration) -> Result<Stri
                 "timed out waiting for ready file '{}'",
                 path.display()
             ));
-        }
-        thread::sleep(READY_FILE_POLL_INTERVAL);
-    }
-}
-
-/// Waits up to `timeout` for a guarded child process to publish its atomic ready file,
-/// failing immediately if the child exits before publishing readiness.
-pub(crate) fn wait_for_child_ready_file(
-    path: &Path,
-    child: &mut ChildKillGuard,
-    timeout: Duration,
-) -> Result<String, ReadyWaitError> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Ok(content) = fs::read_to_string(path) {
-            return Ok(content);
-        }
-        match child.try_take_exited() {
-            Ok(Some(out)) => return Err(ReadyWaitError::ChildExited(out)),
-            Ok(None) => {}
-            Err(err) => return Err(ReadyWaitError::Io(err.to_string())),
-        }
-        if Instant::now() >= deadline {
-            return Err(ReadyWaitError::Timeout(format!(
-                "timed out waiting for ready file '{}'",
-                path.display()
-            )));
         }
         thread::sleep(READY_FILE_POLL_INTERVAL);
     }
@@ -573,29 +496,6 @@ const fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-/// Looks up an optional `--flag <value>` pair in `args`, failing if `--flag` has no value.
-pub(crate) fn parse_opt_flag_value<'a>(
-    args: &'a [String],
-    flag: &str,
-) -> Result<Option<&'a str>, String> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == flag {
-            let val = iter
-                .next()
-                .map(String::as_str)
-                .ok_or_else(|| format!("missing value for {flag}"))?;
-            return Ok(Some(val));
-        }
-    }
-    Ok(None)
-}
-
-/// Looks up a required `--flag <value>` pair in `args`.
-pub(crate) fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Result<&'a str, String> {
-    parse_opt_flag_value(args, flag)?.ok_or_else(|| format!("missing required flag {flag}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,22 +525,13 @@ mod tests {
     }
 
     #[test]
-    fn hex_roundtrip_and_flag_parsing_fail_closed() {
+    fn hex_roundtrip_fails_closed_on_invalid_input() {
         let raw = [0x00_u8, 0x0f, 0xa5, 0xff];
         let encoded = encode_hex(&raw);
         assert_eq!(encoded, "000fa5ff");
         assert_eq!(decode_hex(&encoded).expect("decode valid hex"), raw);
         assert!(decode_hex("abc").is_err());
         assert!(decode_hex("zz").is_err());
-
-        let args = vec![
-            "--alpha".to_owned(),
-            "hello".to_owned(),
-            "--dangling".to_owned(),
-        ];
-        assert_eq!(parse_flag_value(&args, "--alpha").expect("alpha"), "hello");
-        assert!(parse_flag_value(&args, "--missing").is_err());
-        assert!(parse_opt_flag_value(&args, "--dangling").is_err());
     }
 
     #[test]

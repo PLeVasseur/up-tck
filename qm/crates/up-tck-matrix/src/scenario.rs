@@ -16,13 +16,8 @@ use crate::wires::protobuf::{PROTOBUF_ENCODING, build_topic_uri};
 
 const DIRECT_ICEORYX2_PROTOBUF_JSON: &str =
     include_str!("../scenarios/direct-iceoryx2-protobuf.json");
-const BLACK_CHANNEL_ICEORYX2_ZENOH_JSON: &str =
-    include_str!("../scenarios/black-channel-iceoryx2-zenoh.json");
 
-const BUILTIN_SCENARIO_JSONS: &[&str] = &[
-    DIRECT_ICEORYX2_PROTOBUF_JSON,
-    BLACK_CHANNEL_ICEORYX2_ZENOH_JSON,
-];
+const BUILTIN_SCENARIO_JSONS: &[&str] = &[DIRECT_ICEORYX2_PROTOBUF_JSON];
 
 /// Multi-process execution topology for a declarative scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,8 +25,6 @@ const BUILTIN_SCENARIO_JSONS: &[&str] = &[
 pub enum TopologyKind {
     /// Two-process direct safety SHM path (`safety-sender -> safety-receiver`).
     DirectTwoProcess,
-    /// Four-process cross-domain Black-Channel path.
-    BlackChannelFourProcess,
 }
 
 impl TopologyKind {
@@ -40,7 +33,6 @@ impl TopologyKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DirectTwoProcess => "direct_two_process",
-            Self::BlackChannelFourProcess => "black_channel_four_process",
         }
     }
 }
@@ -51,8 +43,6 @@ impl TopologyKind {
 pub enum TransportKind {
     /// Safety-domain `iceoryx2` POSIX shared-memory transport.
     Iceoryx2,
-    /// QM-domain Eclipse Zenoh TCP transport.
-    Zenoh,
 }
 
 /// Serialized wire representation exercised by a scenario.
@@ -164,23 +154,14 @@ pub struct ScenarioConfig {
     pub name: String,
     /// Target matrix catalog row ID (e.g. `"M03"`, `"M08"`).
     pub row_id: String,
-    /// Execution topology (2-PID direct vs 4-PID Black Channel).
+    /// Execution topology (2-PID direct).
     pub topology: TopologyKind,
     /// Serialized wire representation.
     pub wire: WireKind,
     /// Safety ingress transport leg.
     pub ingress_transport: TransportKind,
-    /// Optional QM bridge transport leg (required for `BlackChannelFourProcess`).
-    #[serde(default)]
-    pub bridge_transport: Option<TransportKind>,
     /// Safety egress transport leg.
     pub egress_transport: TransportKind,
-    /// Zenoh authority for ingress QM relay (required for `BlackChannelFourProcess`).
-    #[serde(default)]
-    pub relay_a_authority: Option<String>,
-    /// Zenoh authority for egress QM relay (required for `BlackChannelFourProcess`).
-    #[serde(default)]
-    pub relay_b_authority: Option<String>,
     /// When `true`, asserts byte-equality of outer `UAttributes` metadata across the path.
     #[serde(default)]
     pub verify_outer_metadata_equality: bool,
@@ -235,45 +216,8 @@ impl ScenarioConfig {
             && self.egress_transport == TransportKind::Iceoryx2;
         match self.topology {
             TopologyKind::DirectTwoProcess => {
-                if !shm_edges
-                    || self.bridge_transport.is_some()
-                    || self.relay_a_authority.is_some()
-                    || self.relay_b_authority.is_some()
-                {
-                    return Err(
-                        "direct_two_process requires iceoryx2 edges and no bridge/relay fields"
-                            .to_owned(),
-                    );
-                }
-            }
-            TopologyKind::BlackChannelFourProcess => {
-                if !shm_edges || self.bridge_transport != Some(TransportKind::Zenoh) {
-                    return Err(
-                        "black_channel_four_process requires iceoryx2 edges and zenoh bridge"
-                            .to_owned(),
-                    );
-                }
-                let a = self
-                    .relay_a_authority
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let b = self
-                    .relay_b_authority
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if a.is_none() || b.is_none() || a == b {
-                    return Err(
-                        "black_channel_four_process requires distinct non-empty relay authorities"
-                            .to_owned(),
-                    );
-                }
-                if !self.verify_outer_metadata_equality {
-                    return Err(
-                        "black_channel_four_process requires verify_outer_metadata_equality = true"
-                            .to_owned(),
-                    );
+                if !shm_edges {
+                    return Err("direct_two_process requires iceoryx2 edges".to_owned());
                 }
             }
         }
@@ -300,13 +244,6 @@ impl ScenarioConfig {
                 if h.is_empty() || !seen_hops.insert(h) {
                     return Err(format!("invalid or duplicate hop_id in subcase '{id}'"));
                 }
-            }
-            if self.topology == TopologyKind::BlackChannelFourProcess
-                && (sub.protection != ProtectionKind::E2eProfile1 || sub.declared_hops.len() != 2)
-            {
-                return Err(format!(
-                    "black-channel subcase '{id}' requires e2e_profile1 and exactly 2 SHM hops"
-                ));
             }
             match sub.protection {
                 ProtectionKind::Plain => uses_plain = true,
@@ -476,7 +413,7 @@ mod tests {
     #[test]
     fn builtin_scenarios_parse_validate_and_align_with_matrix_catalog() {
         let scenarios = builtin_scenarios().expect("all built-in scenarios must validate");
-        assert_eq!(scenarios.len(), 2);
+        assert_eq!(scenarios.len(), 1);
         let catalog = matrix_catalog();
         let mut seen = BTreeSet::new();
 
@@ -505,7 +442,7 @@ mod tests {
         }
 
         assert!(matches!(builtin_scenario_for_row("M03"), Some(Ok(_))));
-        assert!(matches!(builtin_scenario_for_row("M08"), Some(Ok(_))));
+        assert!(builtin_scenario_for_row("M08").is_none());
         assert!(builtin_scenario_for_row("M01").is_none());
     }
 
@@ -521,7 +458,7 @@ mod tests {
         );
 
         let mut nested: serde_json::Value =
-            serde_json::from_str(BLACK_CHANNEL_ICEORYX2_ZENOH_JSON).expect("bc");
+            serde_json::from_str(DIRECT_ICEORYX2_PROTOBUF_JSON).expect("direct");
         nested["route"]["bogus_route_field"] = serde_json::json!(123);
         assert!(
             ScenarioConfig::parse_json(&nested.to_string())
@@ -549,17 +486,11 @@ mod tests {
                     .unwrap()
                     .remove("protected_encoding_id");
             },
-            |v: &mut serde_json::Value| {
-                v["verify_outer_metadata_equality"] = serde_json::json!(false);
-            },
-            |v: &mut serde_json::Value| {
-                v.as_object_mut().unwrap().remove("relay_b_authority");
-            },
             |v: &mut serde_json::Value| v["route"]["resource_id"] = serde_json::json!("0x0001"),
             |v: &mut serde_json::Value| v["route"]["ttl_ms"] = serde_json::json!(0),
         ] {
             let mut v: serde_json::Value =
-                serde_json::from_str(BLACK_CHANNEL_ICEORYX2_ZENOH_JSON).expect("bc");
+                serde_json::from_str(DIRECT_ICEORYX2_PROTOBUF_JSON).expect("direct");
             mutate(&mut v);
             assert!(ScenarioConfig::parse_json(&v.to_string()).is_err());
         }

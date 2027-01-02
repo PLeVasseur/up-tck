@@ -3,8 +3,7 @@
 //! Data model for the `M01..M16` compatibility matrix, per-subcase observed
 //! evidence and probe-declared per-hop copy counts, typed planted-fault hooks
 //! (including post-abort SHM slot readback), planned vs executed tool tracking,
-//! split `Compatibility` vs `Verification` statuses, and zero self-deception
-//! scoring.
+//! split `Compatibility` vs `Verification` statuses, and fail-closed scoring.
 
 use std::fmt;
 
@@ -146,8 +145,6 @@ pub enum RefusalCause {
     NonzeroXcdr2Padding,
     /// Invalid XCDR2 boolean value rejected fail-closed.
     InvalidXcdr2Bool,
-    /// Shared source memory mutation detected without rereading source bytes.
-    SourceMutationDetected,
     /// Frame aged past `created + TTL` dropped without TTL restart.
     ExpiredTtl,
     /// Legacy packed `ue_id` (65538) skew detected.
@@ -186,7 +183,6 @@ impl RefusalCause {
             Self::EmptySourceHint => "empty_source_hint",
             Self::NonzeroXcdr2Padding => "nonzero_xcdr2_padding",
             Self::InvalidXcdr2Bool => "invalid_xcdr2_bool",
-            Self::SourceMutationDetected => "source_mutation_detected",
             Self::ExpiredTtl => "expired_ttl",
             Self::PackedUeIdSkew => "packed_ue_id_skew",
             Self::ForeignPeerByteDiff => "foreign_peer_byte_diff",
@@ -512,7 +508,7 @@ pub struct ProbeEvidence {
     pub executed_tools: Vec<VerificationTool>,
 }
 
-/// Raw outcome returned by a `ProbeAdapter` before zero self-deception scoring.
+/// Raw outcome returned by a `ProbeAdapter` before fail-closed scoring.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeOutcome {
     /// Probe did not execute (e.g. backend crate not wired yet). Never becomes `Pass`.

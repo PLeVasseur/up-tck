@@ -260,10 +260,10 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             }],
             required_faults: &[RequiredFaultSpec {
                 fault: FaultInjectionKind::MidCopySourceMutation,
-                expected_refusal_cause: RefusalCause::SourceMutationDetected,
+                expected_refusal_cause: RefusalCause::InvalidE2eIntegrity,
                 egress_rule: FaultEgressRule::MustBeZeroDelivery,
             }],
-            planted_fault_summary: "Mutate shared source mid-copy (SourceAccess) -> no reread",
+            planted_fault_summary: "Mutate shared source mid-copy (SourceAccess) -> receiver rejects DATA_LOSS",
             planned_tools: &[
                 VerificationTool::StaticVectors,
                 VerificationTool::Stateright,

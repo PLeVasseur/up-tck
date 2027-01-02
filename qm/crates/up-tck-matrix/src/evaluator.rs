@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Zero self-deception matrix scoring engine derived strictly from observed
+//! Fail-closed matrix scoring engine derived strictly from observed
 //! subcase deliveries, payload equality, recipient fan-out counts, refusal
 //! causes, replay state snapshots, Black-Channel boundary frame equality,
 //! planted-fault observations (including post-abort SHM slot scrub readback),
@@ -66,7 +66,7 @@ pub struct CapabilityBoard {
 }
 
 impl CapabilityBoard {
-    /// Runs `adapter` across all `M01..M16` specs and enforces zero self-deception scoring.
+    /// Runs `adapter` across all `M01..M16` specs and enforces fail-closed scoring.
     #[must_use]
     pub fn evaluate<A: ProbeAdapter>(adapter: &A) -> Self {
         let rows = matrix_catalog()
