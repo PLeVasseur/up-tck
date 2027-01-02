@@ -27,6 +27,8 @@ const STREAMER_ICEORYX2_NATIVE_E2E_JSON: &str =
     include_str!("../scenarios/streamer-iceoryx2-native-e2e.json");
 const BLACK_CHANNEL_ICEORYX2_ZENOH_PROTOBUF_JSON: &str =
     include_str!("../scenarios/black-channel-iceoryx2-zenoh-protobuf.json");
+const BLACK_CHANNEL_ICEORYX2_ZENOH_REPLAY_RESTART_JSON: &str =
+    include_str!("../scenarios/black-channel-iceoryx2-zenoh-replay-restart.json");
 
 const BUILTIN_SCENARIO_JSONS: &[&str] = &[
     DIRECT_ICEORYX2_NATIVE_PLAIN_JSON,
@@ -34,6 +36,7 @@ const BUILTIN_SCENARIO_JSONS: &[&str] = &[
     DIRECT_ICEORYX2_PROTOBUF_JSON,
     STREAMER_ICEORYX2_NATIVE_E2E_JSON,
     BLACK_CHANNEL_ICEORYX2_ZENOH_PROTOBUF_JSON,
+    BLACK_CHANNEL_ICEORYX2_ZENOH_REPLAY_RESTART_JSON,
 ];
 
 /// Maximum `status_prefix` byte length so `{prefix}-{nonce:016x}` fits inside
@@ -780,7 +783,7 @@ mod tests {
     #[test]
     fn builtin_scenarios_parse_validate_and_align_with_matrix_catalog() {
         let scenarios = builtin_scenarios().expect("all built-in scenarios must validate");
-        assert_eq!(scenarios.len(), 5);
+        assert_eq!(scenarios.len(), 6);
         let catalog = matrix_catalog();
         let mut seen = BTreeSet::new();
 
@@ -808,6 +811,7 @@ mod tests {
         assert!(matches!(builtin_scenario_for_row("M03"), Some(Ok(_))));
         assert!(matches!(builtin_scenario_for_row("M06"), Some(Ok(_))));
         assert!(matches!(builtin_scenario_for_row("M08"), Some(Ok(_))));
+        assert!(matches!(builtin_scenario_for_row("M09"), Some(Ok(_))));
     }
 
     #[test]

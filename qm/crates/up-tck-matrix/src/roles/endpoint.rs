@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use up_core::frame::{AdmissionPath, TransportOrigin};
+use up_core::time::EpochMs;
 use up_core::{EncodingId, FrameMeta, Rx, Tx, UStatusCode, UUID};
-use up_wire_e2e::ReplayWindow;
+use up_wire_e2e::{DataId, ReplayWindow};
 use up_wire_protobuf_core::PROTOBUF_WIRE_FORMAT_ID;
 
 use crate::instrumentation::{
@@ -35,9 +36,11 @@ use crate::transports::iceoryx2::{
     single_slot_shm_config,
 };
 use crate::wires::e2e::{
-    ProtectedAdmissionError, ProtectedRouteConfig, SealStatusRequest,
-    admit_protected_publish_frame_at, derive_publish_data_id, e2e_stamp_for_nonce,
-    seal_protected_status_frame, topic_payload_flip_offset,
+    ProtectedAdmissionError, ProtectedRouteConfig, SealStatusRequest, SealStatusWithStampRequest,
+    admit_protected_publish_frame_at, admit_protected_publish_frame_with_replay_at,
+    derive_publish_data_id, e2e_incarnation_for_nonce, e2e_stamp_for_nonce,
+    e2e_stamp_for_nonce_and_counter, seal_protected_status_frame,
+    seal_protected_status_frame_with_stamp, topic_payload_flip_offset,
 };
 use crate::wires::native::{
     NATIVE_COVERED_FLIP_WIRE_OFFSET, NATIVE_PROTECTED_OUTER_LEN, NATIVE_TRUNCATED_PLAIN_LEN,
@@ -50,6 +53,45 @@ use crate::wires::protobuf::{
     build_publish_attributes, current_epoch_ms, encode_attributes_wire, encode_plain_status_wire,
     fresh_uuid_v7, trigger_undersized_attributes_codec_error,
 };
+
+/// Post-restart action executed by `safety-sender` in `SenderMode::E2eRestart`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RestartSenderAction {
+    /// Send a fresh valid post-restart E2E frame (`counter = 2`, fresh `uuid2`).
+    Valid { second_nonce: u64 },
+    /// Re-publish pre-restart Frame 1 verbatim (`counter = 1`, `uuid1`), wait for
+    /// `wait_fault_judged`, then send a valid follow-up (`counter = 2`, `uuid3`).
+    ReplayThenFollowup {
+        followup_nonce: u64,
+        wait_fault_judged: String,
+        sent_followup_file: String,
+    },
+    /// Send a validly sealed frame under `wrong_data_id` (`counter = 2`, `uuid2`),
+    /// wait for `wait_fault_judged`, then send a valid follow-up (`counter = 2`, `uuid3`).
+    WrongDataIdThenFollowup {
+        wrong_data_id: u32,
+        wrong_payload_nonce: u64,
+        followup_nonce: u64,
+        wait_fault_judged: String,
+        sent_followup_file: String,
+    },
+}
+
+/// Configuration payload for `SenderMode::E2eRestart`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct E2eRestartSenderConfig {
+    pub first_uuid_msb: u64,
+    pub first_uuid_lsb: u64,
+    pub wait_qm_reaped: String,
+    pub detached_file: String,
+    pub wait_gen2_ready: String,
+    pub gen2_sender_ready_file: String,
+    pub wait_gen2_connected: String,
+    pub gen2_sent_file: String,
+    pub action: RestartSenderAction,
+}
 
 /// Operating mode and mode-specific parameters for `safety-sender`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +118,8 @@ pub enum SenderMode {
         wait_send_second: String,
         sent_second_file: String,
     },
+    /// Persistent safety sender operating across a QM worker restart (`M09`).
+    E2eRestart(Box<E2eRestartSenderConfig>),
     /// Single-slot SHM codec-abort scrub verification over `up_core::Tx::abort`.
     Abort { abort_done_file: String },
     /// Agreed-layout Native Plain (`M01`) frame exchange over aligned `iceoryx2` `Tx`.
@@ -142,6 +186,36 @@ pub struct SafetySenderSpec {
     pub timeout_ms: u64,
 }
 
+/// Per-phase report emitted by `safety-sender` in `SenderMode::E2eRestart`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartSenderReport {
+    /// Per-frame `Tx` counters for pre-restart Frame 1.
+    pub phase1_tx_counters: TxApiCounters,
+    /// Rust `GlobalAlloc` calls measured during pre-restart Frame 1 hot send.
+    pub phase1_hot_alloc_calls: usize,
+    /// Hex-encoded outer `UAttributes` metadata bytes of pre-restart Frame 1.
+    pub phase1_meta_hex: String,
+    /// Hex-encoded SHM payload bytes of pre-restart Frame 1.
+    pub phase1_egress_hex: String,
+    /// Per-frame `Tx` counters for post-restart Frame 2 (or Frame 2a on faults).
+    pub phase2_tx_counters: TxApiCounters,
+    /// Rust `GlobalAlloc` calls measured during post-restart Frame 2 hot send.
+    pub phase2_hot_alloc_calls: usize,
+    /// Hex-encoded outer `UAttributes` metadata bytes of post-restart Frame 2 (or 2a).
+    pub phase2_meta_hex: String,
+    /// Hex-encoded SHM payload bytes of post-restart Frame 2 (or 2a).
+    pub phase2_egress_hex: String,
+    /// Hex-encoded outer `UAttributes` metadata bytes of follow-up Frame 2b (fault modes).
+    #[serde(default)]
+    pub followup_meta_hex: Option<String>,
+    /// Hex-encoded SHM payload bytes of follow-up Frame 2b (fault modes).
+    #[serde(default)]
+    pub followup_egress_hex: Option<String>,
+    /// E2E `DataId` sealed into Frame 2 (or 2a).
+    pub phase2_data_id: u32,
+}
+
 /// Structured stdout report emitted by `safety-sender`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -182,6 +256,48 @@ pub struct SafetySenderReport {
     /// immediately after `MidCopySourceMutation` (`M06`).
     #[serde(default)]
     pub post_mutation_egress_hex: Option<String>,
+    /// Per-phase report emitted by `SenderMode::E2eRestart` (`M09`).
+    #[serde(default)]
+    pub restart: Option<RestartSenderReport>,
+}
+
+/// Post-restart action executed by `safety-receiver` in `ReceiverMode::E2eRestart`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RestartReceiverAction {
+    /// Admit a fresh post-restart valid frame (`counter = 2`, `uuid2`) on the persistent `ReplayWindow`.
+    Valid,
+    /// Judge a replayed Frame 1 (`counter = 1`, `uuid1`) on the persistent `ReplayWindow`,
+    /// write `fault_judged_file`, wait `wait_followup_forwarded`, then admit valid follow-up (`counter = 2`, `uuid3`).
+    ExpectReplayThenFollowup {
+        fault_judged_file: String,
+        wait_followup_forwarded: String,
+    },
+    /// Judge a wrong-Data-ID frame (`counter = 2`, `uuid2`) on the persistent `ReplayWindow`,
+    /// write `fault_judged_file`, wait `wait_followup_forwarded`, then admit valid follow-up (`counter = 2`, `uuid3`).
+    ExpectWrongDataIdThenFollowup {
+        fault_judged_file: String,
+        wait_followup_forwarded: String,
+    },
+}
+
+/// Configuration payload for `ReceiverMode::E2eRestart`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct E2eRestartReceiverConfig {
+    pub nonce: u64,
+    pub first_uuid_msb: u64,
+    pub first_uuid_lsb: u64,
+    pub declared: TopicFields,
+    pub expected_encoding: u16,
+    pub declared_data_id: Option<u32>,
+    pub phase1_done_file: String,
+    pub wait_qm_reaped: String,
+    pub detached_file: String,
+    pub wait_gen2_egress_ready: String,
+    pub gen2_connected_file: String,
+    pub wait_gen2_forwarded: String,
+    pub action: RestartReceiverAction,
 }
 
 /// Operating mode and mode-specific parameters for `safety-receiver`.
@@ -220,6 +336,8 @@ pub enum ReceiverMode {
         declared_data_id: Option<u32>,
         expect_first_frame: bool,
     },
+    /// Persistent safety receiver maintaining one `ReplayWindow` across a QM worker restart (`M09`).
+    E2eRestart(Box<E2eRestartReceiverConfig>),
     /// Single-slot SHM codec-abort zero-delivery verification over `up_core::Rx`.
     Abort {
         declared: TopicFields,
@@ -284,6 +402,69 @@ pub struct SafetyReceiverSpec {
     pub cancel_file: Option<String>,
     /// Worker timeout in milliseconds.
     pub timeout_ms: u64,
+}
+
+/// Per-phase report emitted by `safety-receiver` in `ReceiverMode::E2eRestart`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartReceiverReport {
+    /// Per-frame `Rx` counters for pre-restart Frame 1.
+    pub phase1_rx_counters: RxApiCounters,
+    /// Rust `GlobalAlloc` calls measured during pre-restart Frame 1 hot receive.
+    pub phase1_hot_alloc_calls: usize,
+    /// Observed `Held` pointer identity for pre-restart Frame 1.
+    pub phase1_held_pointer_identity: Option<PointerIdentityObservation>,
+    /// Hex-encoded outer `UAttributes` metadata bytes observed for Frame 1.
+    pub phase1_meta_hex: String,
+    /// Hex-encoded SHM wire payload bytes observed for Frame 1.
+    pub phase1_ingress_hex: String,
+    /// Hex-encoded admitted inner Protobuf payload bytes for Frame 1.
+    pub phase1_inner_hex: String,
+    /// Admitted encoding ID for Frame 1.
+    pub phase1_encoding: Option<u16>,
+    /// Admitted E2E `DataId` for Frame 1.
+    pub phase1_data_id: Option<u32>,
+    /// Persistent `ReplayWindow::floor()` after pre-restart Frame 1 admission.
+    pub pre_restart_window_floor: u64,
+    /// Persistent `ReplayWindow::high()` after pre-restart Frame 1 admission.
+    pub pre_restart_window_high: u64,
+    /// Persistent `ReplayWindow::seen_mask()` after pre-restart Frame 1 admission.
+    pub pre_restart_window_bitmap: u64,
+    /// Per-frame `Rx` counters for post-restart Frame 2 (or Frame 2a on faults).
+    pub phase2_rx_counters: RxApiCounters,
+    /// Rust `GlobalAlloc` calls measured during post-restart Frame 2 (or 2a) hot receive.
+    pub phase2_hot_alloc_calls: usize,
+    /// Observed `Held` pointer identity for post-restart Frame 2 (or 2a).
+    pub phase2_held_pointer_identity: Option<PointerIdentityObservation>,
+    /// Accepted delivery count for post-restart Frame 2 (or 2a).
+    pub phase2_delivered: u32,
+    /// Refusal tag for post-restart Frame 2 (or 2a).
+    pub phase2_refusal: String,
+    /// Hex-encoded outer `UAttributes` metadata bytes observed for post-restart Frame 2 (or 2a).
+    pub phase2_meta_hex: String,
+    /// Hex-encoded SHM wire payload bytes observed for post-restart Frame 2 (or 2a).
+    pub phase2_ingress_hex: String,
+    /// Hex-encoded admitted inner Protobuf payload bytes for post-restart Frame 2.
+    pub phase2_inner_hex: String,
+    /// Admitted encoding ID for post-restart Frame 2, if accepted.
+    pub phase2_encoding: Option<u16>,
+    /// Admitted E2E `DataId` for post-restart Frame 2, if accepted.
+    pub phase2_data_id: Option<u32>,
+    /// Wall-clock timestamp (ms) when the persistent safety receiver judged Frame 2 (or 2a).
+    pub phase2_judged_at_ms: u64,
+    /// Persistent `ReplayWindow::floor()` immediately after judging post-restart Frame 2 (or 2a).
+    pub post_restart_window_floor: u64,
+    /// Persistent `ReplayWindow::high()` immediately after judging post-restart Frame 2 (or 2a).
+    pub post_restart_window_high: u64,
+    /// Persistent `ReplayWindow::seen_mask()` immediately after judging post-restart Frame 2 (or 2a).
+    pub post_restart_window_bitmap: u64,
+    /// Whether a subsequent valid follow-up frame (Frame 2b) was cleanly admitted on the persistent window.
+    pub followup_valid_admitted: bool,
+    /// Persistent `ReplayWindow::high()` after admitting valid follow-up Frame 2b.
+    pub followup_after_high_water: u64,
+    /// Hex-encoded admitted inner Protobuf payload bytes for follow-up Frame 2b.
+    #[serde(default)]
+    pub followup_inner_hex: Option<String>,
 }
 
 /// Structured stdout report emitted by `safety-receiver`.
@@ -354,6 +535,100 @@ pub struct SafetyReceiverReport {
     /// Hex-encoded SHM wire payload bytes of frame 1 on two-frame cancel-recovery checks (`M08`).
     #[serde(default)]
     pub first_ingress_hex: Option<String>,
+    /// Per-phase report emitted by `ReceiverMode::E2eRestart` (`M09`).
+    #[serde(default)]
+    pub restart: Option<RestartReceiverReport>,
+}
+
+fn parse_u64_key(text: &str, key: &str) -> Result<u64, String> {
+    let prefix = format!("{key}=");
+    let raw = text
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .map(str::trim)
+        .ok_or_else(|| format!("missing '{key}=' in restart barrier file"))?;
+    raw.parse::<u64>()
+        .map_err(|err| format!("invalid u64 for '{key}' ('{raw}'): {err}"))
+}
+
+fn parse_uuid_from_barrier(text: &str, prefix: &str) -> Result<UUID, String> {
+    let msb = parse_u64_key(text, &format!("{prefix}_msb"))?;
+    let lsb = parse_u64_key(text, &format!("{prefix}_lsb"))?;
+    Ok(UUID::from_words(msb, lsb))
+}
+
+fn delta_tx_counters(before: &TxApiCounters, after: &TxApiCounters) -> TxApiCounters {
+    TxApiCounters {
+        prepare_tx_calls: after.prepare_tx_calls,
+        retire_tx_calls: after.retire_tx_calls.saturating_sub(before.retire_tx_calls),
+        reserve_attempts: after
+            .reserve_attempts
+            .saturating_sub(before.reserve_attempts),
+        reserve_calls: after.reserve_calls.saturating_sub(before.reserve_calls),
+        reserve_refusals: after
+            .reserve_refusals
+            .saturating_sub(before.reserve_refusals),
+        slot_mut_calls: after.slot_mut_calls.saturating_sub(before.slot_mut_calls),
+        slot_mut_refusals: after
+            .slot_mut_refusals
+            .saturating_sub(before.slot_mut_refusals),
+        commit_calls: after.commit_calls.saturating_sub(before.commit_calls),
+        commit_refusals: after.commit_refusals.saturating_sub(before.commit_refusals),
+        commit_consumed_failures: after
+            .commit_consumed_failures
+            .saturating_sub(before.commit_consumed_failures),
+        abort_calls: after.abort_calls.saturating_sub(before.abort_calls),
+        abort_refusals: after.abort_refusals.saturating_sub(before.abort_refusals),
+        abort_consumed_failures: after
+            .abort_consumed_failures
+            .saturating_sub(before.abort_consumed_failures),
+        foreign_token_refusals: after
+            .foreign_token_refusals
+            .saturating_sub(before.foreign_token_refusals),
+        committed_payload_bytes: after
+            .committed_payload_bytes
+            .saturating_sub(before.committed_payload_bytes),
+    }
+}
+
+fn delta_rx_counters(before: &RxApiCounters, after: &RxApiCounters) -> RxApiCounters {
+    RxApiCounters {
+        prepare_rx_calls: after.prepare_rx_calls,
+        prepare_rx_held_calls: after.prepare_rx_held_calls,
+        prepare_rx_source_access_calls: after.prepare_rx_source_access_calls,
+        retire_rx_calls: after.retire_rx_calls.saturating_sub(before.retire_rx_calls),
+        drain_profile_calls: after
+            .drain_profile_calls
+            .saturating_sub(before.drain_profile_calls),
+        drain_mark_calls: after
+            .drain_mark_calls
+            .saturating_sub(before.drain_mark_calls),
+        poll_calls: after.poll_calls.saturating_sub(before.poll_calls),
+        poll_hits: after.poll_hits.saturating_sub(before.poll_hits),
+        meta_calls: after.meta_calls.saturating_sub(before.meta_calls),
+        metadata_bytes_calls: after
+            .metadata_bytes_calls
+            .saturating_sub(before.metadata_bytes_calls),
+        lease_evidence_calls: after
+            .lease_evidence_calls
+            .saturating_sub(before.lease_evidence_calls),
+        lease_evidence_held_calls: after
+            .lease_evidence_held_calls
+            .saturating_sub(before.lease_evidence_held_calls),
+        lease_evidence_source_access_calls: after
+            .lease_evidence_source_access_calls
+            .saturating_sub(before.lease_evidence_source_access_calls),
+        payload_borrow_calls: after
+            .payload_borrow_calls
+            .saturating_sub(before.payload_borrow_calls),
+        copy_payload_into_calls: after
+            .copy_payload_into_calls
+            .saturating_sub(before.copy_payload_into_calls),
+        copied_payload_bytes: after
+            .copied_payload_bytes
+            .saturating_sub(before.copied_payload_bytes),
+        release_calls: after.release_calls.saturating_sub(before.release_calls),
+    }
 }
 
 struct DoneFileGuard<'a> {
@@ -629,6 +904,334 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                 cold_alloc_calls: cold_alloc.alloc_calls,
                 first_meta_hex: Some(encode_hex(&sealed1.meta_bytes)),
                 first_egress_hex: Some(encode_hex(&sealed1.framed_payload)),
+                ..Default::default()
+            })?;
+            drop(tx);
+            Ok(())
+        }
+        SenderMode::E2eRestart(restart_cfg) => {
+            let E2eRestartSenderConfig {
+                first_uuid_msb,
+                first_uuid_lsb,
+                wait_qm_reaped,
+                detached_file,
+                wait_gen2_ready,
+                gen2_sender_ready_file,
+                wait_gen2_connected,
+                gen2_sent_file,
+                action,
+            } = restart_cfg.as_ref();
+            let first_uuid = UUID::from_words(*first_uuid_msb, *first_uuid_lsb);
+            let stamp1 = e2e_stamp_for_nonce_and_counter(spec.nonce, 1)?;
+            let sealed1 = seal_protected_status_frame_with_stamp(
+                &SealStatusWithStampRequest {
+                    source_topic: &topic,
+                    encoding,
+                    ttl_ms: spec.ttl_ms,
+                    uuid: first_uuid,
+                    nonce: spec.nonce,
+                    status_prefix: &spec.status_prefix,
+                    stamp: stamp1,
+                    seal_data_id_override: None,
+                },
+                "safety-sender-e2e-restart-1",
+            )?;
+            let attrs1 = build_publish_attributes(first_uuid, &topic, encoding, spec.ttl_ms)?;
+            let frame_meta1 = FrameMeta::<0, 0>::describe(
+                &attrs1.as_attributes_ref(),
+                Some(&sealed1.framed_payload),
+                PROTOBUF_WIRE_FORMAT_ID,
+            )
+            .map_err(|code| format!("FrameMeta::describe(restart-1) failed: {code:?}"))?;
+
+            let cfg = default_shm_config(&spec.service, &spec.root);
+            let mut tx = CountingTx::new(open_m03_publisher::<4>(
+                &cfg,
+                TransportOrigin(spec.origin),
+                "safety-sender-e2e-restart",
+            )?);
+            let route = prepare_publish_tx_route(&mut tx, &topic, "safety-sender-e2e-restart")?;
+            let (warm1, cold1) = measure_cold_alloc_window(|| tx.inner().update_connections());
+            warm1.map_err(|err| format!("safety-sender-e2e-restart warm1: {err}"))?;
+            write_ready_file_atomic(Path::new(&spec.sender_ready_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_connected), cancel, timeout)?;
+
+            let tx_before_p1 = tx.counters();
+            let meta_ref1 = frame_meta1.as_frame_ref();
+            let hot1 = publish_over_tx_hot(
+                &mut tx,
+                route,
+                &meta_ref1,
+                Some(&sealed1.meta_bytes),
+                &sealed1.framed_payload,
+                "safety-sender-e2e-restart-1",
+            )?;
+            let tx_after_p1 = tx.counters();
+            let phase1_tx_counters = delta_tx_counters(&tx_before_p1, &tx_after_p1);
+            let phase1_meta_hex = encode_hex(&sealed1.meta_bytes);
+            let phase1_egress_hex = encode_hex(&sealed1.framed_payload);
+            write_ready_file_atomic(Path::new(&spec.sent_file), &format!("pid={pid}\n"))?;
+
+            // Wait for parent harness to reap pre-restart QM workers and mint post-restart UUIDs.
+            let barrier_text =
+                wait_for_ready_or_cancel(Path::new(wait_qm_reaped), cancel, timeout)?;
+            let (detach_res, cold2) = measure_cold_alloc_window(|| tx.inner().update_connections());
+            detach_res.map_err(|err| format!("safety-sender-e2e-restart detach: {err}"))?;
+            write_ready_file_atomic(Path::new(detached_file), &format!("pid={pid}\n"))?;
+
+            let _ = wait_for_ready_or_cancel(Path::new(wait_gen2_ready), cancel, timeout)?;
+            let (warm2, cold3) = measure_cold_alloc_window(|| tx.inner().update_connections());
+            warm2.map_err(|err| format!("safety-sender-e2e-restart warm2: {err}"))?;
+            write_ready_file_atomic(Path::new(gen2_sender_ready_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_or_cancel(Path::new(wait_gen2_connected), cancel, timeout)?;
+
+            let stamp2 = e2e_stamp_for_nonce_and_counter(spec.nonce, 2)?;
+            let (
+                committed,
+                phase2_tx_counters,
+                phase2_hot_alloc_calls,
+                phase2_meta_hex,
+                phase2_egress_hex,
+                phase2_data_id,
+                followup_meta_hex,
+                followup_egress_hex,
+            ) = match action {
+                RestartSenderAction::Valid { second_nonce } => {
+                    let uuid2 = parse_uuid_from_barrier(&barrier_text, "uuid2")?;
+                    let sealed2 = seal_protected_status_frame_with_stamp(
+                        &SealStatusWithStampRequest {
+                            source_topic: &topic,
+                            encoding,
+                            ttl_ms: spec.ttl_ms,
+                            uuid: uuid2,
+                            nonce: *second_nonce,
+                            status_prefix: &spec.status_prefix,
+                            stamp: stamp2,
+                            seal_data_id_override: None,
+                        },
+                        "safety-sender-e2e-restart-2",
+                    )?;
+                    let attrs2 = build_publish_attributes(uuid2, &topic, encoding, spec.ttl_ms)?;
+                    let frame_meta2 = FrameMeta::<0, 0>::describe(
+                        &attrs2.as_attributes_ref(),
+                        Some(&sealed2.framed_payload),
+                        PROTOBUF_WIRE_FORMAT_ID,
+                    )
+                    .map_err(|code| format!("FrameMeta::describe(restart-2) failed: {code:?}"))?;
+                    let tx_before_p2 = tx.counters();
+                    let meta_ref2 = frame_meta2.as_frame_ref();
+                    let hot2 = publish_over_tx_hot(
+                        &mut tx,
+                        route,
+                        &meta_ref2,
+                        Some(&sealed2.meta_bytes),
+                        &sealed2.framed_payload,
+                        "safety-sender-e2e-restart-2",
+                    )?;
+                    let tx_after_p2 = tx.counters();
+                    write_ready_file_atomic(Path::new(gen2_sent_file), &format!("pid={pid}\n"))?;
+                    (
+                        2_u32,
+                        delta_tx_counters(&tx_before_p2, &tx_after_p2),
+                        hot2.alloc_calls,
+                        encode_hex(&sealed2.meta_bytes),
+                        encode_hex(&sealed2.framed_payload),
+                        sealed2.data_id.raw,
+                        None,
+                        None,
+                    )
+                }
+                RestartSenderAction::ReplayThenFollowup {
+                    followup_nonce,
+                    wait_fault_judged,
+                    sent_followup_file,
+                } => {
+                    let uuid3 = parse_uuid_from_barrier(&barrier_text, "uuid3")?;
+                    // Replay exact Frame 1 bytes and metadata immediately post-restart before any counter-2 frame.
+                    let tx_before_p2 = tx.counters();
+                    let hot2 = publish_over_tx_hot(
+                        &mut tx,
+                        route,
+                        &meta_ref1,
+                        Some(&sealed1.meta_bytes),
+                        &sealed1.framed_payload,
+                        "safety-sender-e2e-restart-replay",
+                    )?;
+                    let tx_after_p2 = tx.counters();
+                    write_ready_file_atomic(Path::new(gen2_sent_file), &format!("pid={pid}\n"))?;
+
+                    let _ =
+                        wait_for_ready_or_cancel(Path::new(wait_fault_judged), cancel, timeout)?;
+                    let sealed3 = seal_protected_status_frame_with_stamp(
+                        &SealStatusWithStampRequest {
+                            source_topic: &topic,
+                            encoding,
+                            ttl_ms: spec.ttl_ms,
+                            uuid: uuid3,
+                            nonce: *followup_nonce,
+                            status_prefix: &spec.status_prefix,
+                            stamp: stamp2,
+                            seal_data_id_override: None,
+                        },
+                        "safety-sender-e2e-restart-replay-followup",
+                    )?;
+                    let attrs3 = build_publish_attributes(uuid3, &topic, encoding, spec.ttl_ms)?;
+                    let frame_meta3 = FrameMeta::<0, 0>::describe(
+                        &attrs3.as_attributes_ref(),
+                        Some(&sealed3.framed_payload),
+                        PROTOBUF_WIRE_FORMAT_ID,
+                    )
+                    .map_err(|code| {
+                        format!("FrameMeta::describe(replay-followup) failed: {code:?}")
+                    })?;
+                    let meta_ref3 = frame_meta3.as_frame_ref();
+                    let _hot3 = publish_over_tx_hot(
+                        &mut tx,
+                        route,
+                        &meta_ref3,
+                        Some(&sealed3.meta_bytes),
+                        &sealed3.framed_payload,
+                        "safety-sender-e2e-restart-replay-followup",
+                    )?;
+                    write_ready_file_atomic(
+                        Path::new(sent_followup_file),
+                        &format!("pid={pid}\n"),
+                    )?;
+                    (
+                        3_u32,
+                        delta_tx_counters(&tx_before_p2, &tx_after_p2),
+                        hot2.alloc_calls,
+                        phase1_meta_hex.clone(),
+                        phase1_egress_hex.clone(),
+                        sealed1.data_id.raw,
+                        Some(encode_hex(&sealed3.meta_bytes)),
+                        Some(encode_hex(&sealed3.framed_payload)),
+                    )
+                }
+                RestartSenderAction::WrongDataIdThenFollowup {
+                    wrong_data_id,
+                    wrong_payload_nonce,
+                    followup_nonce,
+                    wait_fault_judged,
+                    sent_followup_file,
+                } => {
+                    let uuid2 = parse_uuid_from_barrier(&barrier_text, "uuid2")?;
+                    let uuid3 = parse_uuid_from_barrier(&barrier_text, "uuid3")?;
+                    let sealed_wrong = seal_protected_status_frame_with_stamp(
+                        &SealStatusWithStampRequest {
+                            source_topic: &topic,
+                            encoding,
+                            ttl_ms: spec.ttl_ms,
+                            uuid: uuid2,
+                            nonce: *wrong_payload_nonce,
+                            status_prefix: &spec.status_prefix,
+                            stamp: stamp2,
+                            seal_data_id_override: Some(DataId::new(*wrong_data_id)),
+                        },
+                        "safety-sender-e2e-restart-wrong-did",
+                    )?;
+                    let attrs2 = build_publish_attributes(uuid2, &topic, encoding, spec.ttl_ms)?;
+                    let frame_meta2 = FrameMeta::<0, 0>::describe(
+                        &attrs2.as_attributes_ref(),
+                        Some(&sealed_wrong.framed_payload),
+                        PROTOBUF_WIRE_FORMAT_ID,
+                    )
+                    .map_err(|code| format!("FrameMeta::describe(wrong-did) failed: {code:?}"))?;
+                    let tx_before_p2 = tx.counters();
+                    let meta_ref2 = frame_meta2.as_frame_ref();
+                    let hot2 = publish_over_tx_hot(
+                        &mut tx,
+                        route,
+                        &meta_ref2,
+                        Some(&sealed_wrong.meta_bytes),
+                        &sealed_wrong.framed_payload,
+                        "safety-sender-e2e-restart-wrong-did",
+                    )?;
+                    let tx_after_p2 = tx.counters();
+                    write_ready_file_atomic(Path::new(gen2_sent_file), &format!("pid={pid}\n"))?;
+
+                    let _ =
+                        wait_for_ready_or_cancel(Path::new(wait_fault_judged), cancel, timeout)?;
+                    let sealed3 = seal_protected_status_frame_with_stamp(
+                        &SealStatusWithStampRequest {
+                            source_topic: &topic,
+                            encoding,
+                            ttl_ms: spec.ttl_ms,
+                            uuid: uuid3,
+                            nonce: *followup_nonce,
+                            status_prefix: &spec.status_prefix,
+                            stamp: stamp2,
+                            seal_data_id_override: None,
+                        },
+                        "safety-sender-e2e-restart-wrong-did-followup",
+                    )?;
+                    let attrs3 = build_publish_attributes(uuid3, &topic, encoding, spec.ttl_ms)?;
+                    let frame_meta3 = FrameMeta::<0, 0>::describe(
+                        &attrs3.as_attributes_ref(),
+                        Some(&sealed3.framed_payload),
+                        PROTOBUF_WIRE_FORMAT_ID,
+                    )
+                    .map_err(|code| {
+                        format!("FrameMeta::describe(wrong-did-followup) failed: {code:?}")
+                    })?;
+                    let meta_ref3 = frame_meta3.as_frame_ref();
+                    let _hot3 = publish_over_tx_hot(
+                        &mut tx,
+                        route,
+                        &meta_ref3,
+                        Some(&sealed3.meta_bytes),
+                        &sealed3.framed_payload,
+                        "safety-sender-e2e-restart-wrong-did-followup",
+                    )?;
+                    write_ready_file_atomic(
+                        Path::new(sent_followup_file),
+                        &format!("pid={pid}\n"),
+                    )?;
+                    (
+                        3_u32,
+                        delta_tx_counters(&tx_before_p2, &tx_after_p2),
+                        hot2.alloc_calls,
+                        encode_hex(&sealed_wrong.meta_bytes),
+                        encode_hex(&sealed_wrong.framed_payload),
+                        sealed_wrong.data_id.raw,
+                        Some(encode_hex(&sealed3.meta_bytes)),
+                        Some(encode_hex(&sealed3.framed_payload)),
+                    )
+                }
+            };
+
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_done), cancel, timeout)?;
+            tx.retire_tx(route).map_err(|code| {
+                format!("safety-sender-e2e-restart Tx::retire_tx failed: {code:?}")
+            })?;
+
+            emit_worker_report(&SafetySenderReport {
+                pid,
+                origin: tx.inner().origin().0,
+                committed,
+                encoding: spec.encoding_id,
+                data_id: Some(sealed1.data_id.raw),
+                meta_hex: phase2_meta_hex.clone(),
+                egress_hex: phase2_egress_hex.clone(),
+                tx_counters: tx.counters(),
+                hot_alloc_calls: hot1.alloc_calls.max(phase2_hot_alloc_calls),
+                cold_alloc_calls: cold1
+                    .alloc_calls
+                    .saturating_add(cold2.alloc_calls)
+                    .saturating_add(cold3.alloc_calls),
+                restart: Some(RestartSenderReport {
+                    phase1_tx_counters,
+                    phase1_hot_alloc_calls: hot1.alloc_calls,
+                    phase1_meta_hex,
+                    phase1_egress_hex,
+                    phase2_tx_counters,
+                    phase2_hot_alloc_calls,
+                    phase2_meta_hex,
+                    phase2_egress_hex,
+                    followup_meta_hex,
+                    followup_egress_hex,
+                    phase2_data_id,
+                }),
                 ..Default::default()
             })?;
             drop(tx);
@@ -1347,6 +1950,417 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 first_inner_hex,
                 first_meta_hex,
                 first_ingress_hex,
+                ..Default::default()
+            })?;
+            done_guard.finish()
+        }
+        ReceiverMode::E2eRestart(restart_cfg) => {
+            let E2eRestartReceiverConfig {
+                nonce,
+                first_uuid_msb,
+                first_uuid_lsb,
+                declared,
+                expected_encoding,
+                declared_data_id,
+                phase1_done_file,
+                wait_qm_reaped,
+                detached_file,
+                wait_gen2_egress_ready,
+                gen2_connected_file,
+                wait_gen2_forwarded,
+                action,
+            } = *restart_cfg;
+            let route_cfg = ProtectedRouteConfig::for_publish_topic(
+                declared.to_uri()?,
+                EncodingId(expected_encoding),
+            )?;
+            if let Some(expected_id) = declared_data_id
+                && route_cfg.declared_data_id.raw != expected_id
+            {
+                return Err(format!(
+                    "configured declared_data_id 0x{expected_id:08x} disagrees with derived 0x{:08x}",
+                    route_cfg.declared_data_id.raw
+                ));
+            }
+            let expected_incarnation = e2e_incarnation_for_nonce(nonce)?;
+            let first_uuid = UUID::from_words(first_uuid_msb, first_uuid_lsb);
+
+            let mut rx = CountingRx::new(open_m03_subscriber::<4>(
+                &default_shm_config(&spec.service, &spec.root),
+                TransportOrigin(spec.origin),
+                "safety-receiver-e2e-restart",
+            )?);
+            let route = prepare_publish_rx_route(
+                &mut rx,
+                &route_cfg.declared_source,
+                "safety-receiver-e2e-restart",
+            )?;
+            write_ready_file_atomic(Path::new(&spec.ready_file), &format!("pid={pid}\n"))?;
+
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sender_ready), cancel, timeout)?;
+            let (warm1, cold1) = measure_cold_alloc_window(|| rx.inner().update_connections());
+            warm1.map_err(|err| format!("safety-receiver-e2e-restart warm1: {err}"))?;
+            write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), cancel, timeout)?;
+
+            // Persistent ReplayWindow owned by this single safety-receiver process across QM restart.
+            let mut window: Option<ReplayWindow> = None;
+
+            let rx_before_p1 = rx.counters();
+            let (frame1, hot1) = receive_over_rx_hot(&mut rx, route).map_err(|err| {
+                format!(
+                    "safety-receiver-e2e-restart phase1 {} failed: {:?}",
+                    err.detail, err.status
+                )
+            })?;
+            let rx_after_p1 = rx.counters();
+            let phase1_rx_counters = delta_rx_counters(&rx_before_p1, &rx_after_p1);
+            let meta1_slice = &frame1.metadata[..frame1.metadata_len];
+            let payload1_slice = &frame1.payload[..frame1.payload_len];
+            let phase1_meta_hex = encode_hex(meta1_slice);
+            let phase1_ingress_hex = encode_hex(payload1_slice);
+            let now1 = current_epoch_ms()?;
+            let admitted1 = admit_protected_publish_frame_with_replay_at(
+                &route_cfg,
+                first_uuid,
+                expected_incarnation,
+                &mut window,
+                meta1_slice,
+                payload1_slice,
+                now1,
+            )
+            .map_err(|err| {
+                format!(
+                    "safety-receiver-e2e-restart phase1 admission refused ({}): {err}",
+                    err.tag()
+                )
+            })?;
+            let win1 = window
+                .as_ref()
+                .ok_or("persistent ReplayWindow was not initialized after phase1 admission")?;
+            let pre_restart_window_floor = win1.floor().get();
+            let pre_restart_window_high = win1.high().get();
+            let pre_restart_window_bitmap = win1.seen_mask();
+
+            // Signal Gen 1 QM workers to retire cleanly and wait for parent reap barrier.
+            write_ready_file_atomic(Path::new(&phase1_done_file), &format!("pid={pid}\n"))?;
+            let barrier_text =
+                wait_for_ready_or_cancel(Path::new(&wait_qm_reaped), cancel, timeout)?;
+            let (detach_res, cold2) = measure_cold_alloc_window(|| rx.inner().update_connections());
+            detach_res.map_err(|err| format!("safety-receiver-e2e-restart detach: {err}"))?;
+            write_ready_file_atomic(Path::new(&detached_file), &format!("pid={pid}\n"))?;
+
+            // Reconnect the SAME persistent SHM subscriber to replacement Gen 2 QM egress publisher.
+            let _ = wait_for_ready_or_cancel(Path::new(&wait_gen2_egress_ready), cancel, timeout)?;
+            let (warm2, cold3) = measure_cold_alloc_window(|| rx.inner().update_connections());
+            warm2.map_err(|err| format!("safety-receiver-e2e-restart warm2: {err}"))?;
+            write_ready_file_atomic(Path::new(&gen2_connected_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_or_cancel(Path::new(&wait_gen2_forwarded), cancel, timeout)?;
+
+            let rx_before_p2 = rx.counters();
+            let (frame2, hot2) = receive_over_rx_hot(&mut rx, route).map_err(|err| {
+                format!(
+                    "safety-receiver-e2e-restart phase2 {} failed: {:?}",
+                    err.detail, err.status
+                )
+            })?;
+            let rx_after_p2 = rx.counters();
+            let phase2_rx_counters = delta_rx_counters(&rx_before_p2, &rx_after_p2);
+            let meta2_slice = &frame2.metadata[..frame2.metadata_len];
+            let payload2_slice = &frame2.payload[..frame2.payload_len];
+            let phase2_meta_hex = encode_hex(meta2_slice);
+            let phase2_ingress_hex = encode_hex(payload2_slice);
+            let phase2_judged_at_ms = current_epoch_ms()?.as_millis();
+            let now2 = EpochMs::from_millis(phase2_judged_at_ms);
+
+            let (
+                phase2_delivered,
+                phase2_refusal,
+                phase2_encoding,
+                phase2_data_id,
+                phase2_inner_hex,
+                post_restart_window_floor,
+                post_restart_window_high,
+                post_restart_window_bitmap,
+                replay_window_snap,
+                followup_valid_admitted,
+                followup_after_high_water,
+                followup_inner_hex,
+            ) = match action {
+                RestartReceiverAction::Valid => {
+                    let uuid2 = parse_uuid_from_barrier(&barrier_text, "uuid2")?;
+                    let adm2 = admit_protected_publish_frame_with_replay_at(
+                        &route_cfg,
+                        uuid2,
+                        expected_incarnation,
+                        &mut window,
+                        meta2_slice,
+                        payload2_slice,
+                        now2,
+                    );
+                    let (p2_floor, p2_high, p2_mask) = window.as_ref().map_or((0, 0, 0), |w| {
+                        (w.floor().get(), w.high().get(), w.seen_mask())
+                    });
+                    match adm2 {
+                        Ok(admitted2) => (
+                            1_u32,
+                            "none".to_owned(),
+                            Some(admitted2.encoding.0),
+                            Some(admitted2.data_id.raw),
+                            encode_hex(&admitted2.inner_bytes),
+                            p2_floor,
+                            p2_high,
+                            p2_mask,
+                            None,
+                            false,
+                            0_u64,
+                            None,
+                        ),
+                        Err(err) => (
+                            0_u32,
+                            err.tag().to_owned(),
+                            None,
+                            None,
+                            String::new(),
+                            p2_floor,
+                            p2_high,
+                            p2_mask,
+                            None,
+                            false,
+                            0_u64,
+                            None,
+                        ),
+                    }
+                }
+                RestartReceiverAction::ExpectReplayThenFollowup {
+                    fault_judged_file,
+                    wait_followup_forwarded,
+                } => {
+                    let uuid3 = parse_uuid_from_barrier(&barrier_text, "uuid3")?;
+                    let (before_high, before_mask) = window
+                        .as_ref()
+                        .map_or((0, 0), |w| (w.high().get(), w.seen_mask()));
+                    let adm2 = admit_protected_publish_frame_with_replay_at(
+                        &route_cfg,
+                        first_uuid,
+                        expected_incarnation,
+                        &mut window,
+                        meta2_slice,
+                        payload2_slice,
+                        now2,
+                    );
+                    let (p2_floor, p2_high, p2_mask) = window.as_ref().map_or((0, 0, 0), |w| {
+                        (w.floor().get(), w.high().get(), w.seen_mask())
+                    });
+                    let (p2_deliv, p2_refusal, p2_enc, p2_did, p2_inner) = match adm2 {
+                        Ok(a) => (
+                            1_u32,
+                            "none".to_owned(),
+                            Some(a.encoding.0),
+                            Some(a.data_id.raw),
+                            encode_hex(&a.inner_bytes),
+                        ),
+                        Err(ProtectedAdmissionError::ReplayViolation(_)) => (
+                            0_u32,
+                            "replay_violation".to_owned(),
+                            None,
+                            None,
+                            String::new(),
+                        ),
+                        Err(other) => (0_u32, other.tag().to_owned(), None, None, String::new()),
+                    };
+                    let snap = ReplayWindowSnapshot {
+                        before_high_water: before_high,
+                        after_high_water: p2_high,
+                        before_bitmap: before_mask,
+                        after_bitmap: p2_mask,
+                    };
+                    write_ready_file_atomic(
+                        Path::new(&fault_judged_file),
+                        &format!("pid={pid}\n"),
+                    )?;
+                    let _ = wait_for_ready_or_cancel(
+                        Path::new(&wait_followup_forwarded),
+                        cancel,
+                        timeout,
+                    )?;
+                    let (frame3, _hot3) = receive_over_rx_hot(&mut rx, route).map_err(|err| {
+                        format!(
+                            "safety-receiver-e2e-restart replay-followup {} failed: {:?}",
+                            err.detail, err.status
+                        )
+                    })?;
+                    let meta3_slice = &frame3.metadata[..frame3.metadata_len];
+                    let payload3_slice = &frame3.payload[..frame3.payload_len];
+                    let now3 = current_epoch_ms()?;
+                    let (fu_ok, fu_inner) = match admit_protected_publish_frame_with_replay_at(
+                        &route_cfg,
+                        uuid3,
+                        expected_incarnation,
+                        &mut window,
+                        meta3_slice,
+                        payload3_slice,
+                        now3,
+                    ) {
+                        Ok(a3) => (true, Some(encode_hex(&a3.inner_bytes))),
+                        Err(_) => (false, None),
+                    };
+                    let fu_high = window.as_ref().map_or(0, |w| w.high().get());
+                    (
+                        p2_deliv,
+                        p2_refusal,
+                        p2_enc,
+                        p2_did,
+                        p2_inner,
+                        p2_floor,
+                        p2_high,
+                        p2_mask,
+                        Some(snap),
+                        fu_ok,
+                        fu_high,
+                        fu_inner,
+                    )
+                }
+                RestartReceiverAction::ExpectWrongDataIdThenFollowup {
+                    fault_judged_file,
+                    wait_followup_forwarded,
+                } => {
+                    let uuid2 = parse_uuid_from_barrier(&barrier_text, "uuid2")?;
+                    let uuid3 = parse_uuid_from_barrier(&barrier_text, "uuid3")?;
+                    let (before_high, before_mask) = window
+                        .as_ref()
+                        .map_or((0, 0), |w| (w.high().get(), w.seen_mask()));
+                    let adm2 = admit_protected_publish_frame_with_replay_at(
+                        &route_cfg,
+                        uuid2,
+                        expected_incarnation,
+                        &mut window,
+                        meta2_slice,
+                        payload2_slice,
+                        now2,
+                    );
+                    let (p2_floor, p2_high, p2_mask) = window.as_ref().map_or((0, 0, 0), |w| {
+                        (w.floor().get(), w.high().get(), w.seen_mask())
+                    });
+                    let (p2_deliv, p2_refusal, p2_enc, p2_did, p2_inner) = match adm2 {
+                        Ok(a) => (
+                            1_u32,
+                            "none".to_owned(),
+                            Some(a.encoding.0),
+                            Some(a.data_id.raw),
+                            encode_hex(&a.inner_bytes),
+                        ),
+                        Err(ProtectedAdmissionError::WrongDataId(_)) => {
+                            (0_u32, "wrong_data_id".to_owned(), None, None, String::new())
+                        }
+                        Err(other) => (0_u32, other.tag().to_owned(), None, None, String::new()),
+                    };
+                    let snap = ReplayWindowSnapshot {
+                        before_high_water: before_high,
+                        after_high_water: p2_high,
+                        before_bitmap: before_mask,
+                        after_bitmap: p2_mask,
+                    };
+                    write_ready_file_atomic(
+                        Path::new(&fault_judged_file),
+                        &format!("pid={pid}\n"),
+                    )?;
+                    let _ = wait_for_ready_or_cancel(
+                        Path::new(&wait_followup_forwarded),
+                        cancel,
+                        timeout,
+                    )?;
+                    let (frame3, _hot3) = receive_over_rx_hot(&mut rx, route).map_err(|err| {
+                        format!(
+                            "safety-receiver-e2e-restart wrong-did-followup {} failed: {:?}",
+                            err.detail, err.status
+                        )
+                    })?;
+                    let meta3_slice = &frame3.metadata[..frame3.metadata_len];
+                    let payload3_slice = &frame3.payload[..frame3.payload_len];
+                    let now3 = current_epoch_ms()?;
+                    let (fu_ok, fu_inner) = match admit_protected_publish_frame_with_replay_at(
+                        &route_cfg,
+                        uuid3,
+                        expected_incarnation,
+                        &mut window,
+                        meta3_slice,
+                        payload3_slice,
+                        now3,
+                    ) {
+                        Ok(a3) => (true, Some(encode_hex(&a3.inner_bytes))),
+                        Err(_) => (false, None),
+                    };
+                    let fu_high = window.as_ref().map_or(0, |w| w.high().get());
+                    (
+                        p2_deliv,
+                        p2_refusal,
+                        p2_enc,
+                        p2_did,
+                        p2_inner,
+                        p2_floor,
+                        p2_high,
+                        p2_mask,
+                        Some(snap),
+                        fu_ok,
+                        fu_high,
+                        fu_inner,
+                    )
+                }
+            };
+
+            rx.retire_rx(route).map_err(|code| {
+                format!("safety-receiver-e2e-restart Rx::retire_rx failed: {code:?}")
+            })?;
+
+            emit_worker_report(&SafetyReceiverReport {
+                pid,
+                origin: rx.inner().origin().0,
+                delivered: phase2_delivered,
+                refusal: phase2_refusal.clone(),
+                encoding: phase2_encoding,
+                data_id: phase2_data_id,
+                meta_hex: phase2_meta_hex.clone(),
+                ingress_hex: phase2_ingress_hex.clone(),
+                inner_hex: phase2_inner_hex.clone(),
+                rx_counters: rx.counters(),
+                hot_alloc_calls: hot1.alloc_calls.max(hot2.alloc_calls),
+                cold_alloc_calls: cold1
+                    .alloc_calls
+                    .saturating_add(cold2.alloc_calls)
+                    .saturating_add(cold3.alloc_calls),
+                held_pointer_identity: Some(frame2.pointer_identity),
+                replay_window: replay_window_snap,
+                restart: Some(RestartReceiverReport {
+                    phase1_rx_counters,
+                    phase1_hot_alloc_calls: hot1.alloc_calls,
+                    phase1_held_pointer_identity: Some(frame1.pointer_identity),
+                    phase1_meta_hex,
+                    phase1_ingress_hex,
+                    phase1_inner_hex: encode_hex(&admitted1.inner_bytes),
+                    phase1_encoding: Some(admitted1.encoding.0),
+                    phase1_data_id: Some(admitted1.data_id.raw),
+                    pre_restart_window_floor,
+                    pre_restart_window_high,
+                    pre_restart_window_bitmap,
+                    phase2_rx_counters,
+                    phase2_hot_alloc_calls: hot2.alloc_calls,
+                    phase2_held_pointer_identity: Some(frame2.pointer_identity),
+                    phase2_delivered,
+                    phase2_refusal,
+                    phase2_meta_hex,
+                    phase2_ingress_hex,
+                    phase2_inner_hex,
+                    phase2_encoding,
+                    phase2_data_id,
+                    phase2_judged_at_ms,
+                    post_restart_window_floor,
+                    post_restart_window_high,
+                    post_restart_window_bitmap,
+                    followup_valid_admitted,
+                    followup_after_high_water,
+                    followup_inner_hex,
+                }),
                 ..Default::default()
             })?;
             done_guard.finish()

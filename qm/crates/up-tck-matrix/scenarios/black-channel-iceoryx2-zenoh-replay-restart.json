@@ -1,0 +1,43 @@
+{
+  "name": "black-channel-iceoryx2-zenoh-replay-restart",
+  "row_id": "M09",
+  "topology": "black_channel_four_process",
+  "wire": "protobuf",
+  "ingress_transport": "iceoryx2",
+  "classic_transport": "zenoh",
+  "egress_transport": "iceoryx2",
+  "verify_outer_metadata_equality": true,
+  "restart_qm_workers": true,
+  "route": {
+    "authority": "veh.tck",
+    "type_id": "0x10AB",
+    "instance_id": 1,
+    "major_version": 1,
+    "resource_id": "0x8001",
+    "ttl_ms": 30000,
+    "protected_encoding_id": "0xF102"
+  },
+  "subcases": [
+    {
+      "id": "black_channel_replay_survives_qm_restart",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-m09-replay-restart",
+      "hop_ids": [
+        "iceoryx2_ingress_to_qm_streamer",
+        "qm_streamer_to_iceoryx2_egress"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "kind": "replay",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-m09-replay"
+    },
+    {
+      "kind": "wrong_data_id",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-m09-wrong-did"
+    }
+  ]
+}

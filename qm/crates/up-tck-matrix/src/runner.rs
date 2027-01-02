@@ -12,7 +12,8 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -29,20 +30,23 @@ use crate::evaluator::evaluate_row;
 use crate::instrumentation::RxApiCounters;
 use crate::model::{
     AbortScrubEvidence, BitFlipEvidence, BlackChannelFrameEvidence, CancelRecoveryEvidence,
-    DeliveryObservation, FaultCheckEvidence, FaultInjectionKind, HopInstrumentation,
-    KeyMutationEvidence, MatrixRowResult, MatrixRowSpec, MidCopySourceMutationEvidence,
-    PreFaultE2eFrameEvidence, ProbeEvidence, ProbeOutcome, RefusalCause, SubcaseKind,
-    SubcaseObservation, SubcaseProtection, TraitOp, TraitPathRefusalEvidence, TraitRefusalOutcome,
-    VerificationTool,
+    DeliveryObservation, FaultCheckEvidence, FaultInjectionKind, FrameObservation,
+    HopInstrumentation, KeyMutationEvidence, MatrixRowResult, MatrixRowSpec,
+    MidCopySourceMutationEvidence, PreFaultE2eFrameEvidence, ProbeEvidence, ProbeOutcome,
+    QmRestartEvidence, RefusalCause, ReplayRestartEvidence, SubcaseKind, SubcaseObservation,
+    SubcaseProtection, TraitOp, TraitPathRefusalEvidence, TraitRefusalOutcome, VerificationTool,
+    WrongDataIdEvidence,
 };
 use crate::process_harness::{
-    ChildKillGuard, PrivateTempDir, WORKER_STDIN_SHUTDOWN_ENV, decode_hex, next_fresh_nonce,
-    resolve_self_matrix_binary, shutdown_remaining_workers, wait_group_bounded_with_cancel,
+    BoundedChildOutput, ChildKillGuard, PrivateTempDir, WORKER_STDIN_SHUTDOWN_ENV, decode_hex,
+    next_fresh_nonce, resolve_self_matrix_binary, shutdown_remaining_workers,
+    wait_group_bounded_with_cancel, write_ready_file_atomic,
 };
 use crate::roles::WORKER_REPORT_PREFIX;
 use crate::roles::endpoint::{
-    ReceiverMode, SafetyReceiverReport, SafetyReceiverSpec, SafetySenderReport, SafetySenderSpec,
-    SenderMode,
+    E2eRestartReceiverConfig, E2eRestartSenderConfig, ReceiverMode, RestartReceiverAction,
+    RestartSenderAction, SafetyReceiverReport, SafetyReceiverSpec, SafetySenderReport,
+    SafetySenderSpec, SenderMode,
 };
 use crate::roles::qm_streamer::{
     ObservedExposure, QmEgressMode, QmIngressMode, QmStreamerEgressReport, QmStreamerEgressSpec,
@@ -55,8 +59,8 @@ use crate::scenario::{
 };
 use crate::transports::iceoryx2::prepare_shm_subdir;
 use crate::wires::e2e::{
-    ProtectedRouteConfig, admit_protected_publish_frame_at, e2e_stamp_for_nonce,
-    topic_payload_flip_offset,
+    ProtectedRouteConfig, admit_protected_publish_frame_at, derive_publish_data_id,
+    e2e_stamp_for_nonce, e2e_stamp_for_nonce_and_counter, topic_payload_flip_offset,
 };
 use crate::wires::native::{
     NATIVE_COVERED_FLIP_WIRE_OFFSET, NATIVE_COVERED_SPANS, NATIVE_E2E_PROFILE1_ENCODING,
@@ -71,9 +75,11 @@ use crate::wires::protobuf::{
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAMER_TIMEOUT: Duration = Duration::from_secs(12);
 const BLACK_CHANNEL_TIMEOUT: Duration = Duration::from_secs(18);
+const BLACK_CHANNEL_RESTART_TIMEOUT: Duration = Duration::from_secs(24);
 const DIRECT_WORKER_MS: u64 = 8_000;
 const STREAMER_WORKER_MS: u64 = 10_000;
 const BLACK_CHANNEL_WORKER_MS: u64 = 15_000;
+const BLACK_CHANNEL_RESTART_WORKER_MS: u64 = 20_000;
 
 const SENDER_ORIGIN: u32 = 1;
 const RECEIVER_ORIGIN: u32 = 2;
@@ -1747,6 +1753,1445 @@ fn run_black_channel_exchange(
         egress,
         rx,
     })
+}
+
+#[derive(Clone, Copy)]
+enum BlackChannelRestartCase {
+    Positive,
+    Replay,
+    WrongDataId,
+}
+
+struct BlackChannelRestartExchange {
+    nonce: u64,
+    second_nonce: Option<u64>,
+    followup_nonce: Option<u64>,
+    first_uuid: UUID,
+    uuid2: Option<UUID>,
+    uuid3: Option<UUID>,
+    encoding_id: u16,
+    expected_data_id: u32,
+    wrong_data_id: Option<u32>,
+    pre_restart_workers_exited_cleanly: bool,
+    tx: SafetySenderReport,
+    gen1_ingress: QmStreamerIngressReport,
+    gen1_egress: QmStreamerEgressReport,
+    gen2_ingress: QmStreamerIngressReport,
+    gen2_egress: QmStreamerEgressReport,
+    rx: SafetyReceiverReport,
+}
+
+struct BlackChannelRestartSpecs<'a> {
+    rx: &'a SafetyReceiverSpec,
+    gen1_egress: &'a QmStreamerEgressSpec,
+    gen1_ingress: &'a QmStreamerIngressSpec,
+    gen2_egress: &'a QmStreamerEgressSpec,
+    gen2_ingress: &'a QmStreamerIngressSpec,
+    tx: &'a SafetySenderSpec,
+    qm1_reaped: &'a Path,
+    rx_detached: &'a Path,
+    tx_detached: &'a Path,
+    uuid2_nonce: Option<u64>,
+    uuid3_nonce: Option<u64>,
+}
+
+struct BlackChannelRestartReports {
+    rx: SafetyReceiverReport,
+    gen1_egress: QmStreamerEgressReport,
+    gen1_ingress: QmStreamerIngressReport,
+    gen2_egress: QmStreamerEgressReport,
+    gen2_ingress: QmStreamerIngressReport,
+    tx: SafetySenderReport,
+    uuid2: Option<UUID>,
+    uuid3: Option<UUID>,
+}
+
+fn run_black_channel_restart_cohort(
+    bin: &Path,
+    cancel_path: &Path,
+    specs: BlackChannelRestartSpecs<'_>,
+    any_complete_cohort_launched: &mut bool,
+) -> Result<BlackChannelRestartReports, String> {
+    verify_distinct_origins(&[
+        ("safety-sender(config)", specs.tx.origin, specs.tx.origin),
+        (
+            "qm-streamer-ingress-gen1(config)",
+            specs.gen1_ingress.ingress_origin,
+            specs.gen1_ingress.ingress_origin,
+        ),
+        (
+            "qm-streamer-egress-gen1(config)",
+            specs.gen1_egress.egress_origin,
+            specs.gen1_egress.egress_origin,
+        ),
+        ("safety-receiver(config)", specs.rx.origin, specs.rx.origin),
+    ])?;
+    verify_distinct_origins(&[
+        ("safety-sender(config)", specs.tx.origin, specs.tx.origin),
+        (
+            "qm-streamer-ingress-gen2(config)",
+            specs.gen2_ingress.ingress_origin,
+            specs.gen2_ingress.ingress_origin,
+        ),
+        (
+            "qm-streamer-egress-gen2(config)",
+            specs.gen2_egress.egress_origin,
+            specs.gen2_egress.egress_origin,
+        ),
+        ("safety-receiver(config)", specs.rx.origin, specs.rx.origin),
+    ])?;
+
+    let initial_specs = [
+        (
+            "safety-receiver",
+            "safety-receiver",
+            serialize_role_spec("safety-receiver", specs.rx)?,
+        ),
+        (
+            "qm-streamer-egress-gen1",
+            "qm-streamer-egress",
+            serialize_role_spec("qm-streamer-egress-gen1", specs.gen1_egress)?,
+        ),
+        (
+            "qm-streamer-ingress-gen1",
+            "qm-streamer-ingress",
+            serialize_role_spec("qm-streamer-ingress-gen1", specs.gen1_ingress)?,
+        ),
+        (
+            "safety-sender",
+            "safety-sender",
+            serialize_role_spec("safety-sender", specs.tx)?,
+        ),
+    ];
+    let mut initial = spawn_cohort(
+        bin,
+        cancel_path,
+        &initial_specs,
+        any_complete_cohort_launched,
+    )?;
+
+    let mut seen_pids = BTreeSet::from([std::process::id()]);
+    for (_, guard) in &initial {
+        seen_pids.insert(guard.pid());
+    }
+
+    // Phase 1: Wait until BOTH pre-restart QM streamer workers retire and exit 0,
+    // while monitoring persistent safety endpoints for unexpected early exit.
+    let phase1_deadline = Instant::now() + BLACK_CHANNEL_RESTART_TIMEOUT;
+    let mut gen1_outs: [Option<BoundedChildOutput>; 4] = [None, None, None, None];
+    while gen1_outs[1].is_none() || gen1_outs[2].is_none() {
+        for idx in 0..4 {
+            if gen1_outs[idx].is_some() {
+                continue;
+            }
+            let (label, guard) = &mut initial[idx];
+            match guard.try_take_exited() {
+                Ok(Some(out)) => {
+                    if idx == 0 || idx == 3 {
+                        let fail_label = *label;
+                        let fail_pid = out.pid;
+                        let fail_status = out.status;
+                        let fail_stderr = out.stderr.clone();
+                        gen1_outs[idx] = Some(out);
+                        shutdown_remaining_workers(&mut initial, &gen1_outs, Some(cancel_path));
+                        return Err(format!(
+                            "persistent worker {fail_label} pid={fail_pid} exited prematurely during pre-restart phase ({fail_status}): {fail_stderr}"
+                        ));
+                    }
+                    if !out.status.success() {
+                        let fail_label = *label;
+                        let fail_pid = out.pid;
+                        let fail_status = out.status;
+                        let fail_stderr = out.stderr.clone();
+                        gen1_outs[idx] = Some(out);
+                        shutdown_remaining_workers(&mut initial, &gen1_outs, Some(cancel_path));
+                        return Err(format!(
+                            "{fail_label} pid={fail_pid} failed ({fail_status}): {fail_stderr}"
+                        ));
+                    }
+                    gen1_outs[idx] = Some(out);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let fail_label = *label;
+                    shutdown_remaining_workers(&mut initial, &gen1_outs, Some(cancel_path));
+                    return Err(format!("{fail_label} wait failed: {err}"));
+                }
+            }
+        }
+        if gen1_outs[1].is_some() && gen1_outs[2].is_some() {
+            break;
+        }
+        if Instant::now() >= phase1_deadline {
+            shutdown_remaining_workers(&mut initial, &gen1_outs, Some(cancel_path));
+            return Err("pre-restart QM streamer workers exceeded retirement deadline".to_owned());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let gen1_egress_out = gen1_outs[1]
+        .take()
+        .ok_or("missing reaped qm-streamer-egress-gen1 output")?;
+    let gen1_ingress_out = gen1_outs[2]
+        .take()
+        .ok_or("missing reaped qm-streamer-ingress-gen1 output")?;
+
+    let [rx_entry, _eg1_entry, _in1_entry, tx_entry]: [(&'static str, ChildKillGuard); 4] = initial
+        .try_into()
+        .map_err(|_| "expected 4 initial worker guards")?;
+    let mut persistent = vec![rx_entry, tx_entry];
+
+    // Mint post-restart UUIDv7s strictly AFTER pre-restart QM workers have exited and been reaped
+    // so startup/restart latency never confounds post-restart TTL validity.
+    let uuid2 = match specs.uuid2_nonce.map(fresh_uuid_v7).transpose() {
+        Ok(u) => u,
+        Err(err) => {
+            shutdown_remaining_workers(&mut persistent, &[], Some(cancel_path));
+            return Err(err);
+        }
+    };
+    let uuid3 = match specs.uuid3_nonce.map(fresh_uuid_v7).transpose() {
+        Ok(u) => u,
+        Err(err) => {
+            shutdown_remaining_workers(&mut persistent, &[], Some(cancel_path));
+            return Err(err);
+        }
+    };
+
+    let mut barrier = format!(
+        "gen1_egress_pid={}\ngen1_ingress_pid={}\n",
+        gen1_egress_out.pid, gen1_ingress_out.pid
+    );
+    if let Some(u2) = uuid2 {
+        barrier.push_str(&format!("uuid2_msb={}\nuuid2_lsb={}\n", u2.msb(), u2.lsb()));
+    }
+    if let Some(u3) = uuid3 {
+        barrier.push_str(&format!("uuid3_msb={}\nuuid3_lsb={}\n", u3.msb(), u3.lsb()));
+    }
+    if let Err(err) = write_ready_file_atomic(specs.qm1_reaped, &barrier) {
+        shutdown_remaining_workers(&mut persistent, &[], Some(cancel_path));
+        return Err(err);
+    }
+
+    // Wait for both persistent safety endpoints to detach cleanly from retired Gen 1 SHM ports
+    // before spawning replacement Gen 2 QM workers.
+    let detach_deadline = Instant::now() + BLACK_CHANNEL_RESTART_TIMEOUT;
+    while !specs.rx_detached.exists() || !specs.tx_detached.exists() {
+        let mut p_outs: [Option<BoundedChildOutput>; 2] = [None, None];
+        for idx in 0..2 {
+            let (label, guard) = &mut persistent[idx];
+            match guard.try_take_exited() {
+                Ok(Some(out)) => {
+                    let fail_label = *label;
+                    let fail_pid = out.pid;
+                    let fail_status = out.status;
+                    let fail_stderr = out.stderr.clone();
+                    p_outs[idx] = Some(out);
+                    shutdown_remaining_workers(&mut persistent, &p_outs, Some(cancel_path));
+                    return Err(format!(
+                        "persistent worker {fail_label} pid={fail_pid} exited before SHM detach ({fail_status}): {fail_stderr}"
+                    ));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let fail_label = *label;
+                    shutdown_remaining_workers(&mut persistent, &p_outs, Some(cancel_path));
+                    return Err(format!("{fail_label} detach wait failed: {err}"));
+                }
+            }
+        }
+        if Instant::now() >= detach_deadline {
+            shutdown_remaining_workers(&mut persistent, &[], Some(cancel_path));
+            return Err(
+                "persistent endpoints timed out detaching from retired QM workers".to_owned(),
+            );
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let gen2_egress_json = match serialize_role_spec("qm-streamer-egress-gen2", specs.gen2_egress) {
+        Ok(j) => j,
+        Err(err) => {
+            shutdown_remaining_workers(&mut persistent, &[], Some(cancel_path));
+            return Err(err);
+        }
+    };
+    let gen2_ingress_json =
+        match serialize_role_spec("qm-streamer-ingress-gen2", specs.gen2_ingress) {
+            Ok(j) => j,
+            Err(err) => {
+                shutdown_remaining_workers(&mut persistent, &[], Some(cancel_path));
+                return Err(err);
+            }
+        };
+
+    let gen2_egress_guard = match spawn_role_json(bin, "qm-streamer-egress", &gen2_egress_json) {
+        Ok(g) => g,
+        Err(err) => {
+            shutdown_remaining_workers(&mut persistent, &[], Some(cancel_path));
+            return Err(err);
+        }
+    };
+    if !seen_pids.insert(gen2_egress_guard.pid()) {
+        let dup = gen2_egress_guard.pid();
+        persistent.push(("qm-streamer-egress-gen2", gen2_egress_guard));
+        shutdown_remaining_workers(&mut persistent, &[], Some(cancel_path));
+        return Err(format!(
+            "reused OS PID {dup} on replacement qm-streamer-egress-gen2"
+        ));
+    }
+
+    let gen2_ingress_guard = match spawn_role_json(bin, "qm-streamer-ingress", &gen2_ingress_json) {
+        Ok(g) => g,
+        Err(err) => {
+            persistent.push(("qm-streamer-egress-gen2", gen2_egress_guard));
+            shutdown_remaining_workers(&mut persistent, &[], Some(cancel_path));
+            return Err(err);
+        }
+    };
+    if !seen_pids.insert(gen2_ingress_guard.pid()) {
+        let dup = gen2_ingress_guard.pid();
+        persistent.push(("qm-streamer-egress-gen2", gen2_egress_guard));
+        persistent.push(("qm-streamer-ingress-gen2", gen2_ingress_guard));
+        shutdown_remaining_workers(&mut persistent, &[], Some(cancel_path));
+        return Err(format!(
+            "reused OS PID {dup} on replacement qm-streamer-ingress-gen2"
+        ));
+    }
+
+    let [rx_entry, tx_entry]: [(&'static str, ChildKillGuard); 2] = persistent
+        .try_into()
+        .map_err(|_| "expected 2 persistent worker guards")?;
+    let phase2_cohort = vec![
+        rx_entry,
+        ("qm-streamer-egress-gen2", gen2_egress_guard),
+        ("qm-streamer-ingress-gen2", gen2_ingress_guard),
+        tx_entry,
+    ];
+    let phase2_outs = wait_group_bounded_with_cancel(
+        phase2_cohort,
+        Some(cancel_path),
+        BLACK_CHANNEL_RESTART_TIMEOUT,
+    )?;
+    let [rx_out, gen2_egress_out, gen2_ingress_out, tx_out]: [BoundedChildOutput; 4] = phase2_outs
+        .try_into()
+        .map_err(|_| "expected 4 phase-2 outputs")?;
+
+    let rx: SafetyReceiverReport = parse_report(&rx_out.stdout, "safety-receiver")?;
+    let gen1_egress: QmStreamerEgressReport =
+        parse_report(&gen1_egress_out.stdout, "qm-streamer-egress-gen1")?;
+    let gen1_ingress: QmStreamerIngressReport =
+        parse_report(&gen1_ingress_out.stdout, "qm-streamer-ingress-gen1")?;
+    let gen2_egress: QmStreamerEgressReport =
+        parse_report(&gen2_egress_out.stdout, "qm-streamer-egress-gen2")?;
+    let gen2_ingress: QmStreamerIngressReport =
+        parse_report(&gen2_ingress_out.stdout, "qm-streamer-ingress-gen2")?;
+    let tx: SafetySenderReport = parse_report(&tx_out.stdout, "safety-sender")?;
+
+    verify_distinct_pids(&[
+        ("safety-receiver", rx_out.pid, rx.pid),
+        (
+            "qm-streamer-egress-gen1",
+            gen1_egress_out.pid,
+            gen1_egress.pid,
+        ),
+        (
+            "qm-streamer-ingress-gen1",
+            gen1_ingress_out.pid,
+            gen1_ingress.pid,
+        ),
+        (
+            "qm-streamer-egress-gen2",
+            gen2_egress_out.pid,
+            gen2_egress.pid,
+        ),
+        (
+            "qm-streamer-ingress-gen2",
+            gen2_ingress_out.pid,
+            gen2_ingress.pid,
+        ),
+        ("safety-sender", tx_out.pid, tx.pid),
+    ])?;
+    verify_distinct_origins(&[
+        ("safety-sender", specs.tx.origin, tx.origin),
+        (
+            "qm-streamer-ingress-gen1",
+            specs.gen1_ingress.ingress_origin,
+            gen1_ingress.ingress_origin,
+        ),
+        (
+            "qm-streamer-egress-gen1",
+            specs.gen1_egress.egress_origin,
+            gen1_egress.egress_origin,
+        ),
+        ("safety-receiver", specs.rx.origin, rx.origin),
+    ])?;
+    verify_distinct_origins(&[
+        ("safety-sender", specs.tx.origin, tx.origin),
+        (
+            "qm-streamer-ingress-gen2",
+            specs.gen2_ingress.ingress_origin,
+            gen2_ingress.ingress_origin,
+        ),
+        (
+            "qm-streamer-egress-gen2",
+            specs.gen2_egress.egress_origin,
+            gen2_egress.egress_origin,
+        ),
+        ("safety-receiver", specs.rx.origin, rx.origin),
+    ])?;
+
+    Ok(BlackChannelRestartReports {
+        rx,
+        gen1_egress,
+        gen1_ingress,
+        gen2_egress,
+        gen2_ingress,
+        tx,
+        uuid2,
+        uuid3,
+    })
+}
+
+struct BlackChannelRestartRequest<'a> {
+    subdir: &'a str,
+    status_prefix: &'a str,
+    case: BlackChannelRestartCase,
+}
+
+fn run_black_channel_restart_exchange(
+    bin: &Path,
+    tmp: &PrivateTempDir,
+    scenario: &ScenarioConfig,
+    req: BlackChannelRestartRequest<'_>,
+    any_worker_started: &mut bool,
+) -> Result<BlackChannelRestartExchange, String> {
+    let BlackChannelRestartRequest {
+        subdir,
+        status_prefix,
+        case,
+    } = req;
+    let (in_root, sync_dir) = prepare_shm_subdir(tmp, &format!("{subdir}_in"))?;
+    let (out_root, _) = prepare_shm_subdir(tmp, &format!("{subdir}_out"))?;
+    let f = |n: &str| sync_dir.join(n).display().to_string();
+
+    let cancel = sync_dir.join("cancel.abort");
+    let cancel_str = cancel.display().to_string();
+    let qm1_reaped_path = sync_dir.join("qm1.reaped");
+    let rx_detached_path = sync_dir.join("rx1.detached");
+    let tx_detached_path = sync_dir.join("tx1.detached");
+
+    let receiver_ready = f("receiver.ready");
+    let receiver_done = f("receiver.done");
+    let phase1_done = f("phase1_receiver.done");
+
+    let gen1_zenoh_ready = f("gen1_zenoh.ready");
+    let gen1_in_ready = f("gen1_streamer_in.ready");
+    let gen1_out_ready = f("gen1_streamer_out.ready");
+    let gen1_sender_ready = f("gen1_sender.ready");
+    let gen1_egress_connected = f("gen1_egress.connected");
+    let gen1_ingress_connected = f("gen1_ingress.connected");
+    let gen1_sent = f("gen1.sent");
+    let gen1_ingress_done = f("gen1_ingress.done");
+    let gen1_forwarded = f("gen1.forwarded");
+    let gen1_sender_done = f("gen1_sender.done");
+
+    let gen2_zenoh_ready = f("gen2_zenoh.ready");
+    let gen2_in_ready = f("gen2_streamer_in.ready");
+    let gen2_out_ready = f("gen2_streamer_out.ready");
+    let gen2_sender_ready = f("gen2_sender.ready");
+    let gen2_egress_connected = f("gen2_egress.connected");
+    let gen2_ingress_connected = f("gen2_ingress.connected");
+    let gen2_sent = f("gen2.sent");
+    let gen2_ingress_done = f("gen2_ingress.done");
+    let gen2_forwarded = f("gen2.forwarded");
+    let gen2_sender_done = f("gen2_sender.done");
+
+    let gen2_first_forwarded = f("gen2_first.forwarded");
+    let gen2_fault_judged = f("gen2_fault.judged");
+    let gen2_followup_sent = f("gen2_followup.sent");
+
+    let nonce = next_fresh_nonce();
+    let first_uuid = fresh_uuid_v7(nonce)?;
+    let in_service = format!("uprotocol/v0/tck/scenario/{subdir}_in_{nonce:016x}");
+    let out_service = format!("uprotocol/v0/tck/scenario/{subdir}_out_{nonce:016x}");
+    let topic_uri = scenario.topic_uri()?;
+    let topic = TopicFields::from_uri(&topic_uri);
+    let route = scenario.protected_route()?;
+    let encoding_id = route.protected_encoding.0;
+    let expected_data_id = route.declared_data_id.raw;
+
+    let (
+        second_nonce,
+        followup_nonce,
+        wrong_data_id,
+        uuid2_nonce,
+        uuid3_nonce,
+        tx_action,
+        rx_action,
+        rx_wait_gen2_forwarded,
+        gen2_ingress_mode,
+        gen2_egress_mode,
+    ) = match case {
+        BlackChannelRestartCase::Positive => {
+            let n2 = next_fresh_nonce();
+            (
+                Some(n2),
+                None,
+                None,
+                Some(n2),
+                None,
+                RestartSenderAction::Valid { second_nonce: n2 },
+                RestartReceiverAction::Valid,
+                gen2_forwarded.clone(),
+                QmIngressMode::Forward,
+                QmEgressMode::Forward { expected_frames: 1 },
+            )
+        }
+        BlackChannelRestartCase::Replay => {
+            let n_followup = next_fresh_nonce();
+            (
+                None,
+                Some(n_followup),
+                None,
+                None,
+                Some(n_followup),
+                RestartSenderAction::ReplayThenFollowup {
+                    followup_nonce: n_followup,
+                    wait_fault_judged: gen2_fault_judged.clone(),
+                    sent_followup_file: gen2_followup_sent.clone(),
+                },
+                RestartReceiverAction::ExpectReplayThenFollowup {
+                    fault_judged_file: gen2_fault_judged,
+                    wait_followup_forwarded: gen2_forwarded.clone(),
+                },
+                gen2_first_forwarded.clone(),
+                QmIngressMode::ForwardTwo {
+                    wait_sent_second: gen2_followup_sent,
+                },
+                QmEgressMode::ForwardTwoStepped {
+                    first_forwarded_file: gen2_first_forwarded,
+                },
+            )
+        }
+        BlackChannelRestartCase::WrongDataId => {
+            let n_wrong = next_fresh_nonce();
+            let n_followup = next_fresh_nonce();
+            let wrong_res = topic_uri.resource_id() ^ 0x0001;
+            let wrong_did = derive_publish_data_id(&topic_uri, wrong_res)?.raw;
+            if wrong_did == expected_data_id {
+                return Err(
+                    "derived wrong_data_id unexpectedly equalled expected_data_id".to_owned(),
+                );
+            }
+            (
+                Some(n_wrong),
+                Some(n_followup),
+                Some(wrong_did),
+                Some(n_wrong),
+                Some(n_followup),
+                RestartSenderAction::WrongDataIdThenFollowup {
+                    wrong_data_id: wrong_did,
+                    wrong_payload_nonce: n_wrong,
+                    followup_nonce: n_followup,
+                    wait_fault_judged: gen2_fault_judged.clone(),
+                    sent_followup_file: gen2_followup_sent.clone(),
+                },
+                RestartReceiverAction::ExpectWrongDataIdThenFollowup {
+                    fault_judged_file: gen2_fault_judged,
+                    wait_followup_forwarded: gen2_forwarded.clone(),
+                },
+                gen2_first_forwarded.clone(),
+                QmIngressMode::ForwardTwo {
+                    wait_sent_second: gen2_followup_sent,
+                },
+                QmEgressMode::ForwardTwoStepped {
+                    first_forwarded_file: gen2_first_forwarded,
+                },
+            )
+        }
+    };
+
+    let rx_spec = SafetyReceiverSpec {
+        mode: ReceiverMode::E2eRestart(Box::new(E2eRestartReceiverConfig {
+            nonce,
+            first_uuid_msb: first_uuid.msb(),
+            first_uuid_lsb: first_uuid.lsb(),
+            declared: topic.clone(),
+            expected_encoding: encoding_id,
+            declared_data_id: Some(expected_data_id),
+            phase1_done_file: phase1_done.clone(),
+            wait_qm_reaped: qm1_reaped_path.display().to_string(),
+            detached_file: rx_detached_path.display().to_string(),
+            wait_gen2_egress_ready: gen2_out_ready.clone(),
+            gen2_connected_file: gen2_egress_connected.clone(),
+            wait_gen2_forwarded: rx_wait_gen2_forwarded,
+            action: rx_action,
+        })),
+        origin: STREAMER_RECEIVER_ORIGIN,
+        root: out_root.clone(),
+        service: out_service.clone(),
+        ready_file: receiver_ready.clone(),
+        wait_sender_ready: gen1_out_ready.clone(),
+        connected_file: gen1_egress_connected.clone(),
+        wait_sent: gen1_forwarded.clone(),
+        done_file: receiver_done.clone(),
+        cancel_file: Some(cancel_str.clone()),
+        timeout_ms: BLACK_CHANNEL_RESTART_WORKER_MS,
+    };
+
+    let gen1_egress_spec = QmStreamerEgressSpec {
+        mode: QmEgressMode::Forward { expected_frames: 1 },
+        egress_origin: STREAMER_EGRESS_ORIGIN,
+        egress_root: out_root.clone(),
+        egress_service: out_service.clone(),
+        topic: topic.clone(),
+        encoding_id,
+        zenoh_local_authority: format!("{}.qm-egress-g1", topic.authority),
+        wait_receiver_ready: receiver_ready,
+        zenoh_ready_file: gen1_zenoh_ready.clone(),
+        streamer_egress_ready_file: gen1_out_ready,
+        wait_egress_connected: gen1_egress_connected,
+        wait_ingress_done: gen1_ingress_done.clone(),
+        forwarded_file: gen1_forwarded,
+        wait_receiver_done: phase1_done.clone(),
+        cancel_file: cancel_str.clone(),
+        timeout_ms: BLACK_CHANNEL_RESTART_WORKER_MS,
+    };
+
+    let gen1_ingress_spec = QmStreamerIngressSpec {
+        mode: QmIngressMode::Forward,
+        ingress_origin: STREAMER_INGRESS_ORIGIN,
+        ingress_root: in_root.clone(),
+        ingress_service: in_service.clone(),
+        topic: topic.clone(),
+        encoding_id,
+        zenoh_local_authority: format!("{}.qm-ingress-g1", topic.authority),
+        wait_zenoh_ready: gen1_zenoh_ready,
+        streamer_ingress_ready_file: gen1_in_ready.clone(),
+        wait_sender_ready: gen1_sender_ready.clone(),
+        ingress_connected_file: gen1_ingress_connected.clone(),
+        wait_sent: gen1_sent.clone(),
+        ingress_done_file: gen1_ingress_done,
+        sender_done_file: gen1_sender_done,
+        wait_receiver_done: phase1_done,
+        cancel_file: cancel_str.clone(),
+        timeout_ms: BLACK_CHANNEL_RESTART_WORKER_MS,
+    };
+
+    let gen2_egress_spec = QmStreamerEgressSpec {
+        mode: gen2_egress_mode,
+        egress_origin: STREAMER_EGRESS_ORIGIN,
+        egress_root: out_root,
+        egress_service: out_service,
+        topic: topic.clone(),
+        encoding_id,
+        zenoh_local_authority: format!("{}.qm-egress-g2", topic.authority),
+        wait_receiver_ready: rx_detached_path.display().to_string(),
+        zenoh_ready_file: gen2_zenoh_ready.clone(),
+        streamer_egress_ready_file: gen2_out_ready,
+        wait_egress_connected: gen2_egress_connected,
+        wait_ingress_done: gen2_ingress_done.clone(),
+        forwarded_file: gen2_forwarded,
+        wait_receiver_done: receiver_done.clone(),
+        cancel_file: cancel_str.clone(),
+        timeout_ms: BLACK_CHANNEL_RESTART_WORKER_MS,
+    };
+
+    let gen2_ingress_spec = QmStreamerIngressSpec {
+        mode: gen2_ingress_mode,
+        ingress_origin: STREAMER_INGRESS_ORIGIN,
+        ingress_root: in_root.clone(),
+        ingress_service: in_service.clone(),
+        topic: topic.clone(),
+        encoding_id,
+        zenoh_local_authority: format!("{}.qm-ingress-g2", topic.authority),
+        wait_zenoh_ready: gen2_zenoh_ready,
+        streamer_ingress_ready_file: gen2_in_ready.clone(),
+        wait_sender_ready: gen2_sender_ready.clone(),
+        ingress_connected_file: gen2_ingress_connected.clone(),
+        wait_sent: gen2_sent.clone(),
+        ingress_done_file: gen2_ingress_done,
+        sender_done_file: gen2_sender_done.clone(),
+        wait_receiver_done: receiver_done,
+        cancel_file: cancel_str.clone(),
+        timeout_ms: BLACK_CHANNEL_RESTART_WORKER_MS,
+    };
+
+    let tx_spec = SafetySenderSpec {
+        mode: SenderMode::E2eRestart(Box::new(E2eRestartSenderConfig {
+            first_uuid_msb: first_uuid.msb(),
+            first_uuid_lsb: first_uuid.lsb(),
+            wait_qm_reaped: qm1_reaped_path.display().to_string(),
+            detached_file: tx_detached_path.display().to_string(),
+            wait_gen2_ready: gen2_in_ready,
+            gen2_sender_ready_file: gen2_sender_ready,
+            wait_gen2_connected: gen2_ingress_connected,
+            gen2_sent_file: gen2_sent,
+            action: tx_action,
+        })),
+        origin: SENDER_ORIGIN,
+        root: in_root,
+        service: in_service,
+        wait_ready: gen1_in_ready,
+        sender_ready_file: gen1_sender_ready,
+        wait_connected: gen1_ingress_connected,
+        sent_file: gen1_sent,
+        wait_done: gen2_sender_done,
+        cancel_file: Some(cancel_str),
+        nonce,
+        source: topic,
+        encoding_id,
+        ttl_ms: scenario.route.ttl_ms,
+        status_prefix: status_prefix.to_owned(),
+        timeout_ms: BLACK_CHANNEL_RESTART_WORKER_MS,
+    };
+
+    let reports = run_black_channel_restart_cohort(
+        bin,
+        &cancel,
+        BlackChannelRestartSpecs {
+            rx: &rx_spec,
+            gen1_egress: &gen1_egress_spec,
+            gen1_ingress: &gen1_ingress_spec,
+            gen2_egress: &gen2_egress_spec,
+            gen2_ingress: &gen2_ingress_spec,
+            tx: &tx_spec,
+            qm1_reaped: &qm1_reaped_path,
+            rx_detached: &rx_detached_path,
+            tx_detached: &tx_detached_path,
+            uuid2_nonce,
+            uuid3_nonce,
+        },
+        any_worker_started,
+    )?;
+
+    Ok(BlackChannelRestartExchange {
+        nonce,
+        second_nonce,
+        followup_nonce,
+        first_uuid,
+        uuid2: reports.uuid2,
+        uuid3: reports.uuid3,
+        encoding_id,
+        expected_data_id,
+        wrong_data_id,
+        pre_restart_workers_exited_cleanly: true,
+        tx: reports.tx,
+        gen1_ingress: reports.gen1_ingress,
+        gen1_egress: reports.gen1_egress,
+        gen2_ingress: reports.gen2_ingress,
+        gen2_egress: reports.gen2_egress,
+        rx: reports.rx,
+    })
+}
+
+struct RestartHopPairInput<'a> {
+    hop_ids: &'a [String],
+    tx_origin: u32,
+    tx_counters: &'a crate::instrumentation::TxApiCounters,
+    tx_hot_alloc: usize,
+    tx_cold_alloc: usize,
+    ingress: &'a QmStreamerIngressReport,
+    egress: &'a QmStreamerEgressReport,
+    rx_origin: u32,
+    rx_counters: &'a RxApiCounters,
+    rx_hot_alloc: usize,
+    rx_cold_alloc: usize,
+    rx_held_ptr: Option<crate::instrumentation::PointerIdentityObservation>,
+}
+
+fn build_restart_hop_pair(input: RestartHopPairInput<'_>) -> Vec<HopInstrumentation> {
+    let RestartHopPairInput {
+        hop_ids,
+        tx_origin,
+        tx_counters,
+        tx_hot_alloc,
+        tx_cold_alloc,
+        ingress,
+        egress,
+        rx_origin,
+        rx_counters,
+        rx_hot_alloc,
+        rx_cold_alloc,
+        rx_held_ptr,
+    } = input;
+    vec![
+        HopInstrumentation {
+            hop_id: hop_ids[0].clone(),
+            sender_origin: tx_origin,
+            receiver_origin: ingress.ingress_origin,
+            tx_prepare_calls: tx_counters.prepare_tx_calls,
+            tx_reserve_calls: tx_counters.reserve_calls,
+            tx_slot_mut_calls: tx_counters.slot_mut_calls,
+            tx_commit_calls: tx_counters.commit_calls,
+            tx_abort_calls: tx_counters.abort_calls,
+            rx_prepare_calls: ingress.ingress_rx_counters.prepare_rx_calls,
+            rx_poll_hits: ingress.ingress_rx_counters.poll_hits,
+            rx_payload_borrow_calls: ingress.ingress_rx_counters.payload_borrow_calls,
+            rx_copy_payload_into_calls: ingress.ingress_rx_counters.copy_payload_into_calls,
+            rx_held_evidence_calls: ingress.ingress_rx_counters.lease_evidence_held_calls,
+            rx_source_access_evidence_calls: ingress
+                .ingress_rx_counters
+                .lease_evidence_source_access_calls,
+            rx_release_calls: ingress.ingress_rx_counters.release_calls,
+            tx_hot_alloc_calls: tx_hot_alloc,
+            rx_hot_alloc_calls: ingress.shm_hot_alloc_calls,
+            tx_cold_alloc_calls: tx_cold_alloc,
+            rx_cold_alloc_calls: ingress.cold_alloc_calls,
+            held_pointer_identity: None,
+        },
+        HopInstrumentation {
+            hop_id: hop_ids[1].clone(),
+            sender_origin: egress.egress_origin,
+            receiver_origin: rx_origin,
+            tx_prepare_calls: egress.egress_tx_counters.prepare_tx_calls,
+            tx_reserve_calls: egress.egress_tx_counters.reserve_calls,
+            tx_slot_mut_calls: egress.egress_tx_counters.slot_mut_calls,
+            tx_commit_calls: egress.egress_tx_counters.commit_calls,
+            tx_abort_calls: egress.egress_tx_counters.abort_calls,
+            rx_prepare_calls: rx_counters.prepare_rx_calls,
+            rx_poll_hits: rx_counters.poll_hits,
+            rx_payload_borrow_calls: rx_counters.payload_borrow_calls,
+            rx_copy_payload_into_calls: rx_counters.copy_payload_into_calls,
+            rx_held_evidence_calls: rx_counters.lease_evidence_held_calls,
+            rx_source_access_evidence_calls: rx_counters.lease_evidence_source_access_calls,
+            rx_release_calls: rx_counters.release_calls,
+            tx_hot_alloc_calls: egress.shm_hot_alloc_calls,
+            rx_hot_alloc_calls: rx_hot_alloc,
+            tx_cold_alloc_calls: egress.cold_alloc_calls,
+            rx_cold_alloc_calls: rx_cold_alloc,
+            held_pointer_identity: rx_held_ptr,
+        },
+    ]
+}
+
+fn run_black_channel_restart_subcase(
+    bin: &Path,
+    tmp: &PrivateTempDir,
+    spec: &MatrixRowSpec,
+    scenario: &ScenarioConfig,
+    sub: &ScenarioSubcase,
+    any_worker_started: &mut bool,
+) -> Result<SubcaseObservation, String> {
+    let catalog_sub = spec
+        .required_subcases
+        .iter()
+        .find(|req| req.id == sub.id)
+        .ok_or_else(|| format!("subcase '{}' not found in catalog row {}", sub.id, spec.id))?;
+    let SubcaseKind::PositiveDelivery {
+        protection: catalog_protection,
+        expected_encoding_id: catalog_encoding,
+        ..
+    } = catalog_sub.kind
+    else {
+        return Err(format!(
+            "subcase '{}' is not positive in catalog row {}",
+            sub.id, spec.id
+        ));
+    };
+    if sub.protection.to_catalog_protection() != catalog_protection || sub.hop_ids.len() != 2 {
+        return Err(format!(
+            "black-channel restart subcase '{}' contract mismatch (hops={})",
+            sub.id,
+            sub.hop_ids.len()
+        ));
+    }
+
+    let ex = run_black_channel_restart_exchange(
+        bin,
+        tmp,
+        scenario,
+        BlackChannelRestartRequest {
+            subdir: "m09_pos",
+            status_prefix: &sub.status_prefix,
+            case: BlackChannelRestartCase::Positive,
+        },
+        any_worker_started,
+    )?;
+
+    if let Some(expected_enc) = catalog_encoding
+        && ex.encoding_id != expected_enc
+    {
+        return Err(format!(
+            "subcase '{}' encoding 0x{:04x} violates catalog encoding 0x{expected_enc:04x}",
+            sub.id, ex.encoding_id
+        ));
+    }
+
+    let tx_r = ex
+        .tx
+        .restart
+        .as_ref()
+        .ok_or("missing RestartSenderReport in M09 positive subcase")?;
+    let rx_r = ex
+        .rx
+        .restart
+        .as_ref()
+        .ok_or("missing RestartReceiverReport in M09 positive subcase")?;
+    let second_nonce = ex
+        .second_nonce
+        .ok_or("missing second_nonce in M09 positive subcase")?;
+    let uuid2 = ex.uuid2.ok_or("missing uuid2 in M09 positive subcase")?;
+
+    let expected1 = encode_plain_status_wire(&sub.status_prefix, ex.nonce)?;
+    let expected2 = encode_plain_status_wire(&sub.status_prefix, second_nonce)?;
+    let overhead = catalog_protection.envelope_overhead_bytes();
+    let expected_wire1_len = expected1
+        .len()
+        .checked_add(overhead)
+        .ok_or("M09 frame 1 wire len overflow")?;
+    let expected_wire2_len = expected2
+        .len()
+        .checked_add(overhead)
+        .ok_or("M09 frame 2 wire len overflow")?;
+
+    let f1_hops = build_restart_hop_pair(RestartHopPairInput {
+        hop_ids: &sub.hop_ids,
+        tx_origin: ex.tx.origin,
+        tx_counters: &tx_r.phase1_tx_counters,
+        tx_hot_alloc: tx_r.phase1_hot_alloc_calls,
+        tx_cold_alloc: ex.tx.cold_alloc_calls,
+        ingress: &ex.gen1_ingress,
+        egress: &ex.gen1_egress,
+        rx_origin: ex.rx.origin,
+        rx_counters: &rx_r.phase1_rx_counters,
+        rx_hot_alloc: rx_r.phase1_hot_alloc_calls,
+        rx_cold_alloc: ex.rx.cold_alloc_calls,
+        rx_held_ptr: rx_r.phase1_held_pointer_identity,
+    });
+    let f2_hops = build_restart_hop_pair(RestartHopPairInput {
+        hop_ids: &sub.hop_ids,
+        tx_origin: ex.tx.origin,
+        tx_counters: &tx_r.phase2_tx_counters,
+        tx_hot_alloc: tx_r.phase2_hot_alloc_calls,
+        tx_cold_alloc: 0,
+        ingress: &ex.gen2_ingress,
+        egress: &ex.gen2_egress,
+        rx_origin: ex.rx.origin,
+        rx_counters: &rx_r.phase2_rx_counters,
+        rx_hot_alloc: rx_r.phase2_hot_alloc_calls,
+        rx_cold_alloc: 0,
+        rx_held_ptr: rx_r.phase2_held_pointer_identity,
+    });
+
+    if ex.tx.committed != 2
+        || ex.gen1_ingress.forwarded != 1
+        || !ex.gen1_ingress.lease_released_before_await
+        || !ex.gen1_ingress.kernel_slots_clean
+        || ex.gen1_ingress.classic_send_calls != 1
+        || ex.gen1_egress.forwarded != 1
+        || ex.gen1_egress.processed != 1
+        || ex.gen1_egress.inbox_received != 1
+        || ex.gen1_egress.remaining_queued != 0
+        || ex.gen1_egress.malformed_dropped != 0
+        || ex.gen1_egress.inbox_dropped_full != 0
+        || !ex.gen1_egress.kernel_slots_clean
+        || ex.gen2_ingress.forwarded != 1
+        || !ex.gen2_ingress.lease_released_before_await
+        || !ex.gen2_ingress.kernel_slots_clean
+        || ex.gen2_ingress.classic_send_calls != 1
+        || ex.gen2_egress.forwarded != 1
+        || ex.gen2_egress.processed != 1
+        || ex.gen2_egress.inbox_received != 1
+        || ex.gen2_egress.remaining_queued != 0
+        || ex.gen2_egress.malformed_dropped != 0
+        || ex.gen2_egress.inbox_dropped_full != 0
+        || !ex.gen2_egress.kernel_slots_clean
+        || tx_r.phase1_tx_counters.committed_payload_bytes != expected_wire1_len
+        || tx_r.phase2_tx_counters.committed_payload_bytes != expected_wire2_len
+        || ex.gen1_egress.egress_tx_counters.committed_payload_bytes != expected_wire1_len
+        || ex.gen2_egress.egress_tx_counters.committed_payload_bytes != expected_wire2_len
+    {
+        return Err(format!(
+            "black-channel restart subcase '{}' QM worker contract failed",
+            sub.id
+        ));
+    }
+
+    let expected_topic = scenario.topic_uri()?;
+    let f1_tx_wire = decode_hex(&tx_r.phase1_egress_hex)?;
+    let f1_rx_wire = decode_hex(&rx_r.phase1_ingress_hex)?;
+    let f1_tx_meta = decode_hex(&tx_r.phase1_meta_hex)?;
+    let f1_rx_meta = decode_hex(&rx_r.phase1_meta_hex)?;
+    let f2_tx_wire = decode_hex(&tx_r.phase2_egress_hex)?;
+    let f2_rx_wire = decode_hex(&rx_r.phase2_ingress_hex)?;
+    let f2_tx_meta = decode_hex(&tx_r.phase2_meta_hex)?;
+    let f2_rx_meta = decode_hex(&rx_r.phase2_meta_hex)?;
+
+    verify_m08_prefault_e2e_frame(
+        &M08PreFaultExpectation {
+            topic: &expected_topic,
+            uuid: ex.first_uuid,
+            encoding_id: ex.encoding_id,
+            ttl_ms: scenario.route.ttl_ms,
+            data_id: DataId::new(ex.expected_data_id),
+            stamp: e2e_stamp_for_nonce_and_counter(ex.nonce, 1)?,
+            inner_payload: &expected1,
+            allow_unknown_meta_suffix: false,
+        },
+        &f1_tx_wire,
+        &f1_tx_meta,
+    )
+    .map_err(|err| format!("M09 frame 1 baseline E2E/meta check failed: {err}"))?;
+    verify_m08_prefault_e2e_frame(
+        &M08PreFaultExpectation {
+            topic: &expected_topic,
+            uuid: uuid2,
+            encoding_id: ex.encoding_id,
+            ttl_ms: scenario.route.ttl_ms,
+            data_id: DataId::new(ex.expected_data_id),
+            stamp: e2e_stamp_for_nonce_and_counter(ex.nonce, 2)?,
+            inner_payload: &expected2,
+            allow_unknown_meta_suffix: false,
+        },
+        &f2_tx_wire,
+        &f2_tx_meta,
+    )
+    .map_err(|err| format!("M09 frame 2 baseline E2E/meta check failed: {err}"))?;
+
+    let recipient_id = format!("sub-pid-{}", ex.rx.pid);
+    let d1 = DeliveryObservation {
+        recipient_id: recipient_id.clone(),
+        observed_payload_bytes: decode_hex(&rx_r.phase1_inner_hex)?,
+    };
+    let mut flat_deliveries = vec![d1.clone()];
+    let f2_deliveries = if rx_r.phase2_delivered == 1 && rx_r.phase2_refusal == "none" {
+        let d2 = DeliveryObservation {
+            recipient_id,
+            observed_payload_bytes: decode_hex(&rx_r.phase2_inner_hex)?,
+        };
+        flat_deliveries.push(d2.clone());
+        vec![d2]
+    } else {
+        Vec::new()
+    };
+
+    let bc1 = BlackChannelFrameEvidence {
+        first_shm_egress_bytes: f1_tx_wire,
+        last_shm_ingress_bytes: f1_rx_wire,
+        first_outer_metadata_bytes: f1_tx_meta,
+        last_outer_metadata_bytes: f1_rx_meta,
+    };
+    let bc2 = BlackChannelFrameEvidence {
+        first_shm_egress_bytes: f2_tx_wire,
+        last_shm_ingress_bytes: f2_rx_wire,
+        first_outer_metadata_bytes: f2_tx_meta,
+        last_outer_metadata_bytes: f2_rx_meta,
+    };
+
+    let qm_restart = QmRestartEvidence {
+        persistent_receiver_pid: ex.rx.pid,
+        persistent_sender_pid: ex.tx.pid,
+        pre_restart_ingress_pid: ex.gen1_ingress.pid,
+        pre_restart_egress_pid: ex.gen1_egress.pid,
+        post_restart_ingress_pid: ex.gen2_ingress.pid,
+        post_restart_egress_pid: ex.gen2_egress.pid,
+        pre_restart_workers_exited_cleanly: ex.pre_restart_workers_exited_cleanly,
+        pre_restart_window_floor: rx_r.pre_restart_window_floor,
+        pre_restart_window_high: rx_r.pre_restart_window_high,
+        post_restart_window_floor: rx_r.post_restart_window_floor,
+        post_restart_window_high: rx_r.post_restart_window_high,
+    };
+
+    let observed_refusal_cause =
+        if rx_r.phase2_delivered == 0 && rx_r.phase2_refusal == "expired_ttl" {
+            Some(RefusalCause::ExpiredTtl)
+        } else {
+            None
+        };
+
+    Ok(SubcaseObservation {
+        subcase_id: sub.id.clone(),
+        observed_sent: 2,
+        expected_payload_bytes: expected1.clone(),
+        deliveries: flat_deliveries,
+        hop_instrumentation: Vec::new(),
+        frame_observations: vec![
+            FrameObservation {
+                expected_payload_bytes: expected1,
+                deliveries: vec![d1],
+                hop_instrumentation: f1_hops,
+                black_channel_frames: Some(bc1.clone()),
+            },
+            FrameObservation {
+                expected_payload_bytes: expected2,
+                deliveries: f2_deliveries,
+                hop_instrumentation: f2_hops,
+                black_channel_frames: Some(bc2),
+            },
+        ],
+        qm_restart: Some(qm_restart),
+        observed_egress_bytes: expected_wire1_len.saturating_add(expected_wire2_len),
+        observed_encoding_id: rx_r
+            .phase1_encoding
+            .filter(|&e1| rx_r.phase2_encoding == Some(e1)),
+        expected_data_id: Some(ex.expected_data_id),
+        observed_data_id: rx_r
+            .phase1_data_id
+            .filter(|&d1| rx_r.phase2_data_id == Some(d1)),
+        observed_refusal_cause,
+        replay_window: None,
+        black_channel_frames: Some(bc1),
+    })
+}
+
+fn run_black_channel_restart_fault(
+    bin: &Path,
+    tmp: &PrivateTempDir,
+    scenario: &ScenarioConfig,
+    fault: &ScenarioFault,
+    any_worker_started: &mut bool,
+) -> Result<FaultCheckEvidence, String> {
+    let expected_topic = scenario.topic_uri()?;
+    match fault.kind {
+        ScenarioFaultKind::Replay => {
+            let ex = run_black_channel_restart_exchange(
+                bin,
+                tmp,
+                scenario,
+                BlackChannelRestartRequest {
+                    subdir: "m09_replay",
+                    status_prefix: &fault.status_prefix,
+                    case: BlackChannelRestartCase::Replay,
+                },
+                any_worker_started,
+            )?;
+            let tx_r = ex
+                .tx
+                .restart
+                .as_ref()
+                .ok_or("missing RestartSenderReport in M09 Replay")?;
+            let rx_r = ex
+                .rx
+                .restart
+                .as_ref()
+                .ok_or("missing RestartReceiverReport in M09 Replay")?;
+            let followup_nonce = ex
+                .followup_nonce
+                .ok_or("missing followup_nonce in M09 Replay")?;
+            let uuid3 = ex.uuid3.ok_or("missing uuid3 in M09 Replay")?;
+
+            let expected1 = encode_plain_status_wire(&fault.status_prefix, ex.nonce)?;
+            let expected_fu = encode_plain_status_wire(&fault.status_prefix, followup_nonce)?;
+            let stamp1 = e2e_stamp_for_nonce_and_counter(ex.nonce, 1)?;
+            let stamp2 = e2e_stamp_for_nonce_and_counter(ex.nonce, 2)?;
+            let tx_p1_wire = decode_hex(&tx_r.phase1_egress_hex)?;
+            let tx_p1_meta = decode_hex(&tx_r.phase1_meta_hex)?;
+            let rx_p2_wire = decode_hex(&rx_r.phase2_ingress_hex)?;
+            let rx_p2_meta = decode_hex(&rx_r.phase2_meta_hex)?;
+            let tx_fu_wire = decode_hex(
+                tx_r.followup_egress_hex
+                    .as_deref()
+                    .ok_or("missing followup_egress_hex in M09 Replay")?,
+            )?;
+            let tx_fu_meta = decode_hex(
+                tx_r.followup_meta_hex
+                    .as_deref()
+                    .ok_or("missing followup_meta_hex in M09 Replay")?,
+            )?;
+
+            let pre_f1 = verify_m08_prefault_e2e_frame(
+                &M08PreFaultExpectation {
+                    topic: &expected_topic,
+                    uuid: ex.first_uuid,
+                    encoding_id: ex.encoding_id,
+                    ttl_ms: scenario.route.ttl_ms,
+                    data_id: DataId::new(ex.expected_data_id),
+                    stamp: stamp1,
+                    inner_payload: &expected1,
+                    allow_unknown_meta_suffix: false,
+                },
+                &tx_p1_wire,
+                &tx_p1_meta,
+            );
+            let pre_fu = verify_m08_prefault_e2e_frame(
+                &M08PreFaultExpectation {
+                    topic: &expected_topic,
+                    uuid: uuid3,
+                    encoding_id: ex.encoding_id,
+                    ttl_ms: scenario.route.ttl_ms,
+                    data_id: DataId::new(ex.expected_data_id),
+                    stamp: stamp2,
+                    inner_payload: &expected_fu,
+                    allow_unknown_meta_suffix: false,
+                },
+                &tx_fu_wire,
+                &tx_fu_meta,
+            );
+            let fu_inner_ok = rx_r
+                .followup_inner_hex
+                .as_deref()
+                .and_then(|h| decode_hex(h).ok())
+                .as_deref()
+                == Some(expected_fu.as_slice());
+
+            let rejected = pre_f1.is_ok()
+                && pre_fu.is_ok()
+                && fu_inner_ok
+                && ex.tx.committed == 3
+                && ex.gen1_ingress.forwarded == 1
+                && ex.gen1_ingress.kernel_slots_clean
+                && ex.gen1_ingress.ingress_rx_counters.copy_payload_into_calls == 1
+                && ex.gen1_egress.forwarded == 1
+                && ex.gen1_egress.inbox_received == 1
+                && ex.gen1_egress.remaining_queued == 0
+                && ex.gen1_egress.malformed_dropped == 0
+                && ex.gen1_egress.kernel_slots_clean
+                && ex.gen2_ingress.forwarded == 2
+                && ex.gen2_ingress.kernel_slots_clean
+                && ex.gen2_ingress.ingress_rx_counters.copy_payload_into_calls == 2
+                && ex.gen2_egress.forwarded == 2
+                && ex.gen2_egress.inbox_received == 2
+                && ex.gen2_egress.remaining_queued == 0
+                && ex.gen2_egress.malformed_dropped == 0
+                && ex.gen2_egress.kernel_slots_clean
+                && rx_r.phase2_delivered == 0
+                && rx_r.phase2_refusal == "replay_violation"
+                && rx_p2_wire == tx_p1_wire
+                && rx_p2_meta == tx_p1_meta
+                && rx_r.followup_valid_admitted
+                && rx_r.followup_after_high_water == 2;
+
+            let qm_restart = QmRestartEvidence {
+                persistent_receiver_pid: ex.rx.pid,
+                persistent_sender_pid: ex.tx.pid,
+                pre_restart_ingress_pid: ex.gen1_ingress.pid,
+                pre_restart_egress_pid: ex.gen1_egress.pid,
+                post_restart_ingress_pid: ex.gen2_ingress.pid,
+                post_restart_egress_pid: ex.gen2_egress.pid,
+                pre_restart_workers_exited_cleanly: ex.pre_restart_workers_exited_cleanly,
+                pre_restart_window_floor: rx_r.pre_restart_window_floor,
+                pre_restart_window_high: rx_r.pre_restart_window_high,
+                post_restart_window_floor: rx_r.post_restart_window_floor,
+                post_restart_window_high: rx_r.post_restart_window_high,
+            };
+
+            Ok(FaultCheckEvidence {
+                fault: FaultInjectionKind::Replay,
+                injected_events: 1,
+                observed_deliveries: rx_r.phase2_delivered,
+                observed_egress_bytes: rx_p2_wire.len(),
+                observed_refusal_cause: rejected.then_some(RefusalCause::ReplayViolation),
+                abort_scrub: None,
+                trait_path_refusal: None,
+                replay_window: ex.rx.replay_window,
+                replay_restart: Some(ReplayRestartEvidence {
+                    qm_restart,
+                    replayed_frame_created_ms: ex.first_uuid.timestamp_ms(),
+                    replayed_frame_ttl_ms: scenario.route.ttl_ms,
+                    receiver_judged_at_ms: rx_r.phase2_judged_at_ms,
+                    observed_receiver_frame_bytes: rx_p2_wire,
+                    observed_outer_metadata_bytes: rx_p2_meta,
+                    followup_valid_admitted: rx_r.followup_valid_admitted,
+                    followup_after_high_water: rx_r.followup_after_high_water,
+                }),
+                wrong_data_id: None,
+                cancel_recovery: None,
+                key_mutation: None,
+                bit_flip: None,
+                pre_fault_e2e: Some(PreFaultE2eFrameEvidence {
+                    expected_data_id: ex.expected_data_id,
+                    expected_sender_counter: stamp1.counter.get(),
+                    expected_payload_bytes: expected1,
+                    frame_bytes: tx_p1_wire,
+                    outer_metadata_bytes: tx_p1_meta,
+                }),
+                mid_copy_source_mutation: None,
+                detail: format!(
+                    "M09 post-restart replay refusal={} delivered={} followup={} after_high={} gen1=({},{}) gen2=({},{})",
+                    rx_r.phase2_refusal,
+                    rx_r.phase2_delivered,
+                    rx_r.followup_valid_admitted,
+                    rx_r.followup_after_high_water,
+                    ex.gen1_ingress.pid,
+                    ex.gen1_egress.pid,
+                    ex.gen2_ingress.pid,
+                    ex.gen2_egress.pid
+                ),
+            })
+        }
+        ScenarioFaultKind::WrongDataId => {
+            let ex = run_black_channel_restart_exchange(
+                bin,
+                tmp,
+                scenario,
+                BlackChannelRestartRequest {
+                    subdir: "m09_wrong_did",
+                    status_prefix: &fault.status_prefix,
+                    case: BlackChannelRestartCase::WrongDataId,
+                },
+                any_worker_started,
+            )?;
+            let tx_r = ex
+                .tx
+                .restart
+                .as_ref()
+                .ok_or("missing RestartSenderReport in M09 WrongDataId")?;
+            let rx_r = ex
+                .rx
+                .restart
+                .as_ref()
+                .ok_or("missing RestartReceiverReport in M09 WrongDataId")?;
+            let wrong_nonce = ex
+                .second_nonce
+                .ok_or("missing second_nonce in M09 WrongDataId")?;
+            let followup_nonce = ex
+                .followup_nonce
+                .ok_or("missing followup_nonce in M09 WrongDataId")?;
+            let wrong_data_id = ex
+                .wrong_data_id
+                .ok_or("missing wrong_data_id in M09 WrongDataId")?;
+            let uuid2 = ex.uuid2.ok_or("missing uuid2 in M09 WrongDataId")?;
+            let uuid3 = ex.uuid3.ok_or("missing uuid3 in M09 WrongDataId")?;
+
+            let expected1 = encode_plain_status_wire(&fault.status_prefix, ex.nonce)?;
+            let expected_wrong = encode_plain_status_wire(&fault.status_prefix, wrong_nonce)?;
+            let expected_fu = encode_plain_status_wire(&fault.status_prefix, followup_nonce)?;
+            let stamp1 = e2e_stamp_for_nonce_and_counter(ex.nonce, 1)?;
+            let stamp2 = e2e_stamp_for_nonce_and_counter(ex.nonce, 2)?;
+            let tx_p1_wire = decode_hex(&tx_r.phase1_egress_hex)?;
+            let tx_p1_meta = decode_hex(&tx_r.phase1_meta_hex)?;
+            let tx_p2_wire = decode_hex(&tx_r.phase2_egress_hex)?;
+            let tx_p2_meta = decode_hex(&tx_r.phase2_meta_hex)?;
+            let rx_p2_wire = decode_hex(&rx_r.phase2_ingress_hex)?;
+            let rx_p2_meta = decode_hex(&rx_r.phase2_meta_hex)?;
+            let tx_fu_wire = decode_hex(
+                tx_r.followup_egress_hex
+                    .as_deref()
+                    .ok_or("missing followup_egress_hex in M09 WrongDataId")?,
+            )?;
+            let tx_fu_meta = decode_hex(
+                tx_r.followup_meta_hex
+                    .as_deref()
+                    .ok_or("missing followup_meta_hex in M09 WrongDataId")?,
+            )?;
+
+            let pre_f1 = verify_m08_prefault_e2e_frame(
+                &M08PreFaultExpectation {
+                    topic: &expected_topic,
+                    uuid: ex.first_uuid,
+                    encoding_id: ex.encoding_id,
+                    ttl_ms: scenario.route.ttl_ms,
+                    data_id: DataId::new(ex.expected_data_id),
+                    stamp: stamp1,
+                    inner_payload: &expected1,
+                    allow_unknown_meta_suffix: false,
+                },
+                &tx_p1_wire,
+                &tx_p1_meta,
+            );
+            let pre_fu = verify_m08_prefault_e2e_frame(
+                &M08PreFaultExpectation {
+                    topic: &expected_topic,
+                    uuid: uuid3,
+                    encoding_id: ex.encoding_id,
+                    ttl_ms: scenario.route.ttl_ms,
+                    data_id: DataId::new(ex.expected_data_id),
+                    stamp: stamp2,
+                    inner_payload: &expected_fu,
+                    allow_unknown_meta_suffix: false,
+                },
+                &tx_fu_wire,
+                &tx_fu_meta,
+            );
+            let fu_inner_ok = rx_r
+                .followup_inner_hex
+                .as_deref()
+                .and_then(|h| decode_hex(h).ok())
+                .as_deref()
+                == Some(expected_fu.as_slice());
+
+            let rejected = pre_f1.is_ok()
+                && pre_fu.is_ok()
+                && fu_inner_ok
+                && tx_r.phase2_data_id == wrong_data_id
+                && wrong_data_id != ex.expected_data_id
+                && ex.tx.committed == 3
+                && ex.gen1_ingress.forwarded == 1
+                && ex.gen1_ingress.kernel_slots_clean
+                && ex.gen1_ingress.ingress_rx_counters.copy_payload_into_calls == 1
+                && ex.gen1_egress.forwarded == 1
+                && ex.gen1_egress.inbox_received == 1
+                && ex.gen1_egress.remaining_queued == 0
+                && ex.gen1_egress.malformed_dropped == 0
+                && ex.gen1_egress.kernel_slots_clean
+                && ex.gen2_ingress.forwarded == 2
+                && ex.gen2_ingress.kernel_slots_clean
+                && ex.gen2_ingress.ingress_rx_counters.copy_payload_into_calls == 2
+                && ex.gen2_egress.forwarded == 2
+                && ex.gen2_egress.inbox_received == 2
+                && ex.gen2_egress.remaining_queued == 0
+                && ex.gen2_egress.malformed_dropped == 0
+                && ex.gen2_egress.kernel_slots_clean
+                && rx_r.phase2_delivered == 0
+                && rx_r.phase2_refusal == "wrong_data_id"
+                && rx_p2_wire == tx_p2_wire
+                && rx_p2_meta == tx_p2_meta
+                && rx_r.followup_valid_admitted
+                && rx_r.followup_after_high_water == 2;
+
+            let qm_restart = QmRestartEvidence {
+                persistent_receiver_pid: ex.rx.pid,
+                persistent_sender_pid: ex.tx.pid,
+                pre_restart_ingress_pid: ex.gen1_ingress.pid,
+                pre_restart_egress_pid: ex.gen1_egress.pid,
+                post_restart_ingress_pid: ex.gen2_ingress.pid,
+                post_restart_egress_pid: ex.gen2_egress.pid,
+                pre_restart_workers_exited_cleanly: ex.pre_restart_workers_exited_cleanly,
+                pre_restart_window_floor: rx_r.pre_restart_window_floor,
+                pre_restart_window_high: rx_r.pre_restart_window_high,
+                post_restart_window_floor: rx_r.post_restart_window_floor,
+                post_restart_window_high: rx_r.post_restart_window_high,
+            };
+
+            Ok(FaultCheckEvidence {
+                fault: FaultInjectionKind::WrongDataId,
+                injected_events: 1,
+                observed_deliveries: rx_r.phase2_delivered,
+                observed_egress_bytes: rx_p2_wire.len(),
+                observed_refusal_cause: rejected.then_some(RefusalCause::WrongDataId),
+                abort_scrub: None,
+                trait_path_refusal: None,
+                replay_window: ex.rx.replay_window,
+                replay_restart: None,
+                wrong_data_id: Some(WrongDataIdEvidence {
+                    qm_restart: Some(qm_restart),
+                    expected_data_id: ex.expected_data_id,
+                    wrong_data_id,
+                    expected_sender_counter: stamp2.counter.get(),
+                    expected_payload_bytes: expected_wrong,
+                    frame_bytes: tx_p2_wire,
+                    observed_receiver_frame_bytes: rx_p2_wire,
+                    outer_metadata_bytes: tx_p2_meta,
+                    observed_outer_metadata_bytes: rx_p2_meta,
+                    frame_created_ms: uuid2.timestamp_ms(),
+                    frame_ttl_ms: scenario.route.ttl_ms,
+                    receiver_judged_at_ms: rx_r.phase2_judged_at_ms,
+                    followup_valid_admitted: rx_r.followup_valid_admitted,
+                    followup_after_high_water: rx_r.followup_after_high_water,
+                }),
+                cancel_recovery: None,
+                key_mutation: None,
+                bit_flip: None,
+                pre_fault_e2e: None,
+                mid_copy_source_mutation: None,
+                detail: format!(
+                    "M09 post-restart wrong_data_id refusal={} delivered={} expected_id=0x{:08x} wrong_id=0x{:08x} followup={} after_high={}",
+                    rx_r.phase2_refusal,
+                    rx_r.phase2_delivered,
+                    ex.expected_data_id,
+                    wrong_data_id,
+                    rx_r.followup_valid_admitted,
+                    rx_r.followup_after_high_water
+                ),
+            })
+        }
+        other => Err(format!(
+            "unsupported restart fault {:?} for BlackChannelFourProcess topology",
+            other
+        )),
+    }
 }
 
 fn run_black_channel_subcase(
@@ -3995,6 +5440,16 @@ pub fn run_scenario_with_worker_bin(
                     s,
                     &mut any_worker_started,
                 ),
+                TopologyKind::BlackChannelFourProcess if scenario.restart_qm_workers => {
+                    run_black_channel_restart_subcase(
+                        worker_bin,
+                        &tmp,
+                        spec,
+                        scenario,
+                        s,
+                        &mut any_worker_started,
+                    )
+                }
                 TopologyKind::BlackChannelFourProcess => run_black_channel_subcase(
                     worker_bin,
                     &tmp,
@@ -4080,6 +5535,16 @@ pub fn run_scenario_with_worker_bin(
                     &mut any_worker_started,
                 )
                 .unwrap_or_else(|e| failed_fault(FaultInjectionKind::TraitPathRefusal, e))
+            }
+            (TopologyKind::BlackChannelFourProcess, _) if scenario.restart_qm_workers => {
+                run_black_channel_restart_fault(
+                    worker_bin,
+                    &tmp,
+                    scenario,
+                    f,
+                    &mut any_worker_started,
+                )
+                .unwrap_or_else(|e| failed_fault(f.kind.to_catalog_fault(), e))
             }
             (TopologyKind::BlackChannelFourProcess, _) => {
                 run_black_channel_fault(worker_bin, &tmp, scenario, f, &mut any_worker_started)

@@ -997,6 +997,8 @@ impl UTransport for CancellableFirstSendTransport {
 pub enum QmIngressMode {
     /// Positive SHM -> Classic forwarding via `ShmToClassicDriver` over Zenoh `Arc<dyn UTransport>`.
     Forward,
+    /// Forward two sequential SHM -> Classic frames via `ShmToClassicDriver` (`M09` post-restart faults).
+    ForwardTwo { wait_sent_second: String },
     /// Inject 1-bit payload corruption on the Classic Zenoh leg (`M08` `BitFlip`).
     BitFlipOnClassic,
     /// Mutate Zenoh key vs attributes on the Classic Zenoh leg (`M08` `KeyMutation`).
@@ -1125,6 +1127,9 @@ pub struct QmStreamerIngressReport {
 pub enum QmEgressMode {
     /// Drain `expected_frames` messages from `ClassicInboxListener` onto SHM `Tx` via `ClassicToShmDriver`.
     Forward { expected_frames: usize },
+    /// Drain two sequential messages onto SHM `Tx`, signaling `first_forwarded_file` immediately
+    /// after frame 1 is committed onto SHM before waiting for frame 2 (`M09` post-restart faults).
+    ForwardTwoStepped { first_forwarded_file: String },
     /// Expect zero forwarded messages after `qm-streamer-ingress` completes (and optionally assert `malformed_dropped >= 1`).
     ExpectZero { require_malformed_drop: bool },
 }
@@ -1461,6 +1466,124 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 ingress_origin: origin,
                 forwarded,
                 forwarded_payload_bytes,
+                lease_released_before_await,
+                kernel_slots_clean: slots_clean,
+                classic_send_calls: classic_sends,
+                classic_inner_zenoh_sends: classic_sends,
+                ingress_rx_counters: rx_counters,
+                shm_hot_alloc_calls,
+                cold_alloc_calls: cold_alloc.alloc_calls,
+                refusal: "none".to_owned(),
+                ..Default::default()
+            })
+        }
+        QmIngressMode::ForwardTwo { wait_sent_second } => {
+            let mut kernel = build_shm_to_classic_kernel(&topic, spec.encoding_id, 0)?;
+            let classic = Arc::new(CountingClassicTransport::new(Arc::clone(&zenoh)));
+            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
+            let mut ingress_rx = HotAllocRx::new(CountingRx::new(open_m03_subscriber::<4>(
+                &in_cfg,
+                TransportOrigin(spec.ingress_origin),
+                "qm-streamer-ingress-two",
+            )?));
+            let in_route = prepare_publish_rx_route_with_path(
+                &mut ingress_rx,
+                &topic,
+                AdmissionPath::SnapshotUntrustedWriter,
+                1,
+                "qm-streamer-ingress-two",
+            )?;
+            write_ready_file_atomic(
+                Path::new(&spec.streamer_ingress_ready_file),
+                &format!("pid={pid}\n"),
+            )?;
+
+            let _ = wait_for_ready_or_cancel(
+                Path::new(&spec.wait_sender_ready),
+                Some(cancel),
+                timeout,
+            )?;
+            let (warm_res, cold_alloc) =
+                measure_cold_alloc_window(|| ingress_rx.inner().inner().update_connections());
+            warm_res.map_err(|err| format!("qm-streamer-ingress-two warmup failed: {err}"))?;
+            write_ready_file_atomic(
+                Path::new(&spec.ingress_connected_file),
+                &format!("pid={pid}\n"),
+            )?;
+
+            let binding = shm_to_classic_binding(in_route, None);
+            let mut forwarded = 0_u32;
+            let mut last_payload_bytes = None;
+            let mut lease_released_before_await = true;
+
+            for (idx, sent_path) in [spec.wait_sent.as_str(), wait_sent_second.as_str()]
+                .iter()
+                .enumerate()
+            {
+                let _ = wait_for_ready_or_cancel(Path::new(sent_path), Some(cancel), timeout)?;
+                let expected_releases = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
+                ingress_rx.set_armed(true);
+                let mark = ingress_rx.drain_mark();
+                let mut driver =
+                    ShmToClassicDriver::new(&mut kernel, classic_dyn.as_ref(), codec.as_ref());
+                let fut = driver.forward_one(&mut ingress_rx, &binding, mark, Some(&wall));
+                ingress_rx.set_armed(false);
+                if ingress_rx.inner().counters().release_calls != expected_releases {
+                    lease_released_before_await = false;
+                }
+                let step =
+                    block_on_timeout_or_cancel(fut, Some(cancel), timeout)?.map_err(|err| {
+                        format!(
+                            "qm-streamer-ingress-two frame {} forward_one failed: {err}",
+                            idx + 1
+                        )
+                    })?;
+                match step {
+                    ShmToClassicStep::Forwarded {
+                        route,
+                        attempts,
+                        payload_bytes,
+                        ..
+                    } if route == QM_ROUTE_ID && attempts == 1 => {
+                        forwarded = forwarded.saturating_add(1);
+                        last_payload_bytes = payload_bytes;
+                    }
+                    other => {
+                        return Err(format!(
+                            "qm-streamer-ingress-two frame {} unexpected step: {other:?}",
+                            idx + 1
+                        ));
+                    }
+                }
+            }
+
+            write_ready_file_atomic(Path::new(&spec.ingress_done_file), &format!("pid={pid}\n"))?;
+            write_ready_file_atomic(Path::new(&spec.sender_done_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_or_cancel(
+                Path::new(&spec.wait_receiver_done),
+                Some(cancel),
+                timeout,
+            )?;
+
+            ingress_rx.retire_rx(in_route).map_err(|code| {
+                format!("qm-streamer-ingress-two Rx::retire_rx failed: {code:?}")
+            })?;
+            let rx_counters = ingress_rx.inner().counters();
+            let shm_hot_alloc_calls = ingress_rx.hot_alloc_calls();
+            let origin = ingress_rx.inner().inner().origin().0;
+            drop(ingress_rx);
+
+            let slots_clean = kernel_slots_are_clean(&kernel);
+            let classic_sends = classic.send_calls();
+            drop(classic_dyn);
+            drop(classic);
+            close_zenoh_transport(zenoh);
+
+            emit_worker_report(&QmStreamerIngressReport {
+                pid,
+                ingress_origin: origin,
+                forwarded,
+                forwarded_payload_bytes: last_payload_bytes,
                 lease_released_before_await,
                 kernel_slots_clean: slots_clean,
                 classic_send_calls: classic_sends,
@@ -2442,8 +2565,9 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
     let mut totals = EgressDrainTotals::default();
     let quiesce_settle = Duration::from_millis(50);
 
-    match spec.mode {
+    match &spec.mode {
         QmEgressMode::Forward { expected_frames } => {
+            let expected_frames = *expected_frames;
             egress_tx.set_armed(true);
             let deadline = Instant::now() + timeout;
             while (totals.forwarded as usize) < expected_frames {
@@ -2535,9 +2659,108 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
                 &mut totals,
             )?;
         }
+        QmEgressMode::ForwardTwoStepped {
+            first_forwarded_file,
+        } => {
+            egress_tx.set_armed(true);
+            let deadline = Instant::now() + timeout;
+            let mut first_signalled = false;
+            while totals.forwarded < 2 {
+                if is_worker_cancelled(Some(cancel)) {
+                    egress_tx.set_armed(false);
+                    return Err(
+                        "qm-streamer-egress-stepped cancelled while draining inbox".to_owned()
+                    );
+                }
+                if inbox.queued_len() > 0 {
+                    let summary = ClassicToShmDriver::new(&mut kernel, &mut egress_tx)
+                        .drain_inbox(binding, codec.as_ref(), &inbox, 1, Some(&wall))
+                        .map_err(|err| format!("ClassicToShmDriver::drain_inbox failed: {err}"))?;
+                    totals.processed = totals
+                        .processed
+                        .saturating_add(u32::try_from(summary.processed).unwrap_or(u32::MAX));
+                    totals.forwarded = totals
+                        .forwarded
+                        .saturating_add(u32::try_from(summary.forwarded).unwrap_or(u32::MAX));
+                    if !first_signalled && totals.forwarded >= 1 {
+                        first_signalled = true;
+                        egress_tx.set_armed(false);
+                        write_ready_file_atomic(
+                            Path::new(first_forwarded_file),
+                            &format!("pid={pid}\n"),
+                        )?;
+                        egress_tx.set_armed(true);
+                    }
+                } else {
+                    if Instant::now() >= deadline {
+                        egress_tx.set_armed(false);
+                        return Err(format!(
+                            "qm-streamer-egress-stepped timed out after forwarding {}/2 frames (malformed_dropped={})",
+                            totals.forwarded,
+                            zenoh.malformed_dropped()
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            egress_tx.set_armed(false);
+
+            let _ = wait_for_ready_or_cancel(
+                Path::new(&spec.wait_ingress_done),
+                Some(cancel),
+                timeout,
+            )?;
+            let mut last_seen_received = counting_inbox.received();
+            let mut quiet_deadline = Instant::now() + quiesce_settle;
+            while Instant::now() < quiet_deadline && Instant::now() < deadline {
+                if is_worker_cancelled(Some(cancel)) {
+                    return Err(
+                        "qm-streamer-egress-stepped cancelled during listener quiesce".to_owned(),
+                    );
+                }
+                if inbox.queued_len() > 0 {
+                    let mut driver = ClassicToShmDriver::new(&mut kernel, &mut egress_tx);
+                    drain_inbox_all(
+                        &mut driver,
+                        binding,
+                        codec.as_ref(),
+                        &inbox,
+                        &wall,
+                        &mut totals,
+                    )?;
+                }
+                let now_received = counting_inbox.received();
+                if now_received != last_seen_received {
+                    last_seen_received = now_received;
+                    quiet_deadline = Instant::now() + quiesce_settle;
+                } else {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+
+            if block_on_timeout_or_cancel(guard.unregister(), Some(cancel), timeout).is_err() {
+                let _ = guard.revoke();
+                if is_worker_cancelled(Some(cancel)) {
+                    return Err(
+                        "qm-streamer-egress-stepped cancelled during listener unregister"
+                            .to_owned(),
+                    );
+                }
+            }
+            let mut driver = ClassicToShmDriver::new(&mut kernel, &mut egress_tx);
+            drain_inbox_all(
+                &mut driver,
+                binding,
+                codec.as_ref(),
+                &inbox,
+                &wall,
+                &mut totals,
+            )?;
+        }
         QmEgressMode::ExpectZero {
             require_malformed_drop,
         } => {
+            let require_malformed_drop = *require_malformed_drop;
             let _ = wait_for_ready_or_cancel(
                 Path::new(&spec.wait_ingress_done),
                 Some(cancel),

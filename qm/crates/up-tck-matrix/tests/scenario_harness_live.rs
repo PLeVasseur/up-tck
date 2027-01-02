@@ -69,7 +69,7 @@ fn parse_report<T: DeserializeOwned>(out: &Output) -> T {
 }
 
 #[test]
-fn live_matrix_adapter_passes_m01_m02_m03_m06_m08_and_leaves_11_not_run() {
+fn live_matrix_adapter_passes_m01_m02_m03_m06_m08_m09_and_leaves_10_not_run() {
     assert!(!matrix_bin().is_empty());
     let board = CapabilityBoard::evaluate(&LiveMatrixAdapter);
 
@@ -185,6 +185,28 @@ fn live_matrix_adapter_passes_m01_m02_m03_m06_m08_and_leaves_11_not_run() {
                 assert_eq!(row.verification, VerificationStatus::Partial);
                 assert_eq!(row.status.executed_tools(), &[VerificationTool::TwoProc]);
             }
+            "M09" => {
+                assert!(
+                    matches!(
+                        row.status,
+                        RowStatus::Pass {
+                            verified_subcases: 1,
+                            max_hot_alloc_calls: 0,
+                            total_tx_slot_writes: 4,
+                            total_rx_payload_borrows: 2,
+                            total_rx_copy_out_calls: 2,
+                            held_pointer_identities_verified: 2,
+                            total_observed_deliveries: 2,
+                            verified_fault_hooks: 2,
+                            ..
+                        }
+                    ),
+                    "unexpected M09 status: {:?}",
+                    row.status
+                );
+                assert_eq!(row.verification, VerificationStatus::Partial);
+                assert_eq!(row.status.executed_tools(), &[VerificationTool::TwoProc]);
+            }
             _ => {
                 assert!(matches!(row.status, RowStatus::NotRun { .. }));
                 assert_eq!(row.verification, VerificationStatus::NotRun);
@@ -205,7 +227,7 @@ fn live_matrix_adapter_passes_m01_m02_m03_m06_m08_and_leaves_11_not_run() {
             s.capabilities.not_run,
             s.capabilities.not_implemented,
         ),
-        (16, 5, 0, 11, 5, 7, 0, 3)
+        (16, 6, 0, 10, 6, 7, 0, 3)
     );
     for cap in &board.capabilities {
         match cap.id {
@@ -229,8 +251,10 @@ fn cli_live_board_json_is_byte_identical_across_consecutive_runs() {
             .expect("run --board --json");
         assert!(
             out.status.success(),
-            "board failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            "board failed (status={}): stderr={} stdout={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
         );
         let s = String::from_utf8(out.stdout).expect("UTF-8");
         assert!(!s.contains('!'));
@@ -239,16 +263,16 @@ fn cli_live_board_json_is_byte_identical_across_consecutive_runs() {
     let r1 = run();
     assert_eq!(r1, run());
     let doc: Value = serde_json::from_str(&r1).expect("valid JSON");
-    assert_eq!(doc["summary"]["compatibility"]["pass"], 5);
+    assert_eq!(doc["summary"]["compatibility"]["pass"], 6);
     assert_eq!(doc["summary"]["compatibility"]["fail"], 0);
-    assert_eq!(doc["summary"]["compatibility"]["not_run"], 11);
+    assert_eq!(doc["summary"]["compatibility"]["not_run"], 10);
     assert_eq!(doc["summary"]["capability_conformance"]["pass"], 7);
     assert_eq!(doc["summary"]["capability_conformance"]["not_run"], 0);
     assert_eq!(
         doc["summary"]["capability_conformance"]["not_implemented"],
         3
     );
-    assert_eq!(doc["summary"]["verification"]["partial"], 5);
+    assert_eq!(doc["summary"]["verification"]["partial"], 6);
 }
 
 #[test]
@@ -630,7 +654,7 @@ fn direct_two_process_verifies_zero_hot_allocs_ptr_identity_retag_bitflip_offtop
 }
 
 #[test]
-fn cli_scenario_flag_passes_m01_m02_m06_and_m08_and_rejects_oversize_prefix_before_spawn() {
+fn cli_scenario_flag_passes_m01_m02_m06_m08_and_m09_and_rejects_oversize_prefix_before_spawn() {
     for (file, row_id, topology, wire) in [
         (
             "direct-iceoryx2-native-plain.json",
@@ -653,6 +677,12 @@ fn cli_scenario_flag_passes_m01_m02_m06_and_m08_and_rejects_oversize_prefix_befo
         (
             "black-channel-iceoryx2-zenoh-protobuf.json",
             "M08",
+            "black_channel_four_process",
+            "protobuf",
+        ),
+        (
+            "black-channel-iceoryx2-zenoh-replay-restart.json",
+            "M09",
             "black_channel_four_process",
             "protobuf",
         ),
