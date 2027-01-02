@@ -25,12 +25,15 @@ const DIRECT_ICEORYX2_PROTOBUF_JSON: &str =
     include_str!("../scenarios/direct-iceoryx2-protobuf.json");
 const STREAMER_ICEORYX2_NATIVE_E2E_JSON: &str =
     include_str!("../scenarios/streamer-iceoryx2-native-e2e.json");
+const BLACK_CHANNEL_ICEORYX2_ZENOH_PROTOBUF_JSON: &str =
+    include_str!("../scenarios/black-channel-iceoryx2-zenoh-protobuf.json");
 
 const BUILTIN_SCENARIO_JSONS: &[&str] = &[
     DIRECT_ICEORYX2_NATIVE_PLAIN_JSON,
     DIRECT_ICEORYX2_NATIVE_E2E_JSON,
     DIRECT_ICEORYX2_PROTOBUF_JSON,
     STREAMER_ICEORYX2_NATIVE_E2E_JSON,
+    BLACK_CHANNEL_ICEORYX2_ZENOH_PROTOBUF_JSON,
 ];
 
 /// Maximum `status_prefix` byte length so `{prefix}-{nonce:016x}` fits inside
@@ -40,11 +43,15 @@ const MAX_PROTOBUF_STATUS_PREFIX_LEN: usize = 47;
 /// Multi-process execution topology for a declarative scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)]
 pub enum TopologyKind {
     /// Two-process direct safety SHM path (`safety-sender -> safety-receiver`).
     DirectTwoProcess,
     /// Three-process safety streamer path (`safety-sender -> safety-streamer -> safety-receiver`).
     SafetyStreamerThreeProcess,
+    /// Four-process cross-domain Black-Channel path
+    /// (`safety-sender -> qm-streamer-ingress -> zenoh -> qm-streamer-egress -> safety-receiver`).
+    BlackChannelFourProcess,
 }
 
 impl TopologyKind {
@@ -54,6 +61,7 @@ impl TopologyKind {
         match self {
             Self::DirectTwoProcess => "direct_two_process",
             Self::SafetyStreamerThreeProcess => "safety_streamer_three_process",
+            Self::BlackChannelFourProcess => "black_channel_four_process",
         }
     }
 }
@@ -64,6 +72,8 @@ impl TopologyKind {
 pub enum TransportKind {
     /// Safety-domain `iceoryx2` POSIX shared-memory transport.
     Iceoryx2,
+    /// QM Classic network transport backed by `up-transport-zenoh`.
+    Zenoh,
 }
 
 /// Wire representation exercised by a scenario.
@@ -130,6 +140,18 @@ pub enum ScenarioFaultKind {
     Replay,
     /// Mutate shared ingress source memory mid-copy (`SourceAccess`) and verify receiver rejects `DATA_LOSS`.
     MidCopySourceMutation,
+    /// Mutate Zenoh key expression vs encoded `UAttributes` and verify fail-closed rejection with zero delivery.
+    KeyMutation,
+    /// Inject unknown Protobuf field in raw SHM metadata and verify exact round-trip rejection with zero Classic sends.
+    UnknownMetadata,
+    /// Withhold/fail SHM ingress release prior to Classic dispatch and verify zero Classic exposure and clean slots.
+    WithheldRelease,
+    /// Cancel SHM-to-Classic send before Classic exposure (`NotExposed`) and verify slot recovery on follow-up frame.
+    CancelBeforeExposure,
+    /// Cancel SHM-to-Classic send after Classic exposure (`Uncertain`) and verify zero retry + slot recovery on follow-up.
+    CancelAfterExposure,
+    /// Attempt forced Classic fallback with a native loan representation and verify refusal before consuming ingress.
+    ForcedClassicFallbackOnLoan,
     /// Refuse SDK trait data-plane calls while inherent port readiness succeeds -> 0 deliveries.
     TraitPathRefusal,
 }
@@ -145,6 +167,12 @@ impl ScenarioFaultKind {
             Self::BitFlip => FaultInjectionKind::BitFlip,
             Self::Replay => FaultInjectionKind::Replay,
             Self::MidCopySourceMutation => FaultInjectionKind::MidCopySourceMutation,
+            Self::KeyMutation => FaultInjectionKind::KeyMutation,
+            Self::UnknownMetadata => FaultInjectionKind::UnknownMetadata,
+            Self::WithheldRelease => FaultInjectionKind::WithheldRelease,
+            Self::CancelBeforeExposure => FaultInjectionKind::CancelBeforeExposure,
+            Self::CancelAfterExposure => FaultInjectionKind::CancelAfterExposure,
+            Self::ForcedClassicFallbackOnLoan => FaultInjectionKind::ForcedClassicFallbackOnLoan,
             Self::TraitPathRefusal => FaultInjectionKind::TraitPathRefusal,
         }
     }
@@ -217,6 +245,9 @@ pub struct ScenarioConfig {
     pub wire: WireKind,
     /// Safety ingress transport leg.
     pub ingress_transport: TransportKind,
+    /// Optional Classic QM middle transport leg (required for `BlackChannelFourProcess`).
+    #[serde(default)]
+    pub classic_transport: Option<TransportKind>,
     /// Safety egress transport leg.
     pub egress_transport: TransportKind,
     /// When `true`, asserts byte-equality of outer `UAttributes` metadata across the path.
@@ -283,14 +314,28 @@ impl ScenarioConfig {
             && self.egress_transport == TransportKind::Iceoryx2;
         match self.topology {
             TopologyKind::DirectTwoProcess => {
-                if !shm_edges {
-                    return Err("direct_two_process requires iceoryx2 edges".to_owned());
+                if !shm_edges || self.classic_transport.is_some() {
+                    return Err(
+                        "direct_two_process requires iceoryx2 edges and no classic_transport"
+                            .to_owned(),
+                    );
                 }
             }
             TopologyKind::SafetyStreamerThreeProcess => {
-                if !shm_edges {
+                if !shm_edges || self.classic_transport.is_some() {
                     return Err(
-                        "safety_streamer_three_process requires iceoryx2 ingress and egress edges"
+                        "safety_streamer_three_process requires iceoryx2 edges and no classic_transport"
+                            .to_owned(),
+                    );
+                }
+            }
+            TopologyKind::BlackChannelFourProcess => {
+                if !shm_edges
+                    || self.classic_transport != Some(TransportKind::Zenoh)
+                    || self.wire != WireKind::Protobuf
+                {
+                    return Err(
+                        "black_channel_four_process requires iceoryx2 edges, classic_transport = zenoh, and protobuf wire"
                             .to_owned(),
                     );
                 }
@@ -475,20 +520,53 @@ impl ScenarioConfig {
                     }
                     uses_e2e = true;
                 }
-                ScenarioFaultKind::TraitPathRefusal => match (self.topology, fault.protection) {
-                    (TopologyKind::DirectTwoProcess, ProtectionKind::Plain) => {
-                        uses_plain = true;
+                ScenarioFaultKind::KeyMutation
+                | ScenarioFaultKind::UnknownMetadata
+                | ScenarioFaultKind::WithheldRelease
+                | ScenarioFaultKind::CancelBeforeExposure
+                | ScenarioFaultKind::CancelAfterExposure
+                | ScenarioFaultKind::ForcedClassicFallbackOnLoan => {
+                    if self.topology != TopologyKind::BlackChannelFourProcess
+                        || self.wire != WireKind::Protobuf
+                        || fault.protection != ProtectionKind::E2eProfile1
+                    {
+                        return Err(format!(
+                            "{:?} requires black_channel_four_process + protobuf + e2e_profile1",
+                            fault.kind
+                        ));
                     }
-                    (TopologyKind::SafetyStreamerThreeProcess, ProtectionKind::E2eProfile1) => {
-                        uses_e2e = true;
-                    }
-                    _ => {
-                        return Err(
-                                "trait_path_refusal requires direct_two_process+plain or safety_streamer_three_process+e2e_profile1"
+                    uses_e2e = true;
+                }
+                ScenarioFaultKind::TraitPathRefusal => {
+                    match (self.topology, self.wire, fault.protection) {
+                        (TopologyKind::DirectTwoProcess, _, ProtectionKind::Plain) => {
+                            uses_plain = true;
+                        }
+                        (
+                            TopologyKind::DirectTwoProcess,
+                            WireKind::Native,
+                            ProtectionKind::E2eProfile1,
+                        )
+                        | (
+                            TopologyKind::SafetyStreamerThreeProcess,
+                            WireKind::Native,
+                            ProtectionKind::E2eProfile1,
+                        )
+                        | (
+                            TopologyKind::BlackChannelFourProcess,
+                            WireKind::Protobuf,
+                            ProtectionKind::E2eProfile1,
+                        ) => {
+                            uses_e2e = true;
+                        }
+                        _ => {
+                            return Err(
+                                "trait_path_refusal requires a supported topology/wire/protection combination"
                                     .to_owned(),
                             );
+                        }
                     }
-                },
+                }
             }
         }
         for required_fault in &catalog_faults {
@@ -660,7 +738,7 @@ mod tests {
     #[test]
     fn builtin_scenarios_parse_validate_and_align_with_matrix_catalog() {
         let scenarios = builtin_scenarios().expect("all built-in scenarios must validate");
-        assert_eq!(scenarios.len(), 4);
+        assert_eq!(scenarios.len(), 5);
         let catalog = matrix_catalog();
         let mut seen = BTreeSet::new();
 
@@ -687,7 +765,7 @@ mod tests {
         assert!(matches!(builtin_scenario_for_row("M02"), Some(Ok(_))));
         assert!(matches!(builtin_scenario_for_row("M03"), Some(Ok(_))));
         assert!(matches!(builtin_scenario_for_row("M06"), Some(Ok(_))));
-        assert!(builtin_scenario_for_row("M08").is_none());
+        assert!(matches!(builtin_scenario_for_row("M08"), Some(Ok(_))));
     }
 
     #[test]

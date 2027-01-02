@@ -14,8 +14,10 @@
 //! - Returns explicit error statuses (`UNIMPLEMENTED`, `INVALID_ARGUMENT`,
 //!   `FAILED_PRECONDITION`, `NOT_FOUND`, `ALREADY_EXISTS`) instead of `OK` for
 //!   unknown, malformed, or unwired actions.
-//! - Unsolicited `onreceive` push notifications from live transport listeners remain
-//!   `UNIMPLEMENTED` until transport backends are wired into `up-tck`.
+//! - Wires `--transport zenoh` onto real `Arc<dyn up_rust::UTransport>`
+//!   (`up_transport_zenoh::ZenohTransport`) + `up_wire_protobuf::ProtobufAttributesCodec`
+//!   with full `ListenerGuard` RAII teardown and `onreceive` push delivery; unwired
+//!   transports (`iceoryx2`, `lola`, `mqtt5`) continue to fail closed with `UNIMPLEMENTED`.
 
 #![forbid(unsafe_code)]
 
@@ -23,3 +25,4 @@ pub mod cli;
 pub mod json;
 pub mod protocol;
 pub mod runner;
+pub mod zenoh_backend;

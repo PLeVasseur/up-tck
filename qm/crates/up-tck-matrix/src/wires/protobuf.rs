@@ -82,16 +82,12 @@ pub(crate) fn uuid_v7_at_ms(ts_ms: u64, nonce: u64) -> UUID {
     UUID::from_words(msb, lsb)
 }
 
-pub(crate) fn fresh_uuid_v7(nonce: u64) -> UUID {
-    let raw_ms = current_epoch_ms().map_or(0x0190_e4c3_1a2b_u64, |t| {
-        t.as_millis() & 0x0000_FFFF_FFFF_FFFF
-    });
-    let ts_ms = if raw_ms == 0 {
-        0x0190_e4c3_1a2b_u64
-    } else {
-        raw_ms
-    };
-    uuid_v7_at_ms(ts_ms, nonce)
+pub(crate) fn fresh_uuid_v7(nonce: u64) -> Result<UUID, String> {
+    let raw_ms = current_epoch_ms()?.as_millis() & 0x0000_FFFF_FFFF_FFFF;
+    if raw_ms == 0 {
+        return Err("system wall clock timestamp must be > 0 for UUIDv7".to_owned());
+    }
+    Ok(uuid_v7_at_ms(raw_ms, nonce))
 }
 
 pub(crate) fn build_topic_uri(

@@ -40,7 +40,7 @@ fn cli_board_unwired_prints_separated_sections_and_not_implemented_qm_capabiliti
 }
 
 #[test]
-fn cli_board_live_default_prints_4_of_16_compatibility_with_m01_m02_m03_m06_pass_and_m08_not_run() {
+fn cli_board_live_default_prints_5_of_16_compatibility_with_m01_m02_m03_m06_m08_pass() {
     let bin = env!("CARGO_BIN_EXE_up-tck-matrix");
     let output = Command::new(bin)
         .arg("--board")
@@ -53,11 +53,11 @@ fn cli_board_live_default_prints_4_of_16_compatibility_with_m01_m02_m03_m06_pass
     );
     let stdout = String::from_utf8(output.stdout).expect("valid UTF-8 stdout");
     assert!(stdout.contains(STANDING_DISCLOSURES));
-    assert!(stdout.contains("- **Compatibility:** **4/16 PASS** (0 FAIL, 12 NOT_RUN)"));
+    assert!(stdout.contains("- **Compatibility:** **5/16 PASS** (0 FAIL, 11 NOT_RUN)"));
     assert!(stdout.contains(
-        "- **Capability Conformance:** **5/10 PASS** (0 FAIL, 2 NOT_RUN, 3 NOT_IMPLEMENTED)"
+        "- **Capability Conformance:** **7/10 PASS** (0 FAIL, 0 NOT_RUN, 3 NOT_IMPLEMENTED)"
     ));
-    assert!(stdout.contains("- **Verification:** **0/16 COMPLETE** (4 PARTIAL, 12 NOT_RUN)"));
+    assert!(stdout.contains("- **Verification:** **0/16 COMPLETE** (5 PARTIAL, 11 NOT_RUN)"));
     assert!(stdout.contains(
         "| M01 | StaticVectors, Miri, Loom, Kani, ELF-QEMU, 2-Proc | 2-Proc | PARTIAL (1/6: 2-Proc; not run: StaticVectors, Miri, Loom, Kani, ELF-QEMU) |"
     ));
@@ -69,6 +69,15 @@ fn cli_board_live_default_prints_4_of_16_compatibility_with_m01_m02_m03_m06_pass
     ));
     assert!(stdout.contains(
         "| M06 | StaticVectors, Stateright, Miri, Kani, 2-Proc | 2-Proc | PARTIAL (1/5: 2-Proc; not run: StaticVectors, Stateright, Miri, Kani) |"
+    ));
+    assert!(stdout.contains(
+        "| M08 | StaticVectors, Stateright, Miri, Aeneas, 2-Proc | 2-Proc | PARTIAL (1/5: 2-Proc; not run: StaticVectors, Stateright, Miri, Aeneas) |"
+    ));
+    assert!(stdout.contains(
+        "| C04 | QM Classic Transport | up_rust::{UTransport, TransportIdentity} | up_transport_zenoh::ZenohTransport | PASS |"
+    ));
+    assert!(stdout.contains(
+        "| C05 | QM AttributesCodec | up_rust::AttributesCodec | up_wire_protobuf::ProtobufAttributesCodec | PASS |"
     ));
     assert!(stdout.contains(
         "| C06 | QM Owned Transport | up_rust::UOwnedTransport | none | NOT_IMPLEMENTED |"
@@ -182,27 +191,24 @@ fn cli_board_live_json_exits_zero_on_pass_and_nonzero_on_failed_row() {
     let ok_stdout = String::from_utf8(ok.stdout).expect("valid UTF-8 json stdout");
     assert!(!ok_stdout.contains('!'));
     let ok_doc: Value = serde_json::from_str(&ok_stdout).expect("valid passing board JSON");
-    assert_eq!(ok_doc["summary"]["compatibility"]["pass"], 4);
+    assert_eq!(ok_doc["summary"]["compatibility"]["pass"], 5);
     assert_eq!(ok_doc["summary"]["compatibility"]["fail"], 0);
-    assert_eq!(ok_doc["summary"]["compatibility"]["not_run"], 12);
-    assert_eq!(ok_doc["summary"]["capability_conformance"]["pass"], 5);
+    assert_eq!(ok_doc["summary"]["compatibility"]["not_run"], 11);
+    assert_eq!(ok_doc["summary"]["capability_conformance"]["pass"], 7);
     assert_eq!(ok_doc["summary"]["capability_conformance"]["fail"], 0);
-    assert_eq!(ok_doc["summary"]["capability_conformance"]["not_run"], 2);
+    assert_eq!(ok_doc["summary"]["capability_conformance"]["not_run"], 0);
     assert_eq!(
         ok_doc["summary"]["capability_conformance"]["not_implemented"],
         3
     );
     assert_eq!(ok_doc["summary"]["verification"]["complete"], 0);
-    assert_eq!(ok_doc["summary"]["verification"]["partial"], 4);
-    assert_eq!(ok_doc["summary"]["verification"]["not_run"], 12);
-    for (idx, row_id) in [(0, "M01"), (1, "M02"), (2, "M03"), (5, "M06")] {
+    assert_eq!(ok_doc["summary"]["verification"]["partial"], 5);
+    assert_eq!(ok_doc["summary"]["verification"]["not_run"], 11);
+    for (idx, row_id) in [(0, "M01"), (1, "M02"), (2, "M03"), (5, "M06"), (7, "M08")] {
         assert_eq!(ok_doc["compatibility_rows"][idx]["id"], row_id);
         assert_eq!(ok_doc["compatibility_rows"][idx]["compatibility"], "PASS");
         assert_eq!(ok_doc["verification_rows"][idx]["verification"], "PARTIAL");
     }
-    assert_eq!(ok_doc["compatibility_rows"][7]["id"], "M08");
-    assert_eq!(ok_doc["compatibility_rows"][7]["compatibility"], "NOT_RUN");
-    assert_eq!(ok_doc["verification_rows"][7]["verification"], "NOT_RUN");
 
     let fail_json = Command::new(bin)
         .args(["--board", "--json"])
@@ -218,10 +224,12 @@ fn cli_board_live_json_exits_zero_on_pass_and_nonzero_on_failed_row() {
     assert!(!fail_stdout.contains('!'));
     let fail_doc: Value = serde_json::from_str(&fail_stdout).expect("valid failing board JSON");
     assert_eq!(fail_doc["summary"]["compatibility"]["pass"], 0);
-    assert_eq!(fail_doc["summary"]["compatibility"]["fail"], 4);
-    assert_eq!(fail_doc["summary"]["compatibility"]["not_run"], 12);
-    assert_eq!(fail_doc["summary"]["capability_conformance"]["fail"], 5);
-    for (idx, row_id) in [(0, "M01"), (1, "M02"), (2, "M03"), (5, "M06")] {
+    assert_eq!(fail_doc["summary"]["compatibility"]["fail"], 5);
+    assert_eq!(fail_doc["summary"]["compatibility"]["not_run"], 11);
+    assert_eq!(fail_doc["summary"]["capability_conformance"]["fail"], 7);
+    assert_eq!(fail_doc["summary"]["verification"]["partial"], 0);
+    assert_eq!(fail_doc["summary"]["verification"]["not_run"], 16);
+    for (idx, row_id) in [(0, "M01"), (1, "M02"), (2, "M03"), (5, "M06"), (7, "M08")] {
         assert_eq!(fail_doc["compatibility_rows"][idx]["id"], row_id);
         assert_eq!(fail_doc["compatibility_rows"][idx]["compatibility"], "FAIL");
         assert_eq!(
@@ -229,11 +237,33 @@ fn cli_board_live_json_exits_zero_on_pass_and_nonzero_on_failed_row() {
             "NOT_RUN"
         );
     }
-    assert_eq!(fail_doc["compatibility_rows"][7]["id"], "M08");
-    assert_eq!(
-        fail_doc["compatibility_rows"][7]["compatibility"],
-        "NOT_RUN"
-    );
+
+    // Existing executable with missing interpreter must also render 0 PARTIAL / 16 NOT_RUN.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = up_tck_matrix::PrivateTempDir::new("cli-unstartable-worker").expect("temp dir");
+        let bad_script = tmp.path().join("unstartable-worker");
+        std::fs::write(&bad_script, "#!/nonexistent/up-tck-missing-interpreter\n")
+            .expect("write bad script");
+        let mut perms = std::fs::metadata(&bad_script)
+            .expect("metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bad_script, perms).expect("chmod 755");
+
+        let unstartable_json = Command::new(bin)
+            .args(["--board", "--json"])
+            .env("UP_TCK_MATRIX_BIN", &bad_script)
+            .output()
+            .expect("run unstartable-worker --board --json");
+        assert_eq!(unstartable_json.status.code(), Some(1));
+        let doc: Value =
+            serde_json::from_slice(&unstartable_json.stdout).expect("valid unstartable board JSON");
+        assert_eq!(doc["summary"]["compatibility"]["fail"], 5);
+        assert_eq!(doc["summary"]["verification"]["partial"], 0);
+        assert_eq!(doc["summary"]["verification"]["not_run"], 16);
+    }
 
     let fail_md = Command::new(bin)
         .arg("--board")
@@ -247,7 +277,7 @@ fn cli_board_live_json_exits_zero_on_pass_and_nonzero_on_failed_row() {
     );
     let fail_md_stdout = String::from_utf8(fail_md.stdout).expect("valid UTF-8 failing markdown");
     assert!(fail_md_stdout.contains("0/16 PASS"));
-    assert!(fail_md_stdout.contains("4 FAIL"));
+    assert!(fail_md_stdout.contains("5 FAIL"));
     assert!(!fail_md_stdout.contains('!'));
 
     let unwired = Command::new(bin)

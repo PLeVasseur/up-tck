@@ -10,6 +10,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use up_core::frame::LoanAccessClass;
 use up_wire_e2e::FrameKind;
 
 use crate::instrumentation::PointerIdentityObservation;
@@ -109,9 +110,6 @@ pub enum ApiPassExpectation {
     /// `Held` zero-copy read borrow (`rx_copy_payload_into_calls == 0`, `rx_payload_borrow_calls == 1`,
     /// verified `Held` pointer identity, `0` hot-window allocs).
     SingleWriteBoundedSlot,
-    /// Positive delivery row: exact `SourceAccess` API-level copy-out count per hop
-    /// (`rx_copy_payload_into_calls == expected_copy_out_calls`, `rx_payload_borrow_calls == 0`).
-    ExactCopyOut { expected_copy_out_calls: u32 },
     /// Positive delivery 2-hop safety streamer row: hop 0 (`SourceAccess` ingress)
     /// executes exactly `expected_copy_out_calls` `Rx::copy_payload_into` with `0`
     /// `Rx::payload` borrows, and hop 1 (`Held` egress) executes `0`
@@ -133,25 +131,11 @@ impl ApiPassExpectation {
         match self {
             Self::ZeroCopyHeld => "zero_copy_held_ptr_identity",
             Self::SingleWriteBoundedSlot => "single_write_bounded_slot_held",
-            Self::ExactCopyOut { .. } => "exact_api_copy_out",
             Self::SourceAccessToHeld { .. } => "source_access_copy_out_to_held",
             Self::MaxCopyOut { .. } => "max_api_copy_out",
             Self::ZeroEgressBytes => "zero_egress_bytes",
             Self::ZeroDelivery => "zero_delivery",
         }
-    }
-
-    /// Returns `true` when this expectation belongs to a positive delivery path.
-    #[must_use]
-    pub const fn requires_positive_delivery(self) -> bool {
-        matches!(
-            self,
-            Self::ZeroCopyHeld
-                | Self::SingleWriteBoundedSlot
-                | Self::ExactCopyOut { .. }
-                | Self::SourceAccessToHeld { .. }
-                | Self::MaxCopyOut { .. }
-        )
     }
 }
 
@@ -200,6 +184,16 @@ pub enum RefusalCause {
     PartialFanoutDropDetected,
     /// Missing abort scrub caught by custody verifier.
     MissingAbortScrubDetected,
+    /// Mutated Zenoh key expression or key-vs-attributes mismatch rejected fail-closed.
+    KeyMismatch,
+    /// Raw metadata carrying unknown/unmapped wire fields rejected by exact round-trip check.
+    MetadataRejected,
+    /// SHM ingress release failure/withholding stopped fail-closed before Classic exposure.
+    IngressReleaseWithheld,
+    /// Send cancelled prior to Classic exposure (`Exposure::NotExposed` -> `Cancelled`, slot recovered).
+    CancelledBeforeExposure,
+    /// Send cancelled after Classic exposure (`Exposure::Uncertain` -> `AckLost`/`Unknown`, zero retry, slot recovered).
+    UncertainAfterExposure,
 }
 
 impl RefusalCause {
@@ -228,6 +222,11 @@ impl RefusalCause {
             Self::StaleSubscription => "stale_subscription",
             Self::PartialFanoutDropDetected => "partial_fanout_drop_detected",
             Self::MissingAbortScrubDetected => "missing_abort_scrub_detected",
+            Self::KeyMismatch => "key_mismatch",
+            Self::MetadataRejected => "metadata_rejected",
+            Self::IngressReleaseWithheld => "ingress_release_withheld",
+            Self::CancelledBeforeExposure => "cancelled_before_exposure",
+            Self::UncertainAfterExposure => "uncertain_after_exposure",
         }
     }
 }
@@ -281,6 +280,18 @@ pub enum FaultInjectionKind {
     PartialFanoutDrop,
     /// Skip volatile abort scrub after failed reservation.
     SkipAbortScrub,
+    /// Mutate Zenoh key expression relative to encoded `UAttributes` on Black Channel.
+    KeyMutation,
+    /// Inject unknown Protobuf field into raw SHM metadata bytes across QM streamer boundary.
+    UnknownMetadata,
+    /// Fail/withhold SHM ingress lease release before Classic dispatch.
+    WithheldRelease,
+    /// Cancel SHM-to-Classic send before Classic exposure (`Exposure::NotExposed`).
+    CancelBeforeExposure,
+    /// Cancel SHM-to-Classic send after Classic exposure (`Exposure::Uncertain`).
+    CancelAfterExposure,
+    /// Attempt forced Classic fallback on a binding declaring a native loan representation.
+    ForcedClassicFallbackOnLoan,
 }
 
 impl FaultInjectionKind {
@@ -311,6 +322,12 @@ impl FaultInjectionKind {
             Self::StaleSubscriptionDelivery => "stale_subscription_delivery",
             Self::PartialFanoutDrop => "partial_fanout_drop",
             Self::SkipAbortScrub => "skip_abort_scrub",
+            Self::KeyMutation => "key_mutation",
+            Self::UnknownMetadata => "unknown_metadata",
+            Self::WithheldRelease => "withheld_release",
+            Self::CancelBeforeExposure => "cancel_before_exposure",
+            Self::CancelAfterExposure => "cancel_after_exposure",
+            Self::ForcedClassicFallbackOnLoan => "forced_classic_fallback_on_loan",
         }
     }
 }
@@ -596,6 +613,8 @@ pub struct HopInstrumentation {
     pub tx_slot_mut_calls: u32,
     /// Observed successful `up_core::Tx::commit` calls.
     pub tx_commit_calls: u32,
+    /// Observed successful `up_core::Tx::abort` calls.
+    pub tx_abort_calls: u32,
     /// Observed successful `up_core::Rx::prepare_rx` calls.
     pub rx_prepare_calls: u32,
     /// Observed `up_core::Rx::poll` calls returning `Ok(Some(RxLease))`.
@@ -672,6 +691,27 @@ pub struct TraitPathRefusalEvidence {
     pub expected_refusal_status_code: i32,
     /// Non-OK raw `UStatusCode` actually returned by the failing call (`!= 0`).
     pub refused_status_code: i32,
+    /// Ingress [`LoanAccessClass`] requested at `Rx::prepare_rx` (checked when
+    /// `Rx::poll` refuses before any lease is yielded).
+    pub requested_ingress_access_class: Option<LoanAccessClass>,
+}
+
+/// Observed settlement and slot-recovery evidence for `CancelBeforeExposure`
+/// and `CancelAfterExposure` fault checks (`M08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelRecoveryEvidence {
+    /// Whether exposure was uncertain (`false` = `NotExposed`/`Cancelled`;
+    /// `true` = `Uncertain`/`AckLost`/`Unknown`).
+    pub uncertain_exposure: bool,
+    /// Number of Classic send attempts executed for the cancelled frame (`1`, zero retry).
+    pub cancelled_frame_attempts: u32,
+    /// Kernel loss count recorded for the expected settlement cause (`1`).
+    pub expected_loss_count: u64,
+    /// Whether kernel slots (`occupied`, `awaiting_release`, `has_internal_fault`)
+    /// were all cleanly zero after cancellation.
+    pub kernel_slots_clean: bool,
+    /// Number of subsequent follow-up frames delivered cleanly end-to-end (`>= 1`).
+    pub followup_deliveries: u32,
 }
 
 /// Raw observed evidence and API-level / `GlobalAlloc` instrumentation for one
@@ -732,6 +772,9 @@ pub struct FaultCheckEvidence {
     /// Required for `FaultInjectionKind::Replay`: before/after replay-window
     /// snapshot proving the rejected duplicate did not mutate replay state.
     pub replay_window: Option<ReplayWindowSnapshot>,
+    /// Required for `FaultInjectionKind::CancelBeforeExposure` and
+    /// `FaultInjectionKind::CancelAfterExposure`: settlement and slot-recovery evidence.
+    pub cancel_recovery: Option<CancelRecoveryEvidence>,
     /// Diagnostic detail captured during the break-test.
     pub detail: String,
 }
@@ -818,6 +861,11 @@ pub enum FailReason {
         recipient_id: String,
         expected_len: usize,
         observed_len: usize,
+    },
+    /// Positive delivery subcase reported contradictory non-empty refusal evidence.
+    UnexpectedRefusalOnPositiveRow {
+        subcase_id: String,
+        observed_cause: RefusalCause,
     },
     /// Negative refusal subcase did not record any refusal cause.
     MissingRefusalCause {
@@ -1017,6 +1065,14 @@ impl fmt::Display for FailReason {
             } => write!(
                 f,
                 "payload mismatch in '{subcase_id}' for recipient '{recipient_id}': expected {expected_len} exact bytes, observed {observed_len} bytes"
+            ),
+            Self::UnexpectedRefusalOnPositiveRow {
+                subcase_id,
+                observed_cause,
+            } => write!(
+                f,
+                "positive subcase '{subcase_id}' reported contradictory refusal cause '{}'",
+                observed_cause.as_str()
             ),
             Self::MissingRefusalCause {
                 subcase_id,

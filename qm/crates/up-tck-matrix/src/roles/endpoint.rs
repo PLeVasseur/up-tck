@@ -60,6 +60,19 @@ pub enum SenderMode {
         uuid_lsb: u64,
         inject_bitflip: bool,
     },
+    /// E2E Profile 1 protected Protobuf frame carrying an unknown Protobuf field
+    /// appended to raw `encoded_meta` bytes (`M08` `UnknownMetadata`).
+    E2eUnknownMetadata { uuid_msb: u64, uuid_lsb: u64 },
+    /// Two sequential E2E Profile 1 protected Protobuf frames (`M08` cancel recovery).
+    E2eSequence {
+        first_uuid_msb: u64,
+        first_uuid_lsb: u64,
+        second_uuid_msb: u64,
+        second_uuid_lsb: u64,
+        second_nonce: u64,
+        wait_send_second: String,
+        sent_second_file: String,
+    },
     /// Single-slot SHM codec-abort scrub verification over `up_core::Tx::abort`.
     Abort { abort_done_file: String },
     /// Agreed-layout Native Plain (`M01`) frame exchange over aligned `iceoryx2` `Tx`.
@@ -178,6 +191,21 @@ pub enum ReceiverMode {
         expected_encoding: u16,
         declared_data_id: Option<u32>,
         expect_bitflip: bool,
+    },
+    /// E2E Profile 1 zero-delivery drain check (used by `M08` zero-delivery faults).
+    E2eDrainZero { declared: TopicFields },
+    /// Two-frame E2E Profile 1 sequence verifier (`M08` cancel before/after exposure).
+    E2eSequence {
+        first_nonce: u64,
+        first_uuid_msb: u64,
+        first_uuid_lsb: u64,
+        second_nonce: u64,
+        second_uuid_msb: u64,
+        second_uuid_lsb: u64,
+        declared: TopicFields,
+        expected_encoding: u16,
+        declared_data_id: Option<u32>,
+        expect_first_frame: bool,
     },
     /// Single-slot SHM codec-abort zero-delivery verification over `up_core::Rx`.
     Abort {
@@ -423,6 +451,162 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                 timeout,
             )
         }
+        SenderMode::E2eUnknownMetadata { uuid_msb, uuid_lsb } => {
+            let mut sealed = seal_protected_status_frame(
+                &SealStatusRequest {
+                    source_topic: &topic,
+                    encoding,
+                    ttl_ms: spec.ttl_ms,
+                    uuid: UUID::from_words(*uuid_msb, *uuid_lsb),
+                    nonce: spec.nonce,
+                    status_prefix: &spec.status_prefix,
+                },
+                "safety-sender-e2e-unknown-meta",
+            )?;
+            // Append unknown Protobuf field #99 (wire type 0 varint = 1):
+            // tag = (99 << 3) | 0 = 0x318 -> LEB128 [0x98, 0x06], value [0x01].
+            // Valid per Protobuf forward-compatibility (decoded cleanly by
+            // `iceoryx2`'s `ProtobufAttributesCodec`), caught by `up-streamer`'s
+            // exact `encode(decode(bytes)) == bytes` round-trip check.
+            sealed.meta_bytes.extend_from_slice(&[0x98, 0x06, 0x01]);
+            let attrs = build_publish_attributes(
+                UUID::from_words(*uuid_msb, *uuid_lsb),
+                &topic,
+                encoding,
+                spec.ttl_ms,
+            )?;
+            let frame_meta = FrameMeta::<0, 0>::describe(
+                &attrs.as_attributes_ref(),
+                Some(&sealed.framed_payload),
+                PROTOBUF_WIRE_FORMAT_ID,
+            )
+            .map_err(|code| format!("FrameMeta::describe(e2e-unknown-meta) failed: {code:?}"))?;
+            publish_and_report_sender(
+                &spec,
+                pid,
+                &topic,
+                &frame_meta,
+                &sealed.meta_bytes,
+                &sealed.framed_payload,
+                Some(sealed.data_id.raw),
+                1,
+                cancel,
+                timeout,
+            )
+        }
+        SenderMode::E2eSequence {
+            first_uuid_msb,
+            first_uuid_lsb,
+            second_uuid_msb,
+            second_uuid_lsb,
+            second_nonce,
+            wait_send_second,
+            sent_second_file,
+        } => {
+            let sealed1 = seal_protected_status_frame(
+                &SealStatusRequest {
+                    source_topic: &topic,
+                    encoding,
+                    ttl_ms: spec.ttl_ms,
+                    uuid: UUID::from_words(*first_uuid_msb, *first_uuid_lsb),
+                    nonce: spec.nonce,
+                    status_prefix: &spec.status_prefix,
+                },
+                "safety-sender-e2e-seq-1",
+            )?;
+            let attrs1 = build_publish_attributes(
+                UUID::from_words(*first_uuid_msb, *first_uuid_lsb),
+                &topic,
+                encoding,
+                spec.ttl_ms,
+            )?;
+            let frame_meta1 = FrameMeta::<0, 0>::describe(
+                &attrs1.as_attributes_ref(),
+                Some(&sealed1.framed_payload),
+                PROTOBUF_WIRE_FORMAT_ID,
+            )
+            .map_err(|code| format!("FrameMeta::describe(seq1) failed: {code:?}"))?;
+
+            let sealed2 = seal_protected_status_frame(
+                &SealStatusRequest {
+                    source_topic: &topic,
+                    encoding,
+                    ttl_ms: spec.ttl_ms,
+                    uuid: UUID::from_words(*second_uuid_msb, *second_uuid_lsb),
+                    nonce: *second_nonce,
+                    status_prefix: &spec.status_prefix,
+                },
+                "safety-sender-e2e-seq-2",
+            )?;
+            let attrs2 = build_publish_attributes(
+                UUID::from_words(*second_uuid_msb, *second_uuid_lsb),
+                &topic,
+                encoding,
+                spec.ttl_ms,
+            )?;
+            let frame_meta2 = FrameMeta::<0, 0>::describe(
+                &attrs2.as_attributes_ref(),
+                Some(&sealed2.framed_payload),
+                PROTOBUF_WIRE_FORMAT_ID,
+            )
+            .map_err(|code| format!("FrameMeta::describe(seq2) failed: {code:?}"))?;
+
+            let cfg = default_shm_config(&spec.service, &spec.root);
+            let mut tx = CountingTx::new(open_m03_publisher::<4>(
+                &cfg,
+                TransportOrigin(spec.origin),
+                "safety-sender-e2e-seq",
+            )?);
+            let route = prepare_publish_tx_route(&mut tx, &topic, "safety-sender-e2e-seq")?;
+            let (warm_res, cold_alloc) =
+                measure_cold_alloc_window(|| tx.inner().update_connections());
+            warm_res.map_err(|err| format!("safety-sender-e2e-seq warmup: {err}"))?;
+            write_ready_file_atomic(Path::new(&spec.sender_ready_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_connected), cancel, timeout)?;
+
+            let meta_ref1 = frame_meta1.as_frame_ref();
+            let hot1 = publish_over_tx_hot(
+                &mut tx,
+                route,
+                &meta_ref1,
+                Some(&sealed1.meta_bytes),
+                &sealed1.framed_payload,
+                "safety-sender-e2e-seq-1",
+            )?;
+            write_ready_file_atomic(Path::new(&spec.sent_file), &format!("pid={pid}\n"))?;
+
+            let _ = wait_for_ready_or_cancel(Path::new(wait_send_second), cancel, timeout)?;
+            let meta_ref2 = frame_meta2.as_frame_ref();
+            let hot2 = publish_over_tx_hot(
+                &mut tx,
+                route,
+                &meta_ref2,
+                Some(&sealed2.meta_bytes),
+                &sealed2.framed_payload,
+                "safety-sender-e2e-seq-2",
+            )?;
+            write_ready_file_atomic(Path::new(sent_second_file), &format!("pid={pid}\n"))?;
+
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_done), cancel, timeout)?;
+            tx.retire_tx(route)
+                .map_err(|code| format!("safety-sender-e2e-seq Tx::retire_tx failed: {code:?}"))?;
+
+            emit_worker_report(&SafetySenderReport {
+                pid,
+                origin: tx.inner().origin().0,
+                committed: 2,
+                encoding: spec.encoding_id,
+                data_id: Some(sealed2.data_id.raw),
+                meta_hex: encode_hex(&sealed2.meta_bytes),
+                egress_hex: encode_hex(&sealed2.framed_payload),
+                tx_counters: tx.counters(),
+                hot_alloc_calls: hot1.alloc_calls.saturating_add(hot2.alloc_calls),
+                cold_alloc_calls: cold_alloc.alloc_calls,
+                ..Default::default()
+            })?;
+            drop(tx);
+            Ok(())
+        }
         SenderMode::Abort { abort_done_file } => {
             let cfg = single_slot_shm_config(&spec.service, &spec.root);
             let mut tx = CountingTx::new(open_m03_publisher::<1>(
@@ -438,7 +622,7 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
             let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_connected), cancel, timeout)?;
 
             let abort_attrs = build_publish_attributes(
-                fresh_uuid_v7(spec.nonce ^ 0xCAFE),
+                fresh_uuid_v7(spec.nonce ^ 0xCAFE)?,
                 &topic,
                 encoding,
                 spec.ttl_ms,
@@ -935,6 +1119,192 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 hot_alloc_calls: hot_alloc.alloc_calls,
                 cold_alloc_calls: cold_alloc.alloc_calls,
                 held_pointer_identity: Some(frame.pointer_identity),
+                ..Default::default()
+            })?;
+            done_guard.finish()
+        }
+        ReceiverMode::E2eDrainZero { declared } => {
+            let expected_topic = declared.to_uri()?;
+            let mut rx = CountingRx::new(open_m03_subscriber::<4>(
+                &default_shm_config(&spec.service, &spec.root),
+                TransportOrigin(spec.origin),
+                "safety-receiver-e2e-drain-zero",
+            )?);
+            let route = prepare_publish_rx_route(
+                &mut rx,
+                &expected_topic,
+                "safety-receiver-e2e-drain-zero",
+            )?;
+            write_ready_file_atomic(Path::new(&spec.ready_file), &format!("pid={pid}\n"))?;
+
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sender_ready), cancel, timeout)?;
+            let (warm_res, cold_alloc) =
+                measure_cold_alloc_window(|| rx.inner().update_connections());
+            warm_res.map_err(|err| format!("e2e-drain-zero update_connections: {err}"))?;
+            write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), cancel, timeout)?;
+
+            let (unexpected_deliveries, unexpected_egress_bytes) =
+                drain_unexpected_over_rx(&mut rx, route, "safety-receiver-e2e-drain-zero")?;
+            rx.retire_rx(route).map_err(|code| {
+                format!("safety-receiver-e2e-drain-zero Rx::retire_rx failed: {code:?}")
+            })?;
+            emit_worker_report(&SafetyReceiverReport {
+                pid,
+                origin: rx.inner().origin().0,
+                refusal: "none".to_owned(),
+                rx_counters: rx.counters(),
+                cold_alloc_calls: cold_alloc.alloc_calls,
+                unexpected_deliveries,
+                unexpected_egress_bytes,
+                ..Default::default()
+            })?;
+            done_guard.finish()
+        }
+        ReceiverMode::E2eSequence {
+            first_nonce,
+            first_uuid_msb,
+            first_uuid_lsb,
+            second_nonce,
+            second_uuid_msb,
+            second_uuid_lsb,
+            declared,
+            expected_encoding,
+            declared_data_id,
+            expect_first_frame,
+        } => {
+            let route_cfg = ProtectedRouteConfig::for_publish_topic(
+                declared.to_uri()?,
+                EncodingId(expected_encoding),
+            )?;
+            if let Some(expected_id) = declared_data_id
+                && route_cfg.declared_data_id.raw != expected_id
+            {
+                return Err(format!(
+                    "configured declared_data_id 0x{expected_id:08x} disagrees with derived 0x{:08x}",
+                    route_cfg.declared_data_id.raw
+                ));
+            }
+            let first_uuid = UUID::from_words(first_uuid_msb, first_uuid_lsb);
+            let second_uuid = UUID::from_words(second_uuid_msb, second_uuid_lsb);
+            let first_stamp = e2e_stamp_for_nonce(first_nonce)?;
+            let second_stamp = e2e_stamp_for_nonce(second_nonce)?;
+
+            let mut rx = CountingRx::new(open_m03_subscriber::<4>(
+                &default_shm_config(&spec.service, &spec.root),
+                TransportOrigin(spec.origin),
+                "safety-receiver-e2e-seq",
+            )?);
+            let route = prepare_publish_rx_route(
+                &mut rx,
+                &route_cfg.declared_source,
+                "safety-receiver-e2e-seq",
+            )?;
+            write_ready_file_atomic(Path::new(&spec.ready_file), &format!("pid={pid}\n"))?;
+
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sender_ready), cancel, timeout)?;
+            let (warm_res, cold_alloc) =
+                measure_cold_alloc_window(|| rx.inner().update_connections());
+            warm_res.map_err(|err| format!("e2e-seq update_connections: {err}"))?;
+            write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), cancel, timeout)?;
+
+            let mut first_seen = 0_u32;
+            let mut second_seen = 0_u32;
+            let mut unexpected_deliveries = 0_u32;
+            let mut second_inner_hex = String::new();
+            let mut second_meta_hex = String::new();
+            let mut second_ingress_hex = String::new();
+            let mut hot_alloc_total = 0_usize;
+            let mut last_ptr = None;
+
+            let deadline = Instant::now() + timeout;
+            while second_seen == 0 && Instant::now() < deadline {
+                if cancel.is_some_and(Path::exists) {
+                    return Err("e2e-seq receiver cancelled".to_owned());
+                }
+                match receive_over_rx_hot(&mut rx, route) {
+                    Ok((frame, hot)) => {
+                        hot_alloc_total = hot_alloc_total.saturating_add(hot.alloc_calls);
+                        last_ptr = Some(frame.pointer_identity);
+                        let meta_slice = &frame.metadata[..frame.metadata_len];
+                        let payload_slice = &frame.payload[..frame.payload_len];
+                        let now = current_epoch_ms()?;
+                        if admit_protected_publish_frame_at(
+                            &route_cfg,
+                            second_uuid,
+                            second_stamp,
+                            meta_slice,
+                            payload_slice,
+                            now,
+                        )
+                        .is_ok_and(|admitted| {
+                            second_inner_hex = encode_hex(&admitted.inner_bytes);
+                            second_meta_hex = encode_hex(meta_slice);
+                            second_ingress_hex = encode_hex(payload_slice);
+                            true
+                        }) {
+                            second_seen = second_seen.saturating_add(1);
+                        } else if admit_protected_publish_frame_at(
+                            &route_cfg,
+                            first_uuid,
+                            first_stamp,
+                            meta_slice,
+                            payload_slice,
+                            now,
+                        )
+                        .is_ok()
+                        {
+                            first_seen = first_seen.saturating_add(1);
+                            if !expect_first_frame || first_seen > 1 {
+                                unexpected_deliveries = unexpected_deliveries.saturating_add(1);
+                            }
+                        } else {
+                            unexpected_deliveries = unexpected_deliveries.saturating_add(1);
+                        }
+                    }
+                    Err(err) if err.outcome == TraitRefusalOutcome::PollReturnedEmpty => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "safety-receiver-e2e-seq {} failed: {:?}",
+                            err.detail, err.status
+                        ));
+                    }
+                }
+            }
+
+            // Drain any stray duplicate frame right after frame 2 arrives.
+            let (extra_deliv, extra_bytes) =
+                drain_unexpected_over_rx(&mut rx, route, "safety-receiver-e2e-seq-tail")?;
+            unexpected_deliveries = unexpected_deliveries.saturating_add(extra_deliv);
+
+            rx.retire_rx(route).map_err(|code| {
+                format!("safety-receiver-e2e-seq Rx::retire_rx failed: {code:?}")
+            })?;
+            emit_worker_report(&SafetyReceiverReport {
+                pid,
+                origin: rx.inner().origin().0,
+                delivered: second_seen,
+                refusal: if second_seen == 1 && unexpected_deliveries == 0 {
+                    "none".to_owned()
+                } else {
+                    format!(
+                        "seq_mismatch_f1={first_seen}_f2={second_seen}_unexp={unexpected_deliveries}"
+                    )
+                },
+                encoding: (second_seen == 1).then_some(expected_encoding),
+                data_id: (second_seen == 1).then_some(route_cfg.declared_data_id.raw),
+                meta_hex: second_meta_hex,
+                ingress_hex: second_ingress_hex,
+                inner_hex: second_inner_hex,
+                rx_counters: rx.counters(),
+                hot_alloc_calls: hot_alloc_total,
+                cold_alloc_calls: cold_alloc.alloc_calls,
+                held_pointer_identity: last_ptr,
+                unexpected_deliveries,
+                unexpected_egress_bytes: extra_bytes,
                 ..Default::default()
             })?;
             done_guard.finish()

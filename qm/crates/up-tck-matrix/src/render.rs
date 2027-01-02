@@ -414,10 +414,7 @@ fn verification_cell(row: &MatrixRowResult) -> String {
 fn compatibility_row_to_json(row: &MatrixRowResult) -> CompatibilityRowJson<'_> {
     let (max_copy_out_calls, expected_copy_out_calls) = match row.spec.api_pass_expectation {
         ApiPassExpectation::MaxCopyOut { max_copy_out_calls } => (Some(max_copy_out_calls), None),
-        ApiPassExpectation::ExactCopyOut {
-            expected_copy_out_calls,
-        }
-        | ApiPassExpectation::SourceAccessToHeld {
+        ApiPassExpectation::SourceAccessToHeld {
             expected_copy_out_calls,
         } => (None, Some(expected_copy_out_calls)),
         ApiPassExpectation::ZeroCopyHeld
@@ -513,6 +510,7 @@ mod tests {
     use crate::wires::e2e::PROTOBUF_E2E_PROFILE1_ENCODING;
     use crate::wires::native::{NATIVE_PLAIN_ENCODING, NATIVE_VALUE_SIZE};
     use crate::wires::protobuf::PROTOBUF_ENCODING;
+    use up_core::frame::LoanAccessClass;
 
     struct SplitDemoAdapter;
 
@@ -536,6 +534,7 @@ mod tests {
                             tx_reserve_calls: 1,
                             tx_slot_mut_calls: 1,
                             tx_commit_calls: 1,
+                            tx_abort_calls: 0,
                             rx_prepare_calls: 1,
                             rx_poll_hits: 1,
                             rx_payload_borrow_calls: 1,
@@ -583,8 +582,10 @@ mod tests {
                                     poll_hits: 0,
                                     expected_refusal_status_code: 14,
                                     refused_status_code: 14,
+                                    requested_ingress_access_class: Some(LoanAccessClass::Held),
                                 }),
                             replay_window: None,
+                            cancel_recovery: None,
                             detail: "rejected".to_owned(),
                         })
                         .collect(),
@@ -635,6 +636,7 @@ mod tests {
                                         tx_reserve_calls: 1,
                                         tx_slot_mut_calls: 1,
                                         tx_commit_calls: 1,
+                                        tx_abort_calls: 0,
                                         rx_prepare_calls: 1,
                                         rx_poll_hits: 1,
                                         rx_payload_borrow_calls: 1,
@@ -691,8 +693,10 @@ mod tests {
                                     poll_hits: 0,
                                     expected_refusal_status_code: 14,
                                     refused_status_code: 14,
+                                    requested_ingress_access_class: Some(LoanAccessClass::Held),
                                 }),
                             replay_window: None,
+                            cancel_recovery: None,
                             detail: "rejected".to_owned(),
                         })
                         .collect(),

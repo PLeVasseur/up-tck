@@ -102,8 +102,13 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     expected_refusal_cause: RefusalCause::ReplayViolation,
                     egress_rule: FaultEgressRule::MustBeZeroDelivery,
                 },
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::TraitPathRefusal,
+                    expected_refusal_cause: RefusalCause::TraitPathRefused,
+                    egress_rule: FaultEgressRule::MustBeZeroDelivery,
+                },
             ],
-            planted_fault_summary: "Flip covered span bit or replay seq -> drop, window intact",
+            planted_fault_summary: "Flip covered span bit, replay seq, or refusing trait -> drop, window intact",
             planned_tools: &[
                 VerificationTool::StaticVectors,
                 VerificationTool::Stateright,
@@ -424,12 +429,49 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     require_black_channel_frame_match: true,
                 },
             }],
-            required_faults: &[RequiredFaultSpec {
-                fault: FaultInjectionKind::BitFlip,
-                expected_refusal_cause: RefusalCause::InvalidE2eIntegrity,
-                egress_rule: FaultEgressRule::MustBeZeroDelivery,
-            }],
-            planted_fault_summary: "Inject 1-bit flip inside Zenoh hop -> Rx rejects DATA_LOSS",
+            required_faults: &[
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::BitFlip,
+                    expected_refusal_cause: RefusalCause::InvalidE2eIntegrity,
+                    egress_rule: FaultEgressRule::MustBeZeroDelivery,
+                },
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::KeyMutation,
+                    expected_refusal_cause: RefusalCause::KeyMismatch,
+                    egress_rule: FaultEgressRule::MustBeZeroDelivery,
+                },
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::UnknownMetadata,
+                    expected_refusal_cause: RefusalCause::MetadataRejected,
+                    egress_rule: FaultEgressRule::MustBeZeroEgress,
+                },
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::WithheldRelease,
+                    expected_refusal_cause: RefusalCause::IngressReleaseWithheld,
+                    egress_rule: FaultEgressRule::MustBeZeroEgress,
+                },
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::CancelBeforeExposure,
+                    expected_refusal_cause: RefusalCause::CancelledBeforeExposure,
+                    egress_rule: FaultEgressRule::MustBeZeroDelivery,
+                },
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::CancelAfterExposure,
+                    expected_refusal_cause: RefusalCause::UncertainAfterExposure,
+                    egress_rule: FaultEgressRule::MustBeZeroDelivery,
+                },
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::ForcedClassicFallbackOnLoan,
+                    expected_refusal_cause: RefusalCause::NativeToNetDisallowed,
+                    egress_rule: FaultEgressRule::MustBeZeroEgress,
+                },
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::TraitPathRefusal,
+                    expected_refusal_cause: RefusalCause::TraitPathRefused,
+                    egress_rule: FaultEgressRule::MustBeZeroEgress,
+                },
+            ],
+            planted_fault_summary: "Bit-flip, key mutation, unknown metadata, withheld release, pre/post-exposure cancel, native fallback, refusing trait",
             planned_tools: &[
                 VerificationTool::StaticVectors,
                 VerificationTool::Stateright,
@@ -437,7 +479,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::Aeneas,
                 VerificationTool::TwoProc,
             ],
-            unwired_not_run_reason: "QM streamer driver over shipping Tx/Rx and UTransport not wired yet",
+            unwired_not_run_reason: "QM streamer Black-Channel iceoryx2 <-> Zenoh probe not run (unwired)",
         },
         MatrixRowSpec {
             id: "M09",

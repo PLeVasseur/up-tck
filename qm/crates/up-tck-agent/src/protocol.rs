@@ -4,8 +4,9 @@
 //!
 //! Aligns request shapes with upstream Behave (`authority_name`, nested
 //! `data.payload`, and top-level `payload`). Unwired transport actions
-//! explicitly return `UNIMPLEMENTED` (`12`), and unsolicited `onreceive` push
-//! delivery remains `UNIMPLEMENTED` until transport backends are wired.
+//! explicitly return `UNIMPLEMENTED` (`12`), while wired backends (such as
+//! [`crate::zenoh_backend::ZenohBackend`]) execute live `Arc<dyn up_rust::UTransport>`
+//! operations and emit `onreceive` notifications.
 
 use std::collections::BTreeMap;
 
@@ -174,6 +175,17 @@ pub trait TransportBackend {
 
     /// Unregisters a previously registered listener identified by its retained guard handle.
     fn unregister_listener(&mut self, filter_key: &str, handle: ListenerHandle) -> Status;
+
+    /// Pops the next queued inbound `onreceive` payload JSON object, if supported.
+    fn try_recv_onreceive(&mut self) -> Option<JsonValue> {
+        None
+    }
+
+    /// Returns `true` when this backend holds live transport listeners or queued
+    /// inbound `onreceive` messages that should be flushed during socket waits.
+    fn has_live_listeners(&self) -> bool {
+        false
+    }
 }
 
 /// Fail-closed placeholder backend used when no live transport crate is wired.
@@ -261,6 +273,18 @@ impl<B: TransportBackend> AgentSession<B> {
     #[must_use]
     pub const fn backend(&self) -> &B {
         &self.backend
+    }
+
+    /// Mutable access to the underlying backend.
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    /// Pops the next queued unsolicited `onreceive` envelope from the backend, if any.
+    pub fn try_pop_onreceive(&mut self) -> Option<JsonValue> {
+        self.backend
+            .try_recv_onreceive()
+            .map(|data| self.onreceive_message(data))
     }
 
     /// Number of currently retained listener guards.

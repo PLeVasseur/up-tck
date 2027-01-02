@@ -251,8 +251,20 @@ pub struct TxApiCounters {
     pub commit_calls: u32,
     /// Number of `Tx::commit` calls that returned `Err(_)`.
     pub commit_refusals: u32,
+    /// Number of failed `Tx::commit` calls that consumed the reservation (not a returned foreign token).
+    #[serde(default)]
+    pub commit_consumed_failures: u32,
     /// Number of successful `Tx::abort` calls.
     pub abort_calls: u32,
+    /// Number of `Tx::abort` calls that returned `Err(_)`.
+    #[serde(default)]
+    pub abort_refusals: u32,
+    /// Number of failed `Tx::abort` calls that consumed the reservation (not a returned foreign token).
+    #[serde(default)]
+    pub abort_consumed_failures: u32,
+    /// Number of `Tx::commit` or `Tx::abort` failures that returned an intact foreign token.
+    #[serde(default)]
+    pub foreign_token_refusals: u32,
     /// Total committed payload bytes passed to `Tx::commit`.
     pub committed_payload_bytes: usize,
 }
@@ -283,7 +295,11 @@ impl<T> CountingTx<T> {
                 slot_mut_refusals: 0,
                 commit_calls: 0,
                 commit_refusals: 0,
+                commit_consumed_failures: 0,
                 abort_calls: 0,
+                abort_refusals: 0,
+                abort_consumed_failures: 0,
+                foreign_token_refusals: 0,
                 committed_payload_bytes: 0,
             },
             last_refused: None,
@@ -386,6 +402,13 @@ impl<T: Tx> Tx for CountingTx<T> {
             }
             Err(err) => {
                 self.counters.commit_refusals = self.counters.commit_refusals.saturating_add(1);
+                if err.token().is_some() {
+                    self.counters.foreign_token_refusals =
+                        self.counters.foreign_token_refusals.saturating_add(1);
+                } else {
+                    self.counters.commit_consumed_failures =
+                        self.counters.commit_consumed_failures.saturating_add(1);
+                }
                 self.last_refused = Some((TraitOp::Commit, err.status()));
                 Err(err)
             }
@@ -399,6 +422,14 @@ impl<T: Tx> Tx for CountingTx<T> {
                 Ok(())
             }
             Err(err) => {
+                self.counters.abort_refusals = self.counters.abort_refusals.saturating_add(1);
+                if err.token().is_some() {
+                    self.counters.foreign_token_refusals =
+                        self.counters.foreign_token_refusals.saturating_add(1);
+                } else {
+                    self.counters.abort_consumed_failures =
+                        self.counters.abort_consumed_failures.saturating_add(1);
+                }
                 self.last_refused = Some((TraitOp::Abort, err.status()));
                 Err(err)
             }
@@ -908,6 +939,330 @@ impl<R: Rx, F: Fn() -> Result<(), UStatusCode>> Rx for MutatingHookRx<R, F> {
     }
 }
 
+/// Fault-injection pass-through [`up_core::Rx`] wrapper whose [`Rx::release`]
+/// fails closed with `refusal` (returning `LeaseError::consumed`) after
+/// relinquishing the underlying SHM sample so `/dev/shm` slots never leak on
+/// disk while the caller observes a real release failure.
+#[derive(Debug)]
+pub struct WithholdingReleaseRx<R> {
+    inner: R,
+    refusal: UStatusCode,
+    withheld_calls: u32,
+}
+
+impl<R> WithholdingReleaseRx<R> {
+    /// Wraps `inner` so `Rx::release` returns `Err(LeaseError::consumed(refusal))`.
+    #[must_use]
+    pub const fn new(inner: R, refusal: UStatusCode) -> Self {
+        Self {
+            inner,
+            refusal: normalize_refusal(refusal),
+            withheld_calls: 0,
+        }
+    }
+
+    /// Borrows the wrapped transport for connection warmup.
+    #[must_use]
+    pub const fn inner(&self) -> &R {
+        &self.inner
+    }
+
+    /// Number of `Rx::release` calls intercepted and reported as withheld.
+    #[must_use]
+    pub const fn withheld_calls(&self) -> u32 {
+        self.withheld_calls
+    }
+}
+
+impl<R: Rx> Rx for WithholdingReleaseRx<R> {
+    fn prepare_rx(
+        &mut self,
+        spec: RouteSpec<'_>,
+        setup: RouteSetup,
+    ) -> Result<RouteHandle, UStatusCode> {
+        self.inner.prepare_rx(spec, setup)
+    }
+
+    fn retire_rx(&mut self, route: RouteHandle) -> Result<(), UStatusCode> {
+        self.inner.retire_rx(route)
+    }
+
+    fn drain_profile(&self, route: RouteHandle) -> Result<DrainProfile, UStatusCode> {
+        self.inner.drain_profile(route)
+    }
+
+    fn drain_mark(&self) -> DrainMark {
+        self.inner.drain_mark()
+    }
+
+    fn poll(
+        &mut self,
+        route: RouteHandle,
+        mark: DrainMark,
+    ) -> Result<Option<RxLease>, UStatusCode> {
+        self.inner.poll(route, mark)
+    }
+
+    fn meta(&self, lease: &RxLease) -> Result<FrameMetaRef<'_>, UStatusCode> {
+        self.inner.meta(lease)
+    }
+
+    fn metadata_bytes(&self, lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+        self.inner.metadata_bytes(lease)
+    }
+
+    fn lease_evidence(&self, lease: &RxLease) -> Result<LeaseEvidence, UStatusCode> {
+        self.inner.lease_evidence(lease)
+    }
+
+    fn payload(&self, lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+        self.inner.payload(lease)
+    }
+
+    fn copy_payload_into(
+        &self,
+        lease: &RxLease,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>, UStatusCode> {
+        self.inner.copy_payload_into(lease, dst)
+    }
+
+    fn release(&mut self, lease: RxLease) -> Result<ReleaseOutcome, LeaseError<RxLease>> {
+        self.withheld_calls = self.withheld_calls.saturating_add(1);
+        let _ = self.inner.release(lease);
+        Err(LeaseError::consumed(self.refusal))
+    }
+}
+
+/// Pass-through [`up_core::Rx`] wrapper measuring Rust `GlobalAlloc` calls
+/// strictly inside each data-plane `Rx` method while armed (used on QM mixed-leg
+/// streamer workers to measure SHM `Rx` allocations separately from QM `UMessage`
+/// allocations).
+#[derive(Debug)]
+pub struct HotAllocRx<R> {
+    inner: R,
+    armed: std::cell::Cell<bool>,
+    hot_alloc_calls: std::cell::Cell<usize>,
+}
+
+impl<R> HotAllocRx<R> {
+    /// Wraps `inner` with hot-window allocation measurement initially disarmed.
+    #[must_use]
+    pub const fn new(inner: R) -> Self {
+        Self {
+            inner,
+            armed: std::cell::Cell::new(false),
+            hot_alloc_calls: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Borrows the wrapped transport.
+    #[must_use]
+    pub const fn inner(&self) -> &R {
+        &self.inner
+    }
+
+    /// Enables or disables per-call `GlobalAlloc` measurement around SHM `Rx` calls.
+    pub fn set_armed(&self, armed: bool) {
+        self.armed.set(armed);
+    }
+
+    /// Total `GlobalAlloc` calls observed inside armed SHM `Rx` calls.
+    #[must_use]
+    pub fn hot_alloc_calls(&self) -> usize {
+        self.hot_alloc_calls.get()
+    }
+
+    fn measure<Out>(&self, f: impl FnOnce() -> Out) -> Out {
+        if !self.armed.get() {
+            return f();
+        }
+        let (out, counts) = measure_hot_alloc_window(f);
+        self.hot_alloc_calls.set(
+            self.hot_alloc_calls
+                .get()
+                .saturating_add(counts.alloc_calls),
+        );
+        out
+    }
+}
+
+impl<R: Rx> Rx for HotAllocRx<R> {
+    fn prepare_rx(
+        &mut self,
+        spec: RouteSpec<'_>,
+        setup: RouteSetup,
+    ) -> Result<RouteHandle, UStatusCode> {
+        self.inner.prepare_rx(spec, setup)
+    }
+
+    fn retire_rx(&mut self, route: RouteHandle) -> Result<(), UStatusCode> {
+        self.inner.retire_rx(route)
+    }
+
+    fn drain_profile(&self, route: RouteHandle) -> Result<DrainProfile, UStatusCode> {
+        self.measure(|| self.inner.drain_profile(route))
+    }
+
+    fn drain_mark(&self) -> DrainMark {
+        self.measure(|| self.inner.drain_mark())
+    }
+
+    fn poll(
+        &mut self,
+        route: RouteHandle,
+        mark: DrainMark,
+    ) -> Result<Option<RxLease>, UStatusCode> {
+        if !self.armed.get() {
+            return self.inner.poll(route, mark);
+        }
+        let (out, counts) = measure_hot_alloc_window(|| self.inner.poll(route, mark));
+        self.hot_alloc_calls.set(
+            self.hot_alloc_calls
+                .get()
+                .saturating_add(counts.alloc_calls),
+        );
+        out
+    }
+
+    fn meta(&self, lease: &RxLease) -> Result<FrameMetaRef<'_>, UStatusCode> {
+        self.measure(|| self.inner.meta(lease))
+    }
+
+    fn metadata_bytes(&self, lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+        self.measure(|| self.inner.metadata_bytes(lease))
+    }
+
+    fn lease_evidence(&self, lease: &RxLease) -> Result<LeaseEvidence, UStatusCode> {
+        self.measure(|| self.inner.lease_evidence(lease))
+    }
+
+    fn payload(&self, lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+        self.measure(|| self.inner.payload(lease))
+    }
+
+    fn copy_payload_into(
+        &self,
+        lease: &RxLease,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>, UStatusCode> {
+        self.measure(|| self.inner.copy_payload_into(lease, dst))
+    }
+
+    fn release(&mut self, lease: RxLease) -> Result<ReleaseOutcome, LeaseError<RxLease>> {
+        if !self.armed.get() {
+            return self.inner.release(lease);
+        }
+        let (out, counts) = measure_hot_alloc_window(|| self.inner.release(lease));
+        self.hot_alloc_calls.set(
+            self.hot_alloc_calls
+                .get()
+                .saturating_add(counts.alloc_calls),
+        );
+        out
+    }
+}
+
+/// Pass-through [`up_core::Tx`] wrapper measuring Rust `GlobalAlloc` calls
+/// strictly inside each data-plane `Tx` method while armed (used on QM mixed-leg
+/// streamer workers to measure SHM `Tx` allocations separately from QM metadata
+/// encoding allocations).
+#[derive(Debug)]
+pub struct HotAllocTx<T> {
+    inner: T,
+    armed: bool,
+    hot_alloc_calls: usize,
+}
+
+impl<T> HotAllocTx<T> {
+    /// Wraps `inner` with hot-window allocation measurement initially disarmed.
+    #[must_use]
+    pub const fn new(inner: T) -> Self {
+        Self {
+            inner,
+            armed: false,
+            hot_alloc_calls: 0,
+        }
+    }
+
+    /// Borrows the wrapped transport.
+    #[must_use]
+    pub const fn inner(&self) -> &T {
+        &self.inner
+    }
+
+    /// Enables or disables per-call `GlobalAlloc` measurement around SHM `Tx` calls.
+    pub fn set_armed(&mut self, armed: bool) {
+        self.armed = armed;
+    }
+
+    /// Total `GlobalAlloc` calls observed inside armed SHM `Tx` calls.
+    #[must_use]
+    pub const fn hot_alloc_calls(&self) -> usize {
+        self.hot_alloc_calls
+    }
+}
+
+impl<T: Tx> Tx for HotAllocTx<T> {
+    fn prepare_tx(
+        &mut self,
+        spec: RouteSpec<'_>,
+        setup: RouteSetup,
+    ) -> Result<RouteHandle, UStatusCode> {
+        self.inner.prepare_tx(spec, setup)
+    }
+
+    fn retire_tx(&mut self, route: RouteHandle) -> Result<(), UStatusCode> {
+        self.inner.retire_tx(route)
+    }
+
+    fn reserve(
+        &mut self,
+        route: RouteHandle,
+        meta: &FrameMetaRef<'_>,
+        encoded_meta: Option<&[u8]>,
+    ) -> Result<TxReservation, UStatusCode> {
+        if !self.armed {
+            return self.inner.reserve(route, meta, encoded_meta);
+        }
+        let (out, counts) =
+            measure_hot_alloc_window(|| self.inner.reserve(route, meta, encoded_meta));
+        self.hot_alloc_calls = self.hot_alloc_calls.saturating_add(counts.alloc_calls);
+        out
+    }
+
+    fn slot_mut(&mut self, reservation: &TxReservation) -> Result<&mut [u8], UStatusCode> {
+        if !self.armed {
+            return self.inner.slot_mut(reservation);
+        }
+        let (out, counts) = measure_hot_alloc_window(|| self.inner.slot_mut(reservation));
+        self.hot_alloc_calls = self.hot_alloc_calls.saturating_add(counts.alloc_calls);
+        out
+    }
+
+    fn commit(
+        &mut self,
+        reservation: TxReservation,
+        written: Option<u32>,
+    ) -> Result<(), LeaseError<TxReservation>> {
+        if !self.armed {
+            return self.inner.commit(reservation, written);
+        }
+        let (out, counts) = measure_hot_alloc_window(|| self.inner.commit(reservation, written));
+        self.hot_alloc_calls = self.hot_alloc_calls.saturating_add(counts.alloc_calls);
+        out
+    }
+
+    fn abort(&mut self, reservation: TxReservation) -> Result<(), LeaseError<TxReservation>> {
+        if !self.armed {
+            return self.inner.abort(reservation);
+        }
+        let (out, counts) = measure_hot_alloc_window(|| self.inner.abort(reservation));
+        self.hot_alloc_calls = self.hot_alloc_calls.saturating_add(counts.alloc_calls);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1041,5 +1396,33 @@ mod tests {
             .expect("prepare_rx");
         let m = refusing_rx.drain_mark();
         assert_eq!(refusing_rx.poll(r_rx, m), Err(UStatusCode::UNAVAILABLE));
+
+        // 4. CountingTx distinguishes foreign-token refusals from consumed failures without inflating commit/abort counts.
+        let mut tx_a = CountingTx::new(Loopback::<2, 64, 0, 0>::new(TransportOrigin(21)));
+        let mut tx_b = CountingTx::new(Loopback::<2, 64, 0, 0>::new(TransportOrigin(22)));
+        let route_a = tx_a
+            .prepare_tx(RouteSpec::new(&topic, None, format), setup)
+            .expect("prepare_tx a");
+        let _route_b = tx_b
+            .prepare_tx(RouteSpec::new(&topic, None, format), setup)
+            .expect("prepare_tx b");
+        let attrs = msg.attributes().expect("attributes");
+        let meta = FrameMetaRef::for_len(attrs, Some(11), format).expect("meta");
+        let res_a = tx_a.reserve(route_a, &meta, None).expect("reserve a");
+        let err_foreign = tx_b
+            .commit(res_a, Some(11))
+            .expect_err("foreign commit must fail");
+        let recovered = err_foreign
+            .into_token()
+            .expect("foreign token must be returned");
+        assert_eq!(tx_b.counters().commit_calls, 0);
+        assert_eq!(tx_b.counters().commit_refusals, 1);
+        assert_eq!(tx_b.counters().foreign_token_refusals, 1);
+        assert_eq!(tx_b.counters().commit_consumed_failures, 0);
+        tx_a.abort(recovered)
+            .expect("abort recovered token at owner");
+        assert_eq!(tx_a.counters().reserve_calls, 1);
+        assert_eq!(tx_a.counters().commit_calls, 0);
+        assert_eq!(tx_a.counters().abort_calls, 1);
     }
 }

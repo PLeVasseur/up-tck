@@ -23,11 +23,16 @@ use up_rust::{
     AttributesCodec, AuthToken, TransportHandle, TransportIdentity, UAttributes as QmUAttributes,
     UStatus, UTransport, WireDecoder, WireEncoder,
 };
+use up_streamer::{
+    ClassicInboxListener, ClassicToShmBinding, ClassicToShmDrainError, ClassicToShmDriver,
+    ClassicToShmSummary, CoreAttributesCodec, ForwardOneFuture, ShmToClassicBinding,
+    ShmToClassicDriver, StreamerConfig, StreamerEngine,
+};
 use up_streamer_core::{
     CarrierLeg, CoverageChange, DriverError, ForwardDriver, ForwardStep, ForwardingBinding,
     LoanAccess, MetadataEvidence, NativeIdentity, OverflowStrategy, PayloadPolicy, ProtectionClaim,
-    QueuePolicy, RetryCodes, RetryPolicy, RouteDescriptor, RouteLimits, RoutePath, UStreamerKernel,
-    ValidatedStreamerConfig,
+    QueuePolicy, RetryCodes, RetryPolicy, RouteDescriptor, RouteLimits, RoutePath, StepFault,
+    UStreamerKernel, ValidatedStreamerConfig,
 };
 use up_transport_iceoryx2::{Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber};
 use up_transport_zenoh::{ZenohTransport, ZenohTransportConfig};
@@ -122,7 +127,6 @@ type GenericForwardDriverFn = fn(
     &mut ShippingShmPublisher,
     ForwardingBinding,
 ) -> Result<ForwardStep, DriverError>;
-
 fn type_check_forward_driver<I: Rx, E: Tx>(
     kernel: &mut SafetyStreamerKernel,
     ingress: &mut I,
@@ -132,6 +136,40 @@ fn type_check_forward_driver<I: Rx, E: Tx>(
     let mark = ingress.drain_mark();
     let mut driver = ForwardDriver::new(kernel, ingress, egress);
     driver.forward_one(binding, mark, None)
+}
+
+fn type_check_qm_shm_to_classic<'a, I: Rx, E: UTransport + ?Sized, C: AttributesCodec + ?Sized>(
+    driver: &'a mut ShmToClassicDriver<'a, E, C, 1, 4, 2, 0, 1>,
+    ingress: &mut I,
+    binding: &ShmToClassicBinding,
+) -> ForwardOneFuture<'a, E, 1, 4, 2, 0, 1> {
+    let mark = ingress.drain_mark();
+    driver.forward_one(ingress, binding, mark, None)
+}
+
+fn type_check_qm_classic_to_shm<E: Tx, C: AttributesCodec + ?Sized>(
+    kernel: &mut SafetyStreamerKernel,
+    egress: &mut E,
+    codec: &C,
+    binding: ClassicToShmBinding,
+    inbox: &ClassicInboxListener,
+) -> Result<ClassicToShmSummary, ClassicToShmDrainError> {
+    let mut driver = ClassicToShmDriver::new(kernel, egress);
+    driver.drain_inbox(binding, codec, inbox, 1, None)
+}
+
+fn classify_step_fault_exhaustive(fault: StepFault) -> &'static str {
+    match fault {
+        StepFault::IngressPoll(_) => "ingress_poll",
+        StepFault::IngressInspect(_) => "ingress_inspect",
+        StepFault::IngressInspectAfterAdmission { .. } => "ingress_inspect_after_admission",
+        StepFault::IngressRead { .. } => "ingress_read",
+        StepFault::Kernel(_) => "kernel",
+        StepFault::RouteMismatch { .. } => "route_mismatch",
+        StepFault::UnexpectedKernelState => "unexpected_kernel_state",
+        StepFault::EgressAbort { .. } => "egress_abort",
+        StepFault::ForeignToken { .. } => "foreign_token",
+    }
 }
 
 fn assert_type_exists<T>() {}
@@ -145,12 +183,50 @@ fn shipping_trait_spine_binds_all_advertised_traits_and_single_up_core_identity(
     assert_core_rx::<Loopback<2, 64, 0, 0>>();
     let _: GenericTxRxDriverFn = type_check_generic_tx_rx_driver;
 
-    // 2. Safety streamer (`up-streamer-core`) -> `ForwardDriver` generic over `Iceoryx2ShmSubscriber` / `Iceoryx2ShmPublisher`.
+    // 2. Safety streamer (`up-streamer-core`) and QM mixed-leg drivers (`up-streamer`)
+    //    bound generically over `Iceoryx2ShmSubscriber` / `Iceoryx2ShmPublisher`,
+    //    `ZenohTransport` (`Arc<dyn UTransport>`), and `ProtobufAttributesCodec` (`AttributesCodec`).
     let _: GenericForwardDriverFn = type_check_forward_driver;
+    let _ = ShmToClassicDriver::<dyn UTransport, dyn AttributesCodec, 1, 4, 2, 0, 1>::new;
+    let _ =
+        type_check_qm_shm_to_classic::<ShippingShmSubscriber, dyn UTransport, dyn AttributesCodec>;
+    let _ = type_check_qm_shm_to_classic::<
+        ShippingShmSubscriber,
+        ZenohTransport,
+        QmProtobufAttributesCodec,
+    >;
+    let _ = type_check_qm_classic_to_shm::<ShippingShmPublisher, dyn AttributesCodec>;
+    let _ = type_check_qm_classic_to_shm::<ShippingShmPublisher, QmProtobufAttributesCodec>;
     assert_type_exists::<ValidatedStreamerConfig<1, 4, 2, 0, 1>>();
     assert_type_exists::<
         ForwardDriver<'_, ShippingShmSubscriber, ShippingShmPublisher, 1, 4, 2, 0, 1>,
     >();
+    assert_type_exists::<
+        ShmToClassicDriver<'_, ZenohTransport, QmProtobufAttributesCodec, 1, 4, 2, 0, 1>,
+    >();
+    assert_type_exists::<ClassicToShmDriver<'_, ShippingShmPublisher, 1, 4, 2, 0, 1>>();
+    assert_type_exists::<ClassicInboxListener>();
+    assert_type_exists::<StreamerEngine>();
+    assert_type_exists::<StreamerConfig>();
+    assert_qm_attributes_codec::<CoreAttributesCodec<CoreProtobufAttributesCodec<0, 0>, 0, 0>>();
+    assert_eq!(
+        classify_step_fault_exhaustive(StepFault::IngressInspectAfterAdmission {
+            route: 1,
+            ordinal: 0,
+            attempts: 0,
+            status: UStatusCode::DATA_LOSS,
+        }),
+        "ingress_inspect_after_admission"
+    );
+    assert_eq!(
+        classify_step_fault_exhaustive(StepFault::IngressRead {
+            route: 1,
+            ordinal: 0,
+            attempts: 1,
+            status: UStatusCode::DATA_LOSS,
+        }),
+        "ingress_read"
+    );
 
     // 3. Safety native wire (`up-wire-native`) -> unified with `up-core` and `up-wire-e2e`.
     assert_type_exists::<NativeWire>();
@@ -440,8 +516,8 @@ fn shipping_native_wire_and_safety_streamer_driver_compose_over_core_traits() {
     })
     .expect("add route");
     let mut kernel = UStreamerKernel::new(cfg);
-    let mut ingress = Loopback::<2, 64, 0, 0>::new(TransportOrigin(201));
-    let mut egress = Loopback::<2, 64, 0, 0>::new(TransportOrigin(202));
+    let mut ingress = Loopback::<2, 64, 128, 0>::new(TransportOrigin(201));
+    let mut egress = Loopback::<2, 64, 128, 0>::new(TransportOrigin(202));
     let in_route = ingress
         .prepare_tx(
             RouteSpec::new(&topic, None, PROTOBUF_WIRE_FORMAT_ID),
@@ -472,9 +548,26 @@ fn shipping_native_wire_and_safety_streamer_driver_compose_over_core_traits() {
         .expect("publish msg")
         .with_ttl(up_core::time::TtlMs::SEC_5)
         .with_payload(EncodingId(0xF001), &frame_buf.0);
+    let attrs_ref = msg.attributes().expect("publish attributes");
+    let owned_attrs = CoreUAttributes::<0, 0>::from_ref(attrs_ref).expect("owned attrs");
+    let mut raw_meta = [0_u8; 128];
+    let meta_len = CoreProtobufAttributesCodec::<0, 0>::CURRENT
+        .encode(&owned_attrs, &mut raw_meta)
+        .expect("encode raw metadata");
+    let frame_meta = up_core::frame::FrameMetaRef::for_len(
+        attrs_ref,
+        Some(frame_buf.0.len()),
+        PROTOBUF_WIRE_FORMAT_ID,
+    )
+    .expect("frame meta");
+    let tx_res = ingress
+        .reserve(in_route, &frame_meta, Some(&raw_meta[..meta_len]))
+        .expect("ingress reserve");
     ingress
-        .send(in_route, &msg, PROTOBUF_WIRE_FORMAT_ID)
-        .expect("ingress send");
+        .slot_mut(&tx_res)
+        .expect("ingress slot_mut")
+        .copy_from_slice(&frame_buf.0);
+    ingress.commit(tx_res, Some(56)).expect("ingress commit");
 
     let binding = ForwardingBinding {
         route_id: 1,
@@ -490,16 +583,19 @@ fn shipping_native_wire_and_safety_streamer_driver_compose_over_core_traits() {
             .forward_one(binding, mark, Some(1_000))
             .expect("forward_one")
     };
-    assert!(matches!(
-        step,
-        ForwardStep::Forwarded {
-            route: 1,
-            ordinal: 0,
-            attempts: 1,
-            payload_bytes: Some(56),
-            ..
-        }
-    ));
+    assert!(
+        matches!(
+            step,
+            ForwardStep::Forwarded {
+                route: 1,
+                ordinal: 0,
+                attempts: 1,
+                payload_bytes: Some(56),
+                ..
+            }
+        ),
+        "unexpected ForwardDriver step: {step:?}"
+    );
     let out_mark = egress.drain_mark();
     let out_len = egress
         .recv(out_route, out_mark, |m| Ok(m.payload().map(<[u8]>::len)))

@@ -322,7 +322,7 @@ fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
 
     for check in &ev.planted_fault_checks {
         let req = expected_faults[&check.fault];
-        if let Err(reason) = score_fault_check(req, check) {
+        if let Err(reason) = score_fault_check(spec.api_pass_expectation, req, check) {
             return fail(reason);
         }
     }
@@ -342,6 +342,7 @@ fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
 }
 
 fn score_fault_check(
+    row_expectation: ApiPassExpectation,
     req: RequiredFaultSpec,
     check: &crate::model::FaultCheckEvidence,
 ) -> Result<(), FailReason> {
@@ -496,6 +497,64 @@ fn score_fault_check(
                 detail: format!(
                     "trait_path_refusal status mismatch: expected {}, observed {} ({})",
                     refusal.expected_refusal_status_code, refusal.refused_status_code, check.detail
+                ),
+            });
+        }
+        let access_class_ok = match row_expectation {
+            ApiPassExpectation::SourceAccessToHeld { .. } => {
+                refusal.requested_ingress_access_class == Some(LoanAccessClass::SourceAccess)
+            }
+            ApiPassExpectation::ZeroCopyHeld | ApiPassExpectation::SingleWriteBoundedSlot => {
+                refusal.requested_ingress_access_class == Some(LoanAccessClass::Held)
+            }
+            ApiPassExpectation::MaxCopyOut { .. } => {
+                refusal.requested_ingress_access_class.is_some()
+            }
+            ApiPassExpectation::ZeroEgressBytes | ApiPassExpectation::ZeroDelivery => true,
+        };
+        if !access_class_ok {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "trait_path_refusal requested prepare_rx ingress access class {:?} violates row expectation {:?} ({})",
+                    refusal.requested_ingress_access_class, row_expectation, check.detail
+                ),
+            });
+        }
+    }
+
+    if matches!(
+        req.fault,
+        FaultInjectionKind::CancelBeforeExposure | FaultInjectionKind::CancelAfterExposure
+    ) {
+        let Some(rec) = check.cancel_recovery else {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "missing cancel_recovery evidence for '{}' ({})",
+                    req.fault.as_str(),
+                    check.detail
+                ),
+            });
+        };
+        let expect_uncertain = req.fault == FaultInjectionKind::CancelAfterExposure;
+        if rec.uncertain_exposure != expect_uncertain
+            || rec.cancelled_frame_attempts != 1
+            || rec.expected_loss_count != 1
+            || !rec.kernel_slots_clean
+            || rec.followup_deliveries == 0
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "cancel_recovery contract violated: uncertain={} (expected {}), attempts={} (expected 1), loss_count={} (expected 1), slots_clean={}, followup_deliveries={} ({})",
+                    rec.uncertain_exposure,
+                    expect_uncertain,
+                    rec.cancelled_frame_attempts,
+                    rec.expected_loss_count,
+                    rec.kernel_slots_clean,
+                    rec.followup_deliveries,
+                    check.detail
                 ),
             });
         }
@@ -669,6 +728,12 @@ fn score_positive_subcase(
     if obs.deliveries.is_empty() {
         return Err(FailReason::ZeroDeliveriesOnPositiveRow {
             subcase_id: obs.subcase_id.clone(),
+        });
+    }
+    if let Some(observed_cause) = obs.observed_refusal_cause {
+        return Err(FailReason::UnexpectedRefusalOnPositiveRow {
+            subcase_id: obs.subcase_id.clone(),
+            observed_cause,
         });
     }
     if obs.expected_payload_bytes.is_empty() {
@@ -977,10 +1042,12 @@ fn validate_positive_hop_instrumentation(
             });
         }
 
+        let tx_disposed = hop.tx_commit_calls.checked_add(hop.tx_abort_calls);
         let tx_ok = hop.tx_prepare_calls >= 1
             && hop.tx_reserve_calls >= 1
             && hop.tx_slot_mut_calls >= 1
-            && hop.tx_commit_calls >= 1;
+            && hop.tx_commit_calls >= 1
+            && tx_disposed == Some(hop.tx_reserve_calls);
         let rx_read_ok = hop.rx_payload_borrow_calls >= 1 || hop.rx_copy_payload_into_calls >= 1;
         let rx_ok = hop.rx_prepare_calls >= 1
             && hop.rx_poll_hits >= 1
@@ -992,11 +1059,12 @@ fn validate_positive_hop_instrumentation(
                 subcase_id: subcase_id.to_owned(),
                 hop_id: hop.hop_id.clone(),
                 detail: format!(
-                    "tx(prepare={},reserve={},slot_mut={},commit={}) rx(prepare={},poll_hits={},payload={},copy_out={},release={})",
+                    "tx(prepare={},reserve={},slot_mut={},commit={},abort={}) rx(prepare={},poll_hits={},payload={},copy_out={},release={})",
                     hop.tx_prepare_calls,
                     hop.tx_reserve_calls,
                     hop.tx_slot_mut_calls,
                     hop.tx_commit_calls,
+                    hop.tx_abort_calls,
                     hop.rx_prepare_calls,
                     hop.rx_poll_hits,
                     hop.rx_payload_borrow_calls,
@@ -1162,32 +1230,6 @@ fn check_api_pass_expectation(
             require_held_pointer_identity(subcase_id, hop, spec.expected_wire_len)?;
             Ok(true)
         }
-        ApiPassExpectation::ExactCopyOut {
-            expected_copy_out_calls,
-        } => {
-            if hop.rx_copy_payload_into_calls != expected_copy_out_calls {
-                return Err(FailReason::ApiPassCountMismatch {
-                    subcase_id: subcase_id.to_owned(),
-                    hop_id: hop.hop_id.clone(),
-                    detail: format!(
-                        "expected exactly {expected_copy_out_calls} rx_copy_payload_into_calls, observed {}",
-                        hop.rx_copy_payload_into_calls
-                    ),
-                });
-            }
-            if hop.rx_payload_borrow_calls != 0 {
-                return Err(FailReason::ApiPassBudgetExceeded {
-                    subcase_id: subcase_id.to_owned(),
-                    hop_id: hop.hop_id.clone(),
-                    detail: format!(
-                        "SourceAccess ExactCopyOut forbids Rx::payload borrows, observed {}",
-                        hop.rx_payload_borrow_calls
-                    ),
-                });
-            }
-            require_rx_access_class(subcase_id, hop, LoanAccessClass::SourceAccess)?;
-            Ok(false)
-        }
         ApiPassExpectation::SourceAccessToHeld {
             expected_copy_out_calls,
         } => {
@@ -1269,10 +1311,10 @@ mod tests {
     use crate::catalog::MATRIX_ROW_COUNT;
     use crate::instrumentation::PointerIdentityObservation;
     use crate::model::{
-        AbortScrubEvidence, BlackChannelFrameEvidence, CapabilityConformanceStatus,
-        DeliveryObservation, FaultCheckEvidence, HopInstrumentation, RefusalCause,
-        ReplayWindowSnapshot, RowCategory, STANDING_DISCLOSURES, TraitOp, TraitPathRefusalEvidence,
-        TraitRefusalOutcome, VerificationStatus, VerificationTool,
+        AbortScrubEvidence, BlackChannelFrameEvidence, CancelRecoveryEvidence,
+        CapabilityConformanceStatus, DeliveryObservation, FaultCheckEvidence, HopInstrumentation,
+        RefusalCause, ReplayWindowSnapshot, RowCategory, STANDING_DISCLOSURES, TraitOp,
+        TraitPathRefusalEvidence, TraitRefusalOutcome, VerificationStatus, VerificationTool,
     };
     use crate::wires::e2e::PROTOBUF_E2E_PROFILE1_ENCODING;
     use crate::wires::protobuf::PROTOBUF_ENCODING;
@@ -1296,9 +1338,6 @@ mod tests {
         let receiver_origin =
             u32::try_from(hop_idx.saturating_mul(2).saturating_add(2)).unwrap_or(2);
         let is_source_access = match expectation {
-            ApiPassExpectation::ExactCopyOut {
-                expected_copy_out_calls,
-            } => Some(expected_copy_out_calls),
             ApiPassExpectation::SourceAccessToHeld {
                 expected_copy_out_calls,
             } if hop_idx == 0 => Some(expected_copy_out_calls),
@@ -1313,6 +1352,7 @@ mod tests {
                 tx_reserve_calls: 1,
                 tx_slot_mut_calls: 1,
                 tx_commit_calls: 1,
+                tx_abort_calls: 0,
                 rx_prepare_calls: 1,
                 rx_poll_hits: 1,
                 rx_payload_borrow_calls: 0,
@@ -1335,6 +1375,7 @@ mod tests {
                 tx_reserve_calls: 1,
                 tx_slot_mut_calls: 1,
                 tx_commit_calls: 1,
+                tx_abort_calls: 0,
                 rx_prepare_calls: 1,
                 rx_poll_hits: 1,
                 rx_payload_borrow_calls: expected_deliveries,
@@ -1480,6 +1521,13 @@ mod tests {
                         None
                     },
                     trait_path_refusal: if req.fault == FaultInjectionKind::TraitPathRefusal {
+                        let requested_ingress_access_class = match spec.api_pass_expectation {
+                            ApiPassExpectation::SourceAccessToHeld { .. }
+                            | ApiPassExpectation::MaxCopyOut { .. } => {
+                                Some(LoanAccessClass::SourceAccess)
+                            }
+                            _ => Some(LoanAccessClass::Held),
+                        };
                         Some(TraitPathRefusalEvidence {
                             inherent_ready_probes: 1,
                             failed_op: TraitOp::Poll,
@@ -1488,6 +1536,7 @@ mod tests {
                             poll_hits: 0,
                             expected_refusal_status_code: 14,
                             refused_status_code: 14,
+                            requested_ingress_access_class,
                         })
                     } else {
                         None
@@ -1501,6 +1550,23 @@ mod tests {
                         })
                     } else {
                         None
+                    },
+                    cancel_recovery: match req.fault {
+                        FaultInjectionKind::CancelBeforeExposure => Some(CancelRecoveryEvidence {
+                            uncertain_exposure: false,
+                            cancelled_frame_attempts: 1,
+                            expected_loss_count: 1,
+                            kernel_slots_clean: true,
+                            followup_deliveries: 1,
+                        }),
+                        FaultInjectionKind::CancelAfterExposure => Some(CancelRecoveryEvidence {
+                            uncertain_exposure: true,
+                            cancelled_frame_attempts: 1,
+                            expected_loss_count: 1,
+                            kernel_slots_clean: true,
+                            followup_deliveries: 1,
+                        }),
+                        _ => None,
                     },
                     detail: "injected fault rejected with expected cause".to_owned(),
                 })
@@ -2851,5 +2917,195 @@ mod tests {
             assert!(row.spec.category != RowCategory::DirectSafetyShm || row.spec.id != "M12");
         }
         assert!(STANDING_DISCLOSURES.contains("PRODUCT_QUALIFICATION_PASS = false"));
+    }
+
+    #[test]
+    fn break_test_positive_subcase_rejects_contradictory_refusal_cause() {
+        let m03 = row_by_id("M03");
+        let mut contradictory = passing_evidence_for(&m03);
+        contradictory.subcases[0].observed_refusal_cause = Some(RefusalCause::ExpiredTtl);
+        let res = evaluate_row(m03, ProbeOutcome::Executed(contradictory));
+        assert!(matches!(
+            res.status,
+            RowStatus::Fail {
+                reason: FailReason::UnexpectedRefusalOnPositiveRow {
+                    ref subcase_id,
+                    observed_cause: RefusalCause::ExpiredTtl,
+                },
+                ..
+            } if subcase_id == "iceoryx2_protobuf_plain"
+        ));
+    }
+
+    #[test]
+    fn break_test_exact_tx_custody_rejects_surplus_or_missing_reserve_commit_abort() {
+        let m03 = row_by_id("M03");
+
+        // 1. Surplus reserve (uncommitted & unaborted reservation leak) -> UnverifiedTraitPath.
+        let mut surplus_reserve = passing_evidence_for(&m03);
+        surplus_reserve.subcases[0].hop_instrumentation[0].tx_reserve_calls = 2;
+        surplus_reserve.subcases[0].hop_instrumentation[0].tx_commit_calls = 1;
+        surplus_reserve.subcases[0].hop_instrumentation[0].tx_abort_calls = 0;
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(surplus_reserve)).status,
+            RowStatus::Fail {
+                reason: FailReason::UnverifiedTraitPath { .. },
+                ..
+            }
+        ));
+
+        // 2. Surplus commit without matching reserve -> UnverifiedTraitPath.
+        let mut surplus_commit = passing_evidence_for(&m03);
+        surplus_commit.subcases[0].hop_instrumentation[0].tx_reserve_calls = 1;
+        surplus_commit.subcases[0].hop_instrumentation[0].tx_commit_calls = 2;
+        surplus_commit.subcases[0].hop_instrumentation[0].tx_abort_calls = 0;
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(surplus_commit)).status,
+            RowStatus::Fail {
+                reason: FailReason::UnverifiedTraitPath { .. },
+                ..
+            }
+        ));
+
+        // 3. Surplus abort without matching reserve -> UnverifiedTraitPath.
+        let mut surplus_abort = passing_evidence_for(&m03);
+        surplus_abort.subcases[0].hop_instrumentation[0].tx_reserve_calls = 1;
+        surplus_abort.subcases[0].hop_instrumentation[0].tx_commit_calls = 1;
+        surplus_abort.subcases[0].hop_instrumentation[0].tx_abort_calls = 1;
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(surplus_abort)).status,
+            RowStatus::Fail {
+                reason: FailReason::UnverifiedTraitPath { .. },
+                ..
+            }
+        ));
+
+        // 4. Arithmetic overflow on commit + abort -> UnverifiedTraitPath.
+        let mut overflow = passing_evidence_for(&m03);
+        overflow.subcases[0].hop_instrumentation[0].tx_reserve_calls = 1;
+        overflow.subcases[0].hop_instrumentation[0].tx_commit_calls = u32::MAX;
+        overflow.subcases[0].hop_instrumentation[0].tx_abort_calls = 2;
+        assert!(matches!(
+            evaluate_row(m03.clone(), ProbeOutcome::Executed(overflow)).status,
+            RowStatus::Fail {
+                reason: FailReason::UnverifiedTraitPath { .. },
+                ..
+            }
+        ));
+
+        // 5. Balanced reserve == commit + abort (e.g., 1 aborted + 1 committed = 2 reserves) passes.
+        let mut balanced = passing_evidence_for(&m03);
+        balanced.subcases[0].hop_instrumentation[0].tx_reserve_calls = 2;
+        balanced.subcases[0].hop_instrumentation[0].tx_commit_calls = 1;
+        balanced.subcases[0].hop_instrumentation[0].tx_abort_calls = 1;
+        assert!(matches!(
+            evaluate_row(m03, ProbeOutcome::Executed(balanced)).status,
+            RowStatus::Pass { .. }
+        ));
+    }
+
+    #[test]
+    fn break_test_m06_and_m02_trait_refusal_enforce_requested_prepare_rx_access_class() {
+        // M06 TraitPathRefusal must require `SourceAccess` requested at `prepare_rx`.
+        let m06 = row_by_id("M06");
+        for bad_class in [None, Some(LoanAccessClass::Held)] {
+            let mut ev = passing_evidence_for(&m06);
+            ev.planted_fault_checks
+                .iter_mut()
+                .find(|c| c.fault == FaultInjectionKind::TraitPathRefusal)
+                .unwrap()
+                .trait_path_refusal
+                .as_mut()
+                .unwrap()
+                .requested_ingress_access_class = bad_class;
+            assert!(matches!(
+                evaluate_row(m06.clone(), ProbeOutcome::Executed(ev)).status,
+                RowStatus::Fail {
+                    reason: FailReason::FalseGreenDetected {
+                        fault: FaultInjectionKind::TraitPathRefusal,
+                        ..
+                    },
+                    ..
+                }
+            ));
+        }
+
+        // M02 TraitPathRefusal must require `Held` requested at `prepare_rx`.
+        let m02 = row_by_id("M02");
+        assert!(
+            m02.required_faults
+                .iter()
+                .any(|f| f.fault == FaultInjectionKind::TraitPathRefusal)
+        );
+        for bad_class in [None, Some(LoanAccessClass::SourceAccess)] {
+            let mut ev = passing_evidence_for(&m02);
+            ev.planted_fault_checks
+                .iter_mut()
+                .find(|c| c.fault == FaultInjectionKind::TraitPathRefusal)
+                .unwrap()
+                .trait_path_refusal
+                .as_mut()
+                .unwrap()
+                .requested_ingress_access_class = bad_class;
+            assert!(matches!(
+                evaluate_row(m02.clone(), ProbeOutcome::Executed(ev)).status,
+                RowStatus::Fail {
+                    reason: FailReason::FalseGreenDetected {
+                        fault: FaultInjectionKind::TraitPathRefusal,
+                        ..
+                    },
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn break_test_m08_cancel_recovery_enforces_exposure_zero_retry_and_followup_delivery() {
+        let m08 = row_by_id("M08");
+
+        // Retry after uncertain exposure (attempts == 2) MUST FAIL.
+        let mut retried = passing_evidence_for(&m08);
+        retried
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::CancelAfterExposure)
+            .unwrap()
+            .cancel_recovery
+            .as_mut()
+            .unwrap()
+            .cancelled_frame_attempts = 2;
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(retried)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::CancelAfterExposure,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // Stranded kernel slot or missing follow-up delivery MUST FAIL.
+        let mut stranded = passing_evidence_for(&m08);
+        stranded
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::CancelBeforeExposure)
+            .unwrap()
+            .cancel_recovery
+            .as_mut()
+            .unwrap()
+            .followup_deliveries = 0;
+        assert!(matches!(
+            evaluate_row(m08, ProbeOutcome::Executed(stranded)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::CancelBeforeExposure,
+                    ..
+                },
+                ..
+            }
+        ));
     }
 }

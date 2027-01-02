@@ -408,7 +408,7 @@ mod tests {
         assert_ne!(route.protected_encoding, PROTOBUF_ENCODING);
         assert_eq!(route.protected_encoding.class(), EncodingClass::PrivateUse);
 
-        let uuid = fresh_uuid_v7(0x101);
+        let uuid = fresh_uuid_v7(0x101).expect("fresh uuid");
         let attrs = build_publish_attributes(uuid, &topic, PROTOBUF_E2E_PROFILE1_ENCODING, 5_000)
             .expect("attrs with 0xF102");
         let wire = encode_attributes_wire(&attrs).expect("encode 0xF102 attrs");
@@ -426,7 +426,7 @@ mod tests {
     fn retagged_plain_encoding_frame_is_rejected_before_crc_verification() {
         let route = default_route();
         let nonce = 0x0022_3344_u64;
-        let uuid = fresh_uuid_v7(nonce);
+        let uuid = fresh_uuid_v7(nonce).expect("fresh uuid");
         let now = EpochMs::from_millis(uuid.timestamp_ms());
         let stamp = e2e_stamp_for_nonce(nonce).expect("stamp");
 
@@ -616,7 +616,7 @@ mod tests {
     fn validly_sealed_off_topic_and_different_authority_senders_are_rejected() {
         let route = default_route();
         let nonce = 0x0055_6677_u64;
-        let uuid = fresh_uuid_v7(nonce);
+        let uuid = fresh_uuid_v7(nonce).expect("fresh uuid");
         let now = EpochMs::from_millis(uuid.timestamp_ms());
         let stamp = e2e_stamp_for_nonce(nonce).expect("stamp");
 

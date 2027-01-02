@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Generic multi-process scenario runner supporting `DirectTwoProcess` (`M01`,
-//! `M02`, `M03`) and `SafetyStreamerThreeProcess` (`M06`) topologies from
-//! declarative [`ScenarioConfig`] definitions, enforcing pairwise distinct OS
-//! PIDs and `TransportOrigin` assignments, cooperative shutdown on failure for
-//! `DEV_SHM_DELTA=0`, and assembling real `up_core::{Tx, Rx}` API-level /
-//! `GlobalAlloc` / pointer-identity instrumentation.
+//! `M02`, `M03`), `SafetyStreamerThreeProcess` (`M06`), and
+//! `BlackChannelFourProcess` (`M08`) topologies from declarative
+//! [`ScenarioConfig`] definitions, enforcing pairwise distinct OS PIDs and
+//! `TransportOrigin` assignments, cooperative shutdown on failure for
+//! `DEV_SHM_DELTA=0`, honest `TwoProc` credit only when workers actually start,
+//! and assembling real `up_core::{Tx, Rx}` API-level / `GlobalAlloc` /
+//! pointer-identity instrumentation.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -14,14 +16,16 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use up_core::frame::LoanAccessClass;
 
 use crate::catalog::matrix_catalog;
 use crate::evaluator::evaluate_row;
+use crate::instrumentation::RxApiCounters;
 use crate::model::{
-    AbortScrubEvidence, DeliveryObservation, FaultCheckEvidence, FaultInjectionKind,
-    HopInstrumentation, MatrixRowResult, MatrixRowSpec, ProbeEvidence, ProbeOutcome, RefusalCause,
-    SubcaseKind, SubcaseObservation, SubcaseProtection, TraitOp, TraitPathRefusalEvidence,
-    TraitRefusalOutcome, VerificationTool,
+    AbortScrubEvidence, BlackChannelFrameEvidence, CancelRecoveryEvidence, DeliveryObservation,
+    FaultCheckEvidence, FaultInjectionKind, HopInstrumentation, MatrixRowResult, MatrixRowSpec,
+    ProbeEvidence, ProbeOutcome, RefusalCause, SubcaseKind, SubcaseObservation, SubcaseProtection,
+    TraitOp, TraitPathRefusalEvidence, TraitRefusalOutcome, VerificationTool,
 };
 use crate::process_harness::{
     ChildKillGuard, PrivateTempDir, decode_hex, next_fresh_nonce, resolve_self_matrix_binary,
@@ -31,6 +35,10 @@ use crate::roles::WORKER_REPORT_PREFIX;
 use crate::roles::endpoint::{
     ReceiverMode, SafetyReceiverReport, SafetyReceiverSpec, SafetySenderReport, SafetySenderSpec,
     SenderMode,
+};
+use crate::roles::qm_streamer::{
+    QmEgressMode, QmIngressMode, QmStreamerEgressReport, QmStreamerEgressSpec,
+    QmStreamerIngressReport, QmStreamerIngressSpec,
 };
 use crate::roles::streamer::{SafetyStreamerReport, SafetyStreamerSpec, StreamerMode};
 use crate::scenario::{
@@ -50,8 +58,10 @@ use crate::wires::protobuf::{
 
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAMER_TIMEOUT: Duration = Duration::from_secs(12);
+const BLACK_CHANNEL_TIMEOUT: Duration = Duration::from_secs(18);
 const DIRECT_WORKER_MS: u64 = 8_000;
 const STREAMER_WORKER_MS: u64 = 10_000;
+const BLACK_CHANNEL_WORKER_MS: u64 = 15_000;
 
 const SENDER_ORIGIN: u32 = 1;
 const RECEIVER_ORIGIN: u32 = 2;
@@ -59,7 +69,12 @@ const STREAMER_INGRESS_ORIGIN: u32 = 2;
 const STREAMER_EGRESS_ORIGIN: u32 = 3;
 const STREAMER_RECEIVER_ORIGIN: u32 = 4;
 
-fn spawn_role<S: Serialize>(bin: &Path, role: &str, spec: &S) -> Result<ChildKillGuard, String> {
+fn spawn_role<S: Serialize>(
+    bin: &Path,
+    role: &str,
+    spec: &S,
+    any_worker_started: &mut bool,
+) -> Result<ChildKillGuard, String> {
     let json = serde_json::to_string(spec).map_err(|e| format!("serialize {role}: {e}"))?;
     let child = Command::new(bin)
         .args(["--internal-scenario-worker", role, &json])
@@ -67,7 +82,21 @@ fn spawn_role<S: Serialize>(bin: &Path, role: &str, spec: &S) -> Result<ChildKil
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn '{role}': {e}"))?;
+    *any_worker_started = true;
     Ok(ChildKillGuard::new(child))
+}
+
+fn requested_ingress_access_class_from_counters(
+    counters: &RxApiCounters,
+) -> Option<LoanAccessClass> {
+    match (
+        counters.prepare_rx_held_calls,
+        counters.prepare_rx_source_access_calls,
+    ) {
+        (h, 0) if h >= 1 => Some(LoanAccessClass::Held),
+        (0, s) if s >= 1 => Some(LoanAccessClass::SourceAccess),
+        _ => None,
+    }
 }
 
 fn parse_report<T: DeserializeOwned>(stdout: &str, label: &str) -> Result<T, String> {
@@ -108,6 +137,7 @@ fn run_direct_pair(
     cancel_path: &Path,
     rx_spec: &SafetyReceiverSpec,
     tx_spec: &SafetySenderSpec,
+    any_worker_started: &mut bool,
 ) -> Result<(SafetyReceiverReport, SafetySenderReport), String> {
     verify_distinct_origins(&[
         ("safety-sender(config)", tx_spec.origin, tx_spec.origin),
@@ -118,9 +148,12 @@ fn run_direct_pair(
         vec![
             (
                 "safety-receiver",
-                spawn_role(bin, "safety-receiver", rx_spec)?,
+                spawn_role(bin, "safety-receiver", rx_spec, any_worker_started)?,
             ),
-            ("safety-sender", spawn_role(bin, "safety-sender", tx_spec)?),
+            (
+                "safety-sender",
+                spawn_role(bin, "safety-sender", tx_spec, any_worker_started)?,
+            ),
         ],
         Some(cancel_path),
         DIRECT_TIMEOUT,
@@ -145,6 +178,7 @@ fn run_streamer_triple(
     rx_spec: &SafetyReceiverSpec,
     streamer_spec: &SafetyStreamerSpec,
     tx_spec: &SafetySenderSpec,
+    any_worker_started: &mut bool,
 ) -> Result<
     (
         SafetyReceiverReport,
@@ -172,13 +206,16 @@ fn run_streamer_triple(
         vec![
             (
                 "safety-receiver",
-                spawn_role(bin, "safety-receiver", rx_spec)?,
+                spawn_role(bin, "safety-receiver", rx_spec, any_worker_started)?,
             ),
             (
                 "safety-streamer",
-                spawn_role(bin, "safety-streamer", streamer_spec)?,
+                spawn_role(bin, "safety-streamer", streamer_spec, any_worker_started)?,
             ),
-            ("safety-sender", spawn_role(bin, "safety-sender", tx_spec)?),
+            (
+                "safety-sender",
+                spawn_role(bin, "safety-sender", tx_spec, any_worker_started)?,
+            ),
         ],
         Some(cancel_path),
         STREAMER_TIMEOUT,
@@ -207,6 +244,99 @@ fn run_streamer_triple(
         ("safety-receiver", rx_spec.origin, rx.origin),
     ])?;
     Ok((rx, st, tx))
+}
+
+struct BlackChannelSpecs<'a> {
+    rx: &'a SafetyReceiverSpec,
+    egress: &'a QmStreamerEgressSpec,
+    ingress: &'a QmStreamerIngressSpec,
+    tx: &'a SafetySenderSpec,
+}
+
+fn run_black_channel_quad(
+    bin: &Path,
+    cancel_path: &Path,
+    specs: BlackChannelSpecs<'_>,
+    any_worker_started: &mut bool,
+) -> Result<
+    (
+        SafetyReceiverReport,
+        QmStreamerEgressReport,
+        QmStreamerIngressReport,
+        SafetySenderReport,
+    ),
+    String,
+> {
+    let BlackChannelSpecs {
+        rx: rx_spec,
+        egress: egress_spec,
+        ingress: ingress_spec,
+        tx: tx_spec,
+    } = specs;
+    verify_distinct_origins(&[
+        ("safety-sender(config)", tx_spec.origin, tx_spec.origin),
+        (
+            "qm-streamer-ingress(config)",
+            ingress_spec.ingress_origin,
+            ingress_spec.ingress_origin,
+        ),
+        (
+            "qm-streamer-egress(config)",
+            egress_spec.egress_origin,
+            egress_spec.egress_origin,
+        ),
+        ("safety-receiver(config)", rx_spec.origin, rx_spec.origin),
+    ])?;
+
+    let outs = wait_group_bounded_with_cancel(
+        vec![
+            (
+                "safety-receiver",
+                spawn_role(bin, "safety-receiver", rx_spec, any_worker_started)?,
+            ),
+            (
+                "qm-streamer-egress",
+                spawn_role(bin, "qm-streamer-egress", egress_spec, any_worker_started)?,
+            ),
+            (
+                "qm-streamer-ingress",
+                spawn_role(bin, "qm-streamer-ingress", ingress_spec, any_worker_started)?,
+            ),
+            (
+                "safety-sender",
+                spawn_role(bin, "safety-sender", tx_spec, any_worker_started)?,
+            ),
+        ],
+        Some(cancel_path),
+        BLACK_CHANNEL_TIMEOUT,
+    )?;
+    let [rx_out, eg_out, in_out, tx_out]: [_; 4] =
+        outs.try_into().map_err(|_| "expected 4 outputs")?;
+    let rx: SafetyReceiverReport = parse_report(&rx_out.stdout, "safety-receiver")?;
+    let eg: QmStreamerEgressReport = parse_report(&eg_out.stdout, "qm-streamer-egress")?;
+    let ing: QmStreamerIngressReport = parse_report(&in_out.stdout, "qm-streamer-ingress")?;
+    let tx: SafetySenderReport = parse_report(&tx_out.stdout, "safety-sender")?;
+    verify_distinct_pids(&[
+        ("safety-receiver", rx_out.pid, rx.pid),
+        ("qm-streamer-egress", eg_out.pid, eg.pid),
+        ("qm-streamer-ingress", in_out.pid, ing.pid),
+        ("safety-sender", tx_out.pid, tx.pid),
+    ])?;
+    verify_distinct_origins(&[
+        ("safety-sender", tx_spec.origin, tx.origin),
+        (
+            "qm-streamer-ingress",
+            ingress_spec.ingress_origin,
+            ing.ingress_origin,
+        ),
+        (
+            "qm-streamer-egress",
+            egress_spec.egress_origin,
+            eg.egress_origin,
+        ),
+        ("safety-receiver", rx_spec.origin, rx.origin),
+    ])?;
+    Ok((rx, eg, ing, tx))
 }
 
 fn empty_evidence() -> ProbeOutcome {
@@ -244,6 +374,7 @@ fn failed_fault(fault: FaultInjectionKind, err: String) -> FaultCheckEvidence {
         abort_scrub: None,
         trait_path_refusal: None,
         replay_window: None,
+        cancel_recovery: None,
         detail: err.replace('!', ""),
     }
 }
@@ -261,6 +392,7 @@ fn build_single_hop_instrumentation(
         tx_reserve_calls: tx.tx_counters.reserve_calls,
         tx_slot_mut_calls: tx.tx_counters.slot_mut_calls,
         tx_commit_calls: tx.tx_counters.commit_calls,
+        tx_abort_calls: tx.tx_counters.abort_calls,
         rx_prepare_calls: rx.rx_counters.prepare_rx_calls,
         rx_poll_hits: rx.rx_counters.poll_hits,
         rx_payload_borrow_calls: rx.rx_counters.payload_borrow_calls,
@@ -290,6 +422,7 @@ fn run_direct_protobuf_exchange(
     scenario: &ScenarioConfig,
     subdir: &str,
     mode: (SubcaseProtection, &str, bool),
+    any_worker_started: &mut bool,
 ) -> Result<DirectExchange, String> {
     let (protection, status_prefix, bitflip) = mode;
     let (root, sync_dir) = prepare_shm_subdir(tmp, subdir)?;
@@ -304,7 +437,7 @@ fn run_direct_protobuf_exchange(
     );
     let cancel_str = cancel.display().to_string();
     let nonce = next_fresh_nonce();
-    let uuid = fresh_uuid_v7(nonce);
+    let uuid = fresh_uuid_v7(nonce)?;
     let service = format!("uprotocol/v0/tck/scenario/{subdir}_{nonce:016x}");
     let topic = TopicFields::from_uri(&scenario.topic_uri()?);
 
@@ -384,7 +517,7 @@ fn run_direct_protobuf_exchange(
         status_prefix: status_prefix.to_owned(),
         timeout_ms: DIRECT_WORKER_MS,
     };
-    let (rx, tx) = run_direct_pair(bin, &cancel, &rx_spec, &tx_spec)?;
+    let (rx, tx) = run_direct_pair(bin, &cancel, &rx_spec, &tx_spec, any_worker_started)?;
     Ok(DirectExchange {
         nonce,
         encoding_id,
@@ -403,6 +536,7 @@ fn run_direct_native_plain_exchange(
     status_prefix: &str,
     truncate_extent: bool,
     force_expired: bool,
+    any_worker_started: &mut bool,
 ) -> Result<DirectExchange, String> {
     let (root, sync_dir) = prepare_shm_subdir(tmp, subdir)?;
     let f = |n: &str| sync_dir.join(n).display().to_string();
@@ -420,7 +554,7 @@ fn run_direct_native_plain_exchange(
         let past_ms = current_epoch_ms()?.as_millis().saturating_sub(10_000);
         (uuid_v7_at_ms(past_ms, nonce), 500_u32)
     } else {
-        (fresh_uuid_v7(nonce), scenario.route.ttl_ms)
+        (fresh_uuid_v7(nonce)?, scenario.route.ttl_ms)
     };
     let service = format!("uprotocol/v0/tck/scenario/{subdir}_{nonce:016x}");
     let topic = TopicFields::from_uri(&scenario.topic_uri()?);
@@ -470,7 +604,7 @@ fn run_direct_native_plain_exchange(
         status_prefix: status_prefix.to_owned(),
         timeout_ms: DIRECT_WORKER_MS,
     };
-    let (rx, tx) = run_direct_pair(bin, &cancel, &rx_spec, &tx_spec)?;
+    let (rx, tx) = run_direct_pair(bin, &cancel, &rx_spec, &tx_spec, any_worker_started)?;
     Ok(DirectExchange {
         nonce,
         encoding_id,
@@ -489,6 +623,7 @@ fn run_direct_native_e2e_exchange(
     status_prefix: &str,
     flip_covered_span: bool,
     replay_duplicate: bool,
+    any_worker_started: &mut bool,
 ) -> Result<DirectExchange, String> {
     let (root, sync_dir) = prepare_shm_subdir(tmp, subdir)?;
     let f = |n: &str| sync_dir.join(n).display().to_string();
@@ -507,7 +642,7 @@ fn run_direct_native_e2e_exchange(
         (None, None)
     };
     let nonce = next_fresh_nonce();
-    let uuid = fresh_uuid_v7(nonce);
+    let uuid = fresh_uuid_v7(nonce)?;
     let service = format!("uprotocol/v0/tck/scenario/{subdir}_{nonce:016x}");
     let topic = TopicFields::from_uri(&scenario.topic_uri()?);
     let route = scenario.protected_route()?;
@@ -567,7 +702,7 @@ fn run_direct_native_e2e_exchange(
         status_prefix: status_prefix.to_owned(),
         timeout_ms: DIRECT_WORKER_MS,
     };
-    let (rx, tx) = run_direct_pair(bin, &cancel, &rx_spec, &tx_spec)?;
+    let (rx, tx) = run_direct_pair(bin, &cancel, &rx_spec, &tx_spec, any_worker_started)?;
     Ok(DirectExchange {
         nonce,
         encoding_id,
@@ -583,6 +718,7 @@ fn run_direct_subcase(
     spec: &MatrixRowSpec,
     scenario: &ScenarioConfig,
     sub: &ScenarioSubcase,
+    any_worker_started: &mut bool,
 ) -> Result<SubcaseObservation, String> {
     let catalog_sub = spec
         .required_subcases
@@ -618,6 +754,7 @@ fn run_direct_subcase(
                 scenario,
                 &sub.id,
                 (catalog_protection, &sub.status_prefix, false),
+                any_worker_started,
             )?;
             if let Some(expected_enc) = catalog_encoding
                 && ex.encoding_id != expected_enc
@@ -700,6 +837,7 @@ fn run_direct_subcase(
                 &sub.status_prefix,
                 false,
                 false,
+                any_worker_started,
             )?;
             let expected = build_native_value_bytes(ex.nonce).to_vec();
             let expected_wire_len = expected_wire_extent.unwrap_or(NATIVE_VALUE_SIZE);
@@ -778,6 +916,7 @@ fn run_direct_subcase(
                 &sub.status_prefix,
                 false,
                 false,
+                any_worker_started,
             )?;
             let expected =
                 expected_covered_span_bytes(&build_native_value_bytes(ex.nonce)).to_vec();
@@ -869,6 +1008,7 @@ fn run_streamer_native_e2e_exchange(
     streamer_mode: StreamerMode,
     receiver_expect_bitflip: bool,
     receiver_drain_zero: bool,
+    any_worker_started: &mut bool,
 ) -> Result<StreamerExchange, String> {
     let (in_root, sync_dir) = prepare_shm_subdir(tmp, &format!("{subdir}_in"))?;
     let (out_root, _) = prepare_shm_subdir(tmp, &format!("{subdir}_out"))?;
@@ -911,7 +1051,7 @@ fn run_streamer_native_e2e_exchange(
     };
 
     let nonce = next_fresh_nonce();
-    let uuid = fresh_uuid_v7(nonce);
+    let uuid = fresh_uuid_v7(nonce)?;
     let in_service = format!("uprotocol/v0/tck/scenario/{subdir}_in_{nonce:016x}");
     let out_service = format!("uprotocol/v0/tck/scenario/{subdir}_out_{nonce:016x}");
     let topic = TopicFields::from_uri(&scenario.topic_uri()?);
@@ -1002,7 +1142,14 @@ fn run_streamer_native_e2e_exchange(
         timeout_ms: STREAMER_WORKER_MS,
     };
 
-    let (rx, streamer, tx) = run_streamer_triple(bin, &cancel, &rx_spec, &streamer_spec, &tx_spec)?;
+    let (rx, streamer, tx) = run_streamer_triple(
+        bin,
+        &cancel,
+        &rx_spec,
+        &streamer_spec,
+        &tx_spec,
+        any_worker_started,
+    )?;
     Ok(StreamerExchange {
         nonce,
         encoding_id,
@@ -1019,6 +1166,7 @@ fn run_streamer_subcase(
     spec: &MatrixRowSpec,
     scenario: &ScenarioConfig,
     sub: &ScenarioSubcase,
+    any_worker_started: &mut bool,
 ) -> Result<SubcaseObservation, String> {
     let catalog_sub = spec
         .required_subcases
@@ -1053,6 +1201,7 @@ fn run_streamer_subcase(
         StreamerMode::ForwardNativeE2e,
         false,
         false,
+        any_worker_started,
     )?;
 
     let expected = expected_covered_span_bytes(&build_native_value_bytes(ex.nonce)).to_vec();
@@ -1067,6 +1216,7 @@ fn run_streamer_subcase(
         tx_reserve_calls: ex.tx.tx_counters.reserve_calls,
         tx_slot_mut_calls: ex.tx.tx_counters.slot_mut_calls,
         tx_commit_calls: ex.tx.tx_counters.commit_calls,
+        tx_abort_calls: ex.tx.tx_counters.abort_calls,
         rx_prepare_calls: ex.streamer.ingress_rx_counters.prepare_rx_calls,
         rx_poll_hits: ex.streamer.ingress_rx_counters.poll_hits,
         rx_payload_borrow_calls: ex.streamer.ingress_rx_counters.payload_borrow_calls,
@@ -1091,6 +1241,7 @@ fn run_streamer_subcase(
         tx_reserve_calls: ex.streamer.egress_tx_counters.reserve_calls,
         tx_slot_mut_calls: ex.streamer.egress_tx_counters.slot_mut_calls,
         tx_commit_calls: ex.streamer.egress_tx_counters.commit_calls,
+        tx_abort_calls: ex.streamer.egress_tx_counters.abort_calls,
         rx_prepare_calls: ex.rx.rx_counters.prepare_rx_calls,
         rx_poll_hits: ex.rx.rx_counters.poll_hits,
         rx_payload_borrow_calls: ex.rx.rx_counters.payload_borrow_calls,
@@ -1152,11 +1303,956 @@ fn run_streamer_subcase(
     })
 }
 
+#[derive(Clone, Copy)]
+enum BlackChannelCase {
+    Positive,
+    BitFlip,
+    KeyMutation,
+    UnknownMetadata,
+    WithheldRelease,
+    CancelBeforeExposure,
+    CancelAfterExposure,
+    ForcedClassicFallbackOnLoan,
+    TraitPathRefusal,
+}
+
+struct BlackChannelExchange {
+    nonce: u64,
+    second_nonce: Option<u64>,
+    encoding_id: u16,
+    expected_data_id: u32,
+    tx: SafetySenderReport,
+    ingress: QmStreamerIngressReport,
+    egress: QmStreamerEgressReport,
+    rx: SafetyReceiverReport,
+}
+
+struct BlackChannelRequest<'a> {
+    subdir: &'a str,
+    status_prefix: &'a str,
+    case: BlackChannelCase,
+}
+
+fn run_black_channel_exchange(
+    bin: &Path,
+    tmp: &PrivateTempDir,
+    scenario: &ScenarioConfig,
+    req: BlackChannelRequest<'_>,
+    any_worker_started: &mut bool,
+) -> Result<BlackChannelExchange, String> {
+    let BlackChannelRequest {
+        subdir,
+        status_prefix,
+        case,
+    } = req;
+    let (in_root, sync_dir) = prepare_shm_subdir(tmp, &format!("{subdir}_in"))?;
+    let (out_root, _) = prepare_shm_subdir(tmp, &format!("{subdir}_out"))?;
+    let f = |n: &str| sync_dir.join(n).display().to_string();
+    let (
+        receiver_ready,
+        zenoh_ready,
+        streamer_in_ready,
+        streamer_out_ready,
+        sender_ready,
+        egress_connected,
+        ingress_connected,
+        sent,
+        ingress_done,
+        forwarded,
+        sender_done,
+        receiver_done,
+        send_second,
+        sent_second,
+        cancel,
+    ) = (
+        f("receiver.ready"),
+        f("zenoh.ready"),
+        f("streamer_in.ready"),
+        f("streamer_out.ready"),
+        f("sender.ready"),
+        f("egress.connected"),
+        f("ingress.connected"),
+        f("sent.ready"),
+        f("ingress.done"),
+        f("forwarded.ready"),
+        f("sender.done"),
+        f("receiver.done"),
+        f("send_second.ready"),
+        f("sent_second.ready"),
+        sync_dir.join("cancel.abort"),
+    );
+    let cancel_str = cancel.display().to_string();
+
+    let nonce = next_fresh_nonce();
+    let uuid = fresh_uuid_v7(nonce)?;
+    let in_service = format!("uprotocol/v0/tck/scenario/{subdir}_in_{nonce:016x}");
+    let out_service = format!("uprotocol/v0/tck/scenario/{subdir}_out_{nonce:016x}");
+    let topic = TopicFields::from_uri(&scenario.topic_uri()?);
+    let route = scenario.protected_route()?;
+    let encoding_id = route.protected_encoding.0;
+    let data_id = route.declared_data_id.raw;
+
+    let (second_nonce, second_uuid) = match case {
+        BlackChannelCase::CancelBeforeExposure | BlackChannelCase::CancelAfterExposure => {
+            let n2 = next_fresh_nonce();
+            (Some(n2), Some(fresh_uuid_v7(n2)?))
+        }
+        _ => (None, None),
+    };
+
+    let (tx_mode, ingress_mode, egress_mode, rx_mode) = match case {
+        BlackChannelCase::Positive => (
+            SenderMode::E2e {
+                uuid_msb: uuid.msb(),
+                uuid_lsb: uuid.lsb(),
+                inject_bitflip: false,
+            },
+            QmIngressMode::Forward,
+            QmEgressMode::Forward { expected_frames: 1 },
+            ReceiverMode::E2e {
+                nonce,
+                uuid_msb: uuid.msb(),
+                uuid_lsb: uuid.lsb(),
+                declared: topic.clone(),
+                expected_encoding: encoding_id,
+                declared_data_id: Some(data_id),
+                expect_bitflip: false,
+            },
+        ),
+        BlackChannelCase::BitFlip => (
+            SenderMode::E2e {
+                uuid_msb: uuid.msb(),
+                uuid_lsb: uuid.lsb(),
+                inject_bitflip: false,
+            },
+            QmIngressMode::BitFlipOnClassic,
+            QmEgressMode::Forward { expected_frames: 1 },
+            ReceiverMode::E2e {
+                nonce,
+                uuid_msb: uuid.msb(),
+                uuid_lsb: uuid.lsb(),
+                declared: topic.clone(),
+                expected_encoding: encoding_id,
+                declared_data_id: Some(data_id),
+                expect_bitflip: true,
+            },
+        ),
+        BlackChannelCase::KeyMutation => (
+            SenderMode::E2e {
+                uuid_msb: uuid.msb(),
+                uuid_lsb: uuid.lsb(),
+                inject_bitflip: false,
+            },
+            QmIngressMode::KeyMutationOnClassic,
+            QmEgressMode::ExpectZero {
+                require_malformed_drop: true,
+            },
+            ReceiverMode::E2eDrainZero {
+                declared: topic.clone(),
+            },
+        ),
+        BlackChannelCase::UnknownMetadata => (
+            SenderMode::E2eUnknownMetadata {
+                uuid_msb: uuid.msb(),
+                uuid_lsb: uuid.lsb(),
+            },
+            QmIngressMode::UnknownMetadata,
+            QmEgressMode::ExpectZero {
+                require_malformed_drop: false,
+            },
+            ReceiverMode::E2eDrainZero {
+                declared: topic.clone(),
+            },
+        ),
+        BlackChannelCase::WithheldRelease => (
+            SenderMode::E2e {
+                uuid_msb: uuid.msb(),
+                uuid_lsb: uuid.lsb(),
+                inject_bitflip: false,
+            },
+            QmIngressMode::WithheldRelease,
+            QmEgressMode::ExpectZero {
+                require_malformed_drop: false,
+            },
+            ReceiverMode::E2eDrainZero {
+                declared: topic.clone(),
+            },
+        ),
+        BlackChannelCase::CancelBeforeExposure => {
+            let n2 = second_nonce.ok_or("missing second nonce for CancelBeforeExposure")?;
+            let u2 = second_uuid.ok_or("missing second uuid for CancelBeforeExposure")?;
+            (
+                SenderMode::E2eSequence {
+                    first_uuid_msb: uuid.msb(),
+                    first_uuid_lsb: uuid.lsb(),
+                    second_uuid_msb: u2.msb(),
+                    second_uuid_lsb: u2.lsb(),
+                    second_nonce: n2,
+                    wait_send_second: send_second.clone(),
+                    sent_second_file: sent_second.clone(),
+                },
+                QmIngressMode::CancelBeforeExposure {
+                    send_second_file: send_second,
+                    wait_sent_second: sent_second,
+                },
+                QmEgressMode::Forward { expected_frames: 1 },
+                ReceiverMode::E2eSequence {
+                    first_nonce: nonce,
+                    first_uuid_msb: uuid.msb(),
+                    first_uuid_lsb: uuid.lsb(),
+                    second_nonce: n2,
+                    second_uuid_msb: u2.msb(),
+                    second_uuid_lsb: u2.lsb(),
+                    declared: topic.clone(),
+                    expected_encoding: encoding_id,
+                    declared_data_id: Some(data_id),
+                    expect_first_frame: false,
+                },
+            )
+        }
+        BlackChannelCase::CancelAfterExposure => {
+            let n2 = second_nonce.ok_or("missing second nonce for CancelAfterExposure")?;
+            let u2 = second_uuid.ok_or("missing second uuid for CancelAfterExposure")?;
+            (
+                SenderMode::E2eSequence {
+                    first_uuid_msb: uuid.msb(),
+                    first_uuid_lsb: uuid.lsb(),
+                    second_uuid_msb: u2.msb(),
+                    second_uuid_lsb: u2.lsb(),
+                    second_nonce: n2,
+                    wait_send_second: send_second.clone(),
+                    sent_second_file: sent_second.clone(),
+                },
+                QmIngressMode::CancelAfterExposure {
+                    send_second_file: send_second,
+                    wait_sent_second: sent_second,
+                },
+                QmEgressMode::Forward { expected_frames: 2 },
+                ReceiverMode::E2eSequence {
+                    first_nonce: nonce,
+                    first_uuid_msb: uuid.msb(),
+                    first_uuid_lsb: uuid.lsb(),
+                    second_nonce: n2,
+                    second_uuid_msb: u2.msb(),
+                    second_uuid_lsb: u2.lsb(),
+                    declared: topic.clone(),
+                    expected_encoding: encoding_id,
+                    declared_data_id: Some(data_id),
+                    expect_first_frame: true,
+                },
+            )
+        }
+        BlackChannelCase::ForcedClassicFallbackOnLoan => (
+            SenderMode::E2e {
+                uuid_msb: uuid.msb(),
+                uuid_lsb: uuid.lsb(),
+                inject_bitflip: false,
+            },
+            QmIngressMode::ForcedClassicFallbackOnLoan,
+            QmEgressMode::ExpectZero {
+                require_malformed_drop: false,
+            },
+            ReceiverMode::E2eDrainZero {
+                declared: topic.clone(),
+            },
+        ),
+        BlackChannelCase::TraitPathRefusal => (
+            SenderMode::E2e {
+                uuid_msb: uuid.msb(),
+                uuid_lsb: uuid.lsb(),
+                inject_bitflip: false,
+            },
+            QmIngressMode::IngressTraitRefusal,
+            QmEgressMode::ExpectZero {
+                require_malformed_drop: false,
+            },
+            ReceiverMode::E2eDrainZero {
+                declared: topic.clone(),
+            },
+        ),
+    };
+
+    let rx_spec = SafetyReceiverSpec {
+        mode: rx_mode,
+        origin: STREAMER_RECEIVER_ORIGIN,
+        root: out_root.clone(),
+        service: out_service.clone(),
+        ready_file: receiver_ready.clone(),
+        wait_sender_ready: streamer_out_ready.clone(),
+        connected_file: egress_connected.clone(),
+        wait_sent: forwarded.clone(),
+        done_file: receiver_done.clone(),
+        cancel_file: Some(cancel_str.clone()),
+        timeout_ms: BLACK_CHANNEL_WORKER_MS,
+    };
+
+    let egress_spec = QmStreamerEgressSpec {
+        mode: egress_mode,
+        egress_origin: STREAMER_EGRESS_ORIGIN,
+        egress_root: out_root,
+        egress_service: out_service,
+        topic: topic.clone(),
+        encoding_id,
+        zenoh_local_authority: format!("{}.qm-egress", topic.authority),
+        wait_receiver_ready: receiver_ready,
+        zenoh_ready_file: zenoh_ready.clone(),
+        streamer_egress_ready_file: streamer_out_ready,
+        wait_egress_connected: egress_connected,
+        wait_ingress_done: ingress_done.clone(),
+        forwarded_file: forwarded,
+        wait_receiver_done: receiver_done.clone(),
+        cancel_file: cancel_str.clone(),
+        timeout_ms: BLACK_CHANNEL_WORKER_MS,
+    };
+
+    let ingress_spec = QmStreamerIngressSpec {
+        mode: ingress_mode,
+        ingress_origin: STREAMER_INGRESS_ORIGIN,
+        ingress_root: in_root.clone(),
+        ingress_service: in_service.clone(),
+        topic: topic.clone(),
+        encoding_id,
+        zenoh_local_authority: format!("{}.qm-ingress", topic.authority),
+        wait_zenoh_ready: zenoh_ready,
+        streamer_ingress_ready_file: streamer_in_ready.clone(),
+        wait_sender_ready: sender_ready.clone(),
+        ingress_connected_file: ingress_connected.clone(),
+        wait_sent: sent.clone(),
+        ingress_done_file: ingress_done,
+        sender_done_file: sender_done.clone(),
+        wait_receiver_done: receiver_done,
+        cancel_file: cancel_str.clone(),
+        timeout_ms: BLACK_CHANNEL_WORKER_MS,
+    };
+
+    let tx_spec = SafetySenderSpec {
+        mode: tx_mode,
+        origin: SENDER_ORIGIN,
+        root: in_root,
+        service: in_service,
+        wait_ready: streamer_in_ready,
+        sender_ready_file: sender_ready,
+        wait_connected: ingress_connected,
+        sent_file: sent,
+        wait_done: sender_done,
+        cancel_file: Some(cancel_str),
+        nonce,
+        source: topic,
+        encoding_id,
+        ttl_ms: scenario.route.ttl_ms,
+        status_prefix: status_prefix.to_owned(),
+        timeout_ms: BLACK_CHANNEL_WORKER_MS,
+    };
+
+    let (rx, egress, ingress, tx) = run_black_channel_quad(
+        bin,
+        &cancel,
+        BlackChannelSpecs {
+            rx: &rx_spec,
+            egress: &egress_spec,
+            ingress: &ingress_spec,
+            tx: &tx_spec,
+        },
+        any_worker_started,
+    )?;
+    Ok(BlackChannelExchange {
+        nonce,
+        second_nonce,
+        encoding_id,
+        expected_data_id: data_id,
+        tx,
+        ingress,
+        egress,
+        rx,
+    })
+}
+
+fn run_black_channel_subcase(
+    bin: &Path,
+    tmp: &PrivateTempDir,
+    spec: &MatrixRowSpec,
+    scenario: &ScenarioConfig,
+    sub: &ScenarioSubcase,
+    any_worker_started: &mut bool,
+) -> Result<SubcaseObservation, String> {
+    let catalog_sub = spec
+        .required_subcases
+        .iter()
+        .find(|req| req.id == sub.id)
+        .ok_or_else(|| format!("subcase '{}' not found in catalog row {}", sub.id, spec.id))?;
+    let SubcaseKind::PositiveDelivery {
+        protection: catalog_protection,
+        expected_encoding_id: catalog_encoding,
+        ..
+    } = catalog_sub.kind
+    else {
+        return Err(format!(
+            "subcase '{}' is not positive in catalog row {}",
+            sub.id, spec.id
+        ));
+    };
+    if sub.protection.to_catalog_protection() != catalog_protection || sub.hop_ids.len() != 2 {
+        return Err(format!(
+            "black-channel subcase '{}' contract mismatch (hops={})",
+            sub.id,
+            sub.hop_ids.len()
+        ));
+    }
+
+    let ex = run_black_channel_exchange(
+        bin,
+        tmp,
+        scenario,
+        BlackChannelRequest {
+            subdir: "m08_pos",
+            status_prefix: &sub.status_prefix,
+            case: BlackChannelCase::Positive,
+        },
+        any_worker_started,
+    )?;
+
+    if let Some(expected_enc) = catalog_encoding
+        && ex.encoding_id != expected_enc
+    {
+        return Err(format!(
+            "subcase '{}' encoding 0x{:04x} violates catalog encoding 0x{expected_enc:04x}",
+            sub.id, ex.encoding_id
+        ));
+    }
+
+    let expected = encode_plain_status_wire(&sub.status_prefix, ex.nonce)?;
+    let expected_wire_len = expected
+        .len()
+        .checked_add(catalog_protection.envelope_overhead_bytes())
+        .ok_or_else(|| format!("subcase '{}' wire length overflow", sub.id))?;
+    let expected_wire_u32 = u32::try_from(expected_wire_len).unwrap_or(u32::MAX);
+
+    let ingress_hop = HopInstrumentation {
+        hop_id: sub.hop_ids[0].clone(),
+        sender_origin: ex.tx.origin,
+        receiver_origin: ex.ingress.ingress_origin,
+        tx_prepare_calls: ex.tx.tx_counters.prepare_tx_calls,
+        tx_reserve_calls: ex.tx.tx_counters.reserve_calls,
+        tx_slot_mut_calls: ex.tx.tx_counters.slot_mut_calls,
+        tx_commit_calls: ex.tx.tx_counters.commit_calls,
+        tx_abort_calls: ex.tx.tx_counters.abort_calls,
+        rx_prepare_calls: ex.ingress.ingress_rx_counters.prepare_rx_calls,
+        rx_poll_hits: ex.ingress.ingress_rx_counters.poll_hits,
+        rx_payload_borrow_calls: ex.ingress.ingress_rx_counters.payload_borrow_calls,
+        rx_copy_payload_into_calls: ex.ingress.ingress_rx_counters.copy_payload_into_calls,
+        rx_held_evidence_calls: ex.ingress.ingress_rx_counters.lease_evidence_held_calls,
+        rx_source_access_evidence_calls: ex
+            .ingress
+            .ingress_rx_counters
+            .lease_evidence_source_access_calls,
+        rx_release_calls: ex.ingress.ingress_rx_counters.release_calls,
+        tx_hot_alloc_calls: ex.tx.hot_alloc_calls,
+        rx_hot_alloc_calls: ex.ingress.shm_hot_alloc_calls,
+        tx_cold_alloc_calls: ex.tx.cold_alloc_calls,
+        rx_cold_alloc_calls: ex.ingress.cold_alloc_calls,
+        held_pointer_identity: None,
+    };
+    let egress_hop = HopInstrumentation {
+        hop_id: sub.hop_ids[1].clone(),
+        sender_origin: ex.egress.egress_origin,
+        receiver_origin: ex.rx.origin,
+        tx_prepare_calls: ex.egress.egress_tx_counters.prepare_tx_calls,
+        tx_reserve_calls: ex.egress.egress_tx_counters.reserve_calls,
+        tx_slot_mut_calls: ex.egress.egress_tx_counters.slot_mut_calls,
+        tx_commit_calls: ex.egress.egress_tx_counters.commit_calls,
+        tx_abort_calls: ex.egress.egress_tx_counters.abort_calls,
+        rx_prepare_calls: ex.rx.rx_counters.prepare_rx_calls,
+        rx_poll_hits: ex.rx.rx_counters.poll_hits,
+        rx_payload_borrow_calls: ex.rx.rx_counters.payload_borrow_calls,
+        rx_copy_payload_into_calls: ex.rx.rx_counters.copy_payload_into_calls,
+        rx_held_evidence_calls: ex.rx.rx_counters.lease_evidence_held_calls,
+        rx_source_access_evidence_calls: ex.rx.rx_counters.lease_evidence_source_access_calls,
+        rx_release_calls: ex.rx.rx_counters.release_calls,
+        tx_hot_alloc_calls: ex.egress.shm_hot_alloc_calls,
+        rx_hot_alloc_calls: ex.rx.hot_alloc_calls,
+        tx_cold_alloc_calls: ex.egress.cold_alloc_calls,
+        rx_cold_alloc_calls: ex.rx.cold_alloc_calls,
+        held_pointer_identity: ex.rx.held_pointer_identity,
+    };
+
+    if ex.rx.delivered == 0 && ex.rx.refusal == "expired_ttl" {
+        return Ok(SubcaseObservation {
+            subcase_id: sub.id.clone(),
+            observed_sent: 1,
+            expected_payload_bytes: expected,
+            deliveries: Vec::new(),
+            hop_instrumentation: vec![ingress_hop, egress_hop],
+            observed_egress_bytes: 0,
+            observed_encoding_id: ex.rx.encoding,
+            expected_data_id: Some(ex.expected_data_id),
+            observed_data_id: ex.rx.data_id,
+            observed_refusal_cause: Some(RefusalCause::ExpiredTtl),
+            replay_window: None,
+            black_channel_frames: None,
+        });
+    }
+
+    if ex.tx.committed != 1
+        || ex.ingress.forwarded != 1
+        || ex.ingress.forwarded_payload_bytes != Some(expected_wire_u32)
+        || !ex.ingress.lease_released_before_await
+        || !ex.ingress.kernel_slots_clean
+        || ex.ingress.classic_send_calls != 1
+        || ex
+            .ingress
+            .ingress_rx_counters
+            .prepare_rx_source_access_calls
+            == 0
+        || ex.ingress.ingress_rx_counters.prepare_rx_held_calls != 0
+        || ex.egress.forwarded != 1
+        || ex.egress.malformed_dropped != 0
+        || ex.egress.inbox_dropped_full != 0
+        || !ex.egress.kernel_slots_clean
+        || ex.rx.delivered != 1
+        || ex.rx.refusal != "none"
+        || ex.tx.encoding != ex.encoding_id
+        || ex.rx.encoding != Some(ex.encoding_id)
+        || ex.tx.data_id != Some(ex.expected_data_id)
+        || ex.rx.data_id != Some(ex.expected_data_id)
+        || ex.tx.tx_counters.committed_payload_bytes != expected_wire_len
+        || ex.egress.egress_tx_counters.committed_payload_bytes != expected_wire_len
+    {
+        return Err(format!(
+            "black-channel subcase '{}' verification failed",
+            sub.id
+        ));
+    }
+
+    let first_shm_egress_bytes = decode_hex(&ex.tx.egress_hex)?;
+    let last_shm_ingress_bytes = decode_hex(&ex.rx.ingress_hex)?;
+    let first_outer_metadata_bytes = decode_hex(&ex.tx.meta_hex)?;
+    let last_outer_metadata_bytes = decode_hex(&ex.rx.meta_hex)?;
+    if scenario.verify_outer_metadata_equality
+        && (first_outer_metadata_bytes.is_empty()
+            || first_outer_metadata_bytes != last_outer_metadata_bytes)
+    {
+        return Err(format!(
+            "black-channel subcase '{}' outer metadata diverged across QM streamer",
+            sub.id
+        ));
+    }
+
+    Ok(SubcaseObservation {
+        subcase_id: sub.id.clone(),
+        observed_sent: 1,
+        expected_payload_bytes: expected,
+        deliveries: vec![DeliveryObservation {
+            recipient_id: format!("sub-pid-{}", ex.rx.pid),
+            observed_payload_bytes: decode_hex(&ex.rx.inner_hex)?,
+        }],
+        hop_instrumentation: vec![ingress_hop, egress_hop],
+        observed_egress_bytes: expected_wire_len,
+        observed_encoding_id: ex.rx.encoding,
+        expected_data_id: Some(ex.expected_data_id),
+        observed_data_id: ex.rx.data_id,
+        observed_refusal_cause: None,
+        replay_window: None,
+        black_channel_frames: Some(BlackChannelFrameEvidence {
+            first_shm_egress_bytes,
+            last_shm_ingress_bytes,
+            first_outer_metadata_bytes,
+            last_outer_metadata_bytes,
+        }),
+    })
+}
+
+fn run_black_channel_fault(
+    bin: &Path,
+    tmp: &PrivateTempDir,
+    scenario: &ScenarioConfig,
+    fault: &ScenarioFault,
+    any_worker_started: &mut bool,
+) -> Result<FaultCheckEvidence, String> {
+    match fault.kind {
+        ScenarioFaultKind::BitFlip => {
+            let ex = run_black_channel_exchange(
+                bin,
+                tmp,
+                scenario,
+                BlackChannelRequest {
+                    subdir: "m08_bf",
+                    status_prefix: &fault.status_prefix,
+                    case: BlackChannelCase::BitFlip,
+                },
+                any_worker_started,
+            )?;
+            let rejected = ex.ingress.forwarded == 1
+                && ex.ingress.kernel_slots_clean
+                && ex.egress.forwarded == 1
+                && ex.egress.kernel_slots_clean
+                && ex.rx.delivered == 0
+                && ex.rx.refusal == "invalid_e2e_integrity";
+            Ok(FaultCheckEvidence {
+                fault: FaultInjectionKind::BitFlip,
+                injected_events: 1,
+                observed_deliveries: ex.rx.delivered,
+                observed_egress_bytes: decode_hex(&ex.rx.ingress_hex)?.len(),
+                observed_refusal_cause: rejected.then_some(RefusalCause::InvalidE2eIntegrity),
+                abort_scrub: None,
+                trait_path_refusal: None,
+                replay_window: None,
+                cancel_recovery: None,
+                detail: format!(
+                    "M08 Classic Zenoh bit-flip forwarded={} rx_refusal={}",
+                    ex.egress.forwarded, ex.rx.refusal
+                ),
+            })
+        }
+        ScenarioFaultKind::KeyMutation => {
+            let ex = run_black_channel_exchange(
+                bin,
+                tmp,
+                scenario,
+                BlackChannelRequest {
+                    subdir: "m08_km",
+                    status_prefix: &fault.status_prefix,
+                    case: BlackChannelCase::KeyMutation,
+                },
+                any_worker_started,
+            )?;
+            let rejected = ex.ingress.classic_send_calls == 1
+                && ex.ingress.kernel_slots_clean
+                && ex.egress.malformed_dropped >= 1
+                && ex.egress.forwarded == 0
+                && ex.egress.egress_tx_counters.commit_calls == 0
+                && ex.egress.kernel_slots_clean
+                && ex.rx.unexpected_deliveries == 0
+                && ex.rx.unexpected_egress_bytes == 0;
+            Ok(FaultCheckEvidence {
+                fault: FaultInjectionKind::KeyMutation,
+                injected_events: 1,
+                observed_deliveries: ex.rx.unexpected_deliveries,
+                observed_egress_bytes: ex.rx.unexpected_egress_bytes,
+                observed_refusal_cause: rejected.then_some(RefusalCause::KeyMismatch),
+                abort_scrub: None,
+                trait_path_refusal: None,
+                replay_window: None,
+                cancel_recovery: None,
+                detail: format!(
+                    "M08 key mutation malformed_dropped={} egress_forwarded={} rx_unexpected={}",
+                    ex.egress.malformed_dropped, ex.egress.forwarded, ex.rx.unexpected_deliveries
+                ),
+            })
+        }
+        ScenarioFaultKind::UnknownMetadata => {
+            let ex = run_black_channel_exchange(
+                bin,
+                tmp,
+                scenario,
+                BlackChannelRequest {
+                    subdir: "m08_um",
+                    status_prefix: &fault.status_prefix,
+                    case: BlackChannelCase::UnknownMetadata,
+                },
+                any_worker_started,
+            )?;
+            let rejected = ex.tx.committed == 1
+                && ex.ingress.forwarded == 0
+                && ex.ingress.classic_send_calls == 0
+                && ex.ingress.refusal == "metadata_rejected"
+                && ex.ingress.kernel_slots_clean
+                && ex.egress.forwarded == 0
+                && ex.egress.egress_tx_counters.commit_calls == 0
+                && ex.egress.kernel_slots_clean
+                && ex.rx.unexpected_deliveries == 0
+                && ex.rx.unexpected_egress_bytes == 0;
+            Ok(FaultCheckEvidence {
+                fault: FaultInjectionKind::UnknownMetadata,
+                injected_events: 1,
+                observed_deliveries: ex.rx.unexpected_deliveries,
+                observed_egress_bytes: ex.rx.unexpected_egress_bytes,
+                observed_refusal_cause: rejected.then_some(RefusalCause::MetadataRejected),
+                abort_scrub: None,
+                trait_path_refusal: None,
+                replay_window: None,
+                cancel_recovery: None,
+                detail: format!(
+                    "M08 unknown metadata refusal={} classic_sends={} egress_forwarded={}",
+                    ex.ingress.refusal, ex.ingress.classic_send_calls, ex.egress.forwarded
+                ),
+            })
+        }
+        ScenarioFaultKind::WithheldRelease => {
+            let ex = run_black_channel_exchange(
+                bin,
+                tmp,
+                scenario,
+                BlackChannelRequest {
+                    subdir: "m08_wr",
+                    status_prefix: &fault.status_prefix,
+                    case: BlackChannelCase::WithheldRelease,
+                },
+                any_worker_started,
+            )?;
+            let rejected = ex.tx.committed == 1
+                && ex.ingress.forwarded == 0
+                && ex.ingress.classic_send_calls == 0
+                && ex.ingress.refusal == "ingress_release_withheld"
+                && ex.ingress.kernel_slots_clean
+                && ex.egress.forwarded == 0
+                && ex.egress.egress_tx_counters.commit_calls == 0
+                && ex.egress.kernel_slots_clean
+                && ex.rx.unexpected_deliveries == 0
+                && ex.rx.unexpected_egress_bytes == 0;
+            Ok(FaultCheckEvidence {
+                fault: FaultInjectionKind::WithheldRelease,
+                injected_events: 1,
+                observed_deliveries: ex.rx.unexpected_deliveries,
+                observed_egress_bytes: ex.rx.unexpected_egress_bytes,
+                observed_refusal_cause: rejected.then_some(RefusalCause::IngressReleaseWithheld),
+                abort_scrub: None,
+                trait_path_refusal: None,
+                replay_window: None,
+                cancel_recovery: None,
+                detail: format!(
+                    "M08 withheld release refusal={} classic_sends={} slots_clean={}",
+                    ex.ingress.refusal,
+                    ex.ingress.classic_send_calls,
+                    ex.ingress.kernel_slots_clean
+                ),
+            })
+        }
+        ScenarioFaultKind::CancelBeforeExposure => {
+            let ex = run_black_channel_exchange(
+                bin,
+                tmp,
+                scenario,
+                BlackChannelRequest {
+                    subdir: "m08_cb",
+                    status_prefix: &fault.status_prefix,
+                    case: BlackChannelCase::CancelBeforeExposure,
+                },
+                any_worker_started,
+            )?;
+            let second_nonce = ex
+                .second_nonce
+                .ok_or("missing second nonce in CancelBeforeExposure exchange")?;
+            let expected_f2 = encode_plain_status_wire(&fault.status_prefix, second_nonce)?;
+            let observed_f2 = decode_hex(&ex.rx.inner_hex)?;
+            let ok = ex.tx.committed == 2
+                && ex.ingress.lease_released_before_await
+                && ex.ingress.refusal == "cancelled_before_exposure"
+                && ex.ingress.cancelled_frame_attempts == 1
+                && ex.ingress.cancelled_loss_count == 1
+                && ex.ingress.uncertain_loss_count == 0
+                && ex.ingress.classic_inner_zenoh_sends == 1
+                && ex.ingress.kernel_slots_clean
+                && ex.egress.forwarded == 1
+                && ex.egress.kernel_slots_clean
+                && ex.rx.delivered == 1
+                && ex.rx.refusal == "none"
+                && ex.rx.unexpected_deliveries == 0
+                && observed_f2 == expected_f2;
+            Ok(FaultCheckEvidence {
+                fault: FaultInjectionKind::CancelBeforeExposure,
+                injected_events: 1,
+                observed_deliveries: ex.rx.unexpected_deliveries,
+                observed_egress_bytes: ex.rx.unexpected_egress_bytes,
+                observed_refusal_cause: ok.then_some(RefusalCause::CancelledBeforeExposure),
+                abort_scrub: None,
+                trait_path_refusal: None,
+                replay_window: None,
+                cancel_recovery: Some(CancelRecoveryEvidence {
+                    uncertain_exposure: false,
+                    cancelled_frame_attempts: ex.ingress.cancelled_frame_attempts,
+                    expected_loss_count: ex.ingress.cancelled_loss_count,
+                    kernel_slots_clean: ex.ingress.kernel_slots_clean
+                        && ex.egress.kernel_slots_clean,
+                    followup_deliveries: ex.rx.delivered,
+                }),
+                detail: format!(
+                    "M08 cancel-before-exposure refusal={} attempts={} cancelled_loss={} followup_rx={}",
+                    ex.ingress.refusal,
+                    ex.ingress.cancelled_frame_attempts,
+                    ex.ingress.cancelled_loss_count,
+                    ex.rx.delivered
+                ),
+            })
+        }
+        ScenarioFaultKind::CancelAfterExposure => {
+            let ex = run_black_channel_exchange(
+                bin,
+                tmp,
+                scenario,
+                BlackChannelRequest {
+                    subdir: "m08_ca",
+                    status_prefix: &fault.status_prefix,
+                    case: BlackChannelCase::CancelAfterExposure,
+                },
+                any_worker_started,
+            )?;
+            let second_nonce = ex
+                .second_nonce
+                .ok_or("missing second nonce in CancelAfterExposure exchange")?;
+            let expected_f2 = encode_plain_status_wire(&fault.status_prefix, second_nonce)?;
+            let observed_f2 = decode_hex(&ex.rx.inner_hex)?;
+            let ok = ex.tx.committed == 2
+                && ex.ingress.lease_released_before_await
+                && ex.ingress.refusal == "uncertain_after_exposure"
+                && ex.ingress.cancelled_frame_attempts == 1
+                && ex.ingress.uncertain_loss_count == 1
+                && ex.ingress.cancelled_loss_count == 0
+                && ex.ingress.classic_send_calls == 2
+                && ex.ingress.classic_inner_zenoh_sends == 2
+                && ex.ingress.kernel_slots_clean
+                && ex.egress.forwarded == 2
+                && ex.egress.kernel_slots_clean
+                && ex.rx.delivered == 1
+                && ex.rx.refusal == "none"
+                && ex.rx.unexpected_deliveries == 0
+                && observed_f2 == expected_f2;
+            Ok(FaultCheckEvidence {
+                fault: FaultInjectionKind::CancelAfterExposure,
+                injected_events: 1,
+                observed_deliveries: ex.rx.unexpected_deliveries,
+                observed_egress_bytes: ex.rx.unexpected_egress_bytes,
+                observed_refusal_cause: ok.then_some(RefusalCause::UncertainAfterExposure),
+                abort_scrub: None,
+                trait_path_refusal: None,
+                replay_window: None,
+                cancel_recovery: Some(CancelRecoveryEvidence {
+                    uncertain_exposure: true,
+                    cancelled_frame_attempts: ex.ingress.cancelled_frame_attempts,
+                    expected_loss_count: ex.ingress.uncertain_loss_count,
+                    kernel_slots_clean: ex.ingress.kernel_slots_clean
+                        && ex.egress.kernel_slots_clean,
+                    followup_deliveries: ex.rx.delivered,
+                }),
+                detail: format!(
+                    "M08 cancel-after-exposure refusal={} attempts={} uncertain_loss={} followup_rx={}",
+                    ex.ingress.refusal,
+                    ex.ingress.cancelled_frame_attempts,
+                    ex.ingress.uncertain_loss_count,
+                    ex.rx.delivered
+                ),
+            })
+        }
+        ScenarioFaultKind::ForcedClassicFallbackOnLoan => {
+            let ex = run_black_channel_exchange(
+                bin,
+                tmp,
+                scenario,
+                BlackChannelRequest {
+                    subdir: "m08_fb",
+                    status_prefix: &fault.status_prefix,
+                    case: BlackChannelCase::ForcedClassicFallbackOnLoan,
+                },
+                any_worker_started,
+            )?;
+            let rejected = ex.tx.committed == 1
+                && ex.ingress.forwarded == 0
+                && ex.ingress.ingress_rx_counters.poll_calls == 0
+                && ex.ingress.classic_send_calls == 0
+                && ex.ingress.refusal == "native_to_net_disallowed"
+                && ex.ingress.kernel_slots_clean
+                && ex.egress.forwarded == 0
+                && ex.egress.egress_tx_counters.commit_calls == 0
+                && ex.egress.kernel_slots_clean
+                && ex.rx.unexpected_deliveries == 0
+                && ex.rx.unexpected_egress_bytes == 0;
+            Ok(FaultCheckEvidence {
+                fault: FaultInjectionKind::ForcedClassicFallbackOnLoan,
+                injected_events: 1,
+                observed_deliveries: ex.rx.unexpected_deliveries,
+                observed_egress_bytes: ex.rx.unexpected_egress_bytes,
+                observed_refusal_cause: rejected.then_some(RefusalCause::NativeToNetDisallowed),
+                abort_scrub: None,
+                trait_path_refusal: None,
+                replay_window: None,
+                cancel_recovery: None,
+                detail: format!(
+                    "M08 native fallback refusal={} rx_polls={} classic_sends={}",
+                    ex.ingress.refusal,
+                    ex.ingress.ingress_rx_counters.poll_calls,
+                    ex.ingress.classic_send_calls
+                ),
+            })
+        }
+        ScenarioFaultKind::TraitPathRefusal => {
+            let ex = run_black_channel_exchange(
+                bin,
+                tmp,
+                scenario,
+                BlackChannelRequest {
+                    subdir: "m08_tr",
+                    status_prefix: &fault.status_prefix,
+                    case: BlackChannelCase::TraitPathRefusal,
+                },
+                any_worker_started,
+            )?;
+            let requested_ingress_access_class =
+                requested_ingress_access_class_from_counters(&ex.ingress.ingress_rx_counters);
+            let refused_ok = ex.tx.committed == 1
+                && ex.ingress.forwarded == 0
+                && ex.ingress.classic_send_calls == 0
+                && ex.ingress.kernel_slots_clean
+                && ex.egress.forwarded == 0
+                && ex.egress.egress_tx_counters.commit_calls == 0
+                && ex.egress.kernel_slots_clean
+                && ex.rx.unexpected_deliveries == 0
+                && ex.rx.unexpected_egress_bytes == 0
+                && ex.ingress.refusal == "trait_path_refused"
+                && ex.ingress.inherent_ready_probes >= 1
+                && ex.ingress.refused_op == Some(TraitOp::Poll)
+                && ex.ingress.refused_outcome == Some(TraitRefusalOutcome::PollReturnedError)
+                && requested_ingress_access_class == Some(LoanAccessClass::SourceAccess)
+                && ex.ingress.ingress_rx_counters.poll_calls >= 1
+                && ex.ingress.ingress_rx_counters.poll_hits == 0
+                && ex.ingress.expected_refusal_status_code != 0
+                && ex.ingress.refused_status_code == ex.ingress.expected_refusal_status_code;
+            let trait_path_refusal = match (ex.ingress.refused_op, ex.ingress.refused_outcome) {
+                (Some(failed_op), Some(outcome)) => Some(TraitPathRefusalEvidence {
+                    inherent_ready_probes: ex.ingress.inherent_ready_probes,
+                    failed_op,
+                    outcome,
+                    poll_calls: ex.ingress.ingress_rx_counters.poll_calls,
+                    poll_hits: ex.ingress.ingress_rx_counters.poll_hits,
+                    expected_refusal_status_code: ex.ingress.expected_refusal_status_code,
+                    refused_status_code: ex.ingress.refused_status_code,
+                    requested_ingress_access_class,
+                }),
+                _ => None,
+            };
+            Ok(FaultCheckEvidence {
+                fault: FaultInjectionKind::TraitPathRefusal,
+                injected_events: 1,
+                observed_deliveries: ex.rx.unexpected_deliveries,
+                observed_egress_bytes: ex.rx.unexpected_egress_bytes,
+                observed_refusal_cause: refused_ok.then_some(RefusalCause::TraitPathRefused),
+                abort_scrub: None,
+                trait_path_refusal,
+                replay_window: None,
+                cancel_recovery: None,
+                detail: format!(
+                    "M08 trait refusal op={:?} outcome={:?} status={} expected={} poll_calls={} poll_hits={} classic_sends={}",
+                    ex.ingress.refused_op,
+                    ex.ingress.refused_outcome,
+                    ex.ingress.refused_status_code,
+                    ex.ingress.expected_refusal_status_code,
+                    ex.ingress.ingress_rx_counters.poll_calls,
+                    ex.ingress.ingress_rx_counters.poll_hits,
+                    ex.ingress.classic_send_calls
+                ),
+            })
+        }
+        other => Err(format!(
+            "unsupported fault {:?} for BlackChannelFourProcess topology",
+            other
+        )),
+    }
+}
+
 fn run_direct_abort_fault(
     bin: &Path,
     tmp: &PrivateTempDir,
     scenario: &ScenarioConfig,
     fault: &ScenarioFault,
+    any_worker_started: &mut bool,
 ) -> Result<FaultCheckEvidence, String> {
     let (root, sync_dir) = prepare_shm_subdir(tmp, "fault_abort")?;
     let f = |n: &str| sync_dir.join(n).display().to_string();
@@ -1211,7 +2307,7 @@ fn run_direct_abort_fault(
         status_prefix: fault.status_prefix.clone(),
         timeout_ms: DIRECT_WORKER_MS,
     };
-    let (rx, tx) = run_direct_pair(bin, &cancel, &rx_spec, &tx_spec)?;
+    let (rx, tx) = run_direct_pair(bin, &cancel, &rx_spec, &tx_spec, any_worker_started)?;
     let before = tx.counter_before.ok_or("missing counter_before")?;
     let after = tx.counter_after.ok_or("missing counter_after")?;
     let readback = decode_hex(tx.readback_hex.as_deref().ok_or("missing readback_hex")?)?;
@@ -1235,6 +2331,7 @@ fn run_direct_abort_fault(
         }),
         trait_path_refusal: None,
         replay_window: None,
+        cancel_recovery: None,
         detail: "1-slot SHM Tx::abort scrubbed in /dev/shm and advanced sender counter".to_owned(),
     })
 }
@@ -1244,6 +2341,7 @@ fn run_direct_bitflip_fault(
     tmp: &PrivateTempDir,
     scenario: &ScenarioConfig,
     fault: &ScenarioFault,
+    any_worker_started: &mut bool,
 ) -> Result<FaultCheckEvidence, String> {
     match scenario.wire {
         WireKind::Protobuf => {
@@ -1253,6 +2351,7 @@ fn run_direct_bitflip_fault(
                 scenario,
                 "fault_bitflip",
                 (SubcaseProtection::E2eProfile1, &fault.status_prefix, true),
+                any_worker_started,
             )?;
             if ex.tx.encoding != ex.encoding_id {
                 return Err(
@@ -1270,6 +2369,7 @@ fn run_direct_bitflip_fault(
                 abort_scrub: None,
                 trait_path_refusal: None,
                 replay_window: None,
+                cancel_recovery: None,
                 detail: format!(
                     "E2E Profile 1 1-bit flip receiver refusal={}",
                     ex.rx.refusal
@@ -1285,6 +2385,7 @@ fn run_direct_bitflip_fault(
                 &fault.status_prefix,
                 true,
                 false,
+                any_worker_started,
             )?;
             if ex.tx.encoding != ex.encoding_id {
                 return Err(
@@ -1302,6 +2403,7 @@ fn run_direct_bitflip_fault(
                 abort_scrub: None,
                 trait_path_refusal: None,
                 replay_window: None,
+                cancel_recovery: None,
                 detail: format!(
                     "Native multi-span covered bit-flip receiver refusal={}",
                     ex.rx.refusal
@@ -1316,6 +2418,7 @@ fn run_direct_native_extent_fault(
     tmp: &PrivateTempDir,
     scenario: &ScenarioConfig,
     fault: &ScenarioFault,
+    any_worker_started: &mut bool,
 ) -> Result<FaultCheckEvidence, String> {
     let ex = run_direct_native_plain_exchange(
         bin,
@@ -1325,6 +2428,7 @@ fn run_direct_native_extent_fault(
         &fault.status_prefix,
         true,
         false,
+        any_worker_started,
     )?;
     Ok(FaultCheckEvidence {
         fault: FaultInjectionKind::ExtentOrAbiMismatch,
@@ -1336,6 +2440,7 @@ fn run_direct_native_extent_fault(
         abort_scrub: None,
         trait_path_refusal: None,
         replay_window: None,
+        cancel_recovery: None,
         detail: format!("Native truncated extent receiver refusal={}", ex.rx.refusal),
     })
 }
@@ -1345,6 +2450,7 @@ fn run_direct_native_expired_ttl_fault(
     tmp: &PrivateTempDir,
     scenario: &ScenarioConfig,
     fault: &ScenarioFault,
+    any_worker_started: &mut bool,
 ) -> Result<FaultCheckEvidence, String> {
     if scenario.wire != WireKind::Native || fault.protection != ProtectionKind::Plain {
         return Err("expired_ttl fault requires native + plain route configuration".to_owned());
@@ -1357,6 +2463,7 @@ fn run_direct_native_expired_ttl_fault(
         &fault.status_prefix,
         false,
         true,
+        any_worker_started,
     )?;
     Ok(FaultCheckEvidence {
         fault: FaultInjectionKind::ExpiredTtl,
@@ -1368,6 +2475,7 @@ fn run_direct_native_expired_ttl_fault(
         abort_scrub: None,
         trait_path_refusal: None,
         replay_window: None,
+        cancel_recovery: None,
         detail: format!("Native expired TTL receiver refusal={}", ex.rx.refusal),
     })
 }
@@ -1377,6 +2485,7 @@ fn run_direct_native_replay_fault(
     tmp: &PrivateTempDir,
     scenario: &ScenarioConfig,
     fault: &ScenarioFault,
+    any_worker_started: &mut bool,
 ) -> Result<FaultCheckEvidence, String> {
     let ex = run_direct_native_e2e_exchange(
         bin,
@@ -1386,6 +2495,7 @@ fn run_direct_native_replay_fault(
         &fault.status_prefix,
         false,
         true,
+        any_worker_started,
     )?;
     if ex.tx.committed != 2 {
         return Err("native replay fault sender did not commit both seed and duplicate".to_owned());
@@ -1400,6 +2510,7 @@ fn run_direct_native_replay_fault(
         abort_scrub: None,
         trait_path_refusal: None,
         replay_window: ex.rx.replay_window,
+        cancel_recovery: None,
         detail: format!("Native duplicate replay receiver refusal={}", ex.rx.refusal),
     })
 }
@@ -1409,6 +2520,7 @@ fn run_direct_trait_refusal_fault(
     tmp: &PrivateTempDir,
     scenario: &ScenarioConfig,
     fault: &ScenarioFault,
+    any_worker_started: &mut bool,
 ) -> Result<FaultCheckEvidence, String> {
     let (root, sync_dir) = prepare_shm_subdir(tmp, "fault_trait_refusal")?;
     let f = |n: &str| sync_dir.join(n).display().to_string();
@@ -1422,12 +2534,12 @@ fn run_direct_trait_refusal_fault(
     );
     let cancel_str = cancel.display().to_string();
     let nonce = next_fresh_nonce();
-    let uuid = fresh_uuid_v7(nonce);
+    let uuid = fresh_uuid_v7(nonce)?;
     let service = format!("uprotocol/v0/tck/scenario/trait_refusal_{nonce:016x}");
     let topic = TopicFields::from_uri(&scenario.topic_uri()?);
 
-    let (enc, rx_mode, tx_mode) = match scenario.wire {
-        WireKind::Protobuf => (
+    let (enc, rx_mode, tx_mode) = match (scenario.wire, fault.protection) {
+        (WireKind::Protobuf, _) => (
             scenario
                 .route
                 .plain_encoding_id
@@ -1440,7 +2552,7 @@ fn run_direct_trait_refusal_fault(
                 uuid_lsb: uuid.lsb(),
             },
         ),
-        WireKind::Native => (
+        (WireKind::Native, ProtectionKind::Plain) => (
             scenario
                 .route
                 .plain_encoding_id
@@ -1452,6 +2564,25 @@ fn run_direct_trait_refusal_fault(
                 uuid_msb: uuid.msb(),
                 uuid_lsb: uuid.lsb(),
                 truncate_extent: false,
+            },
+        ),
+        (WireKind::Native, ProtectionKind::E2eProfile1) => (
+            scenario
+                .route
+                .protected_encoding_id
+                .unwrap_or(NATIVE_E2E_PROFILE1_ENCODING.0),
+            ReceiverMode::NativePlainTraitRefusal {
+                declared: topic.clone(),
+            },
+            SenderMode::NativeE2e {
+                uuid_msb: uuid.msb(),
+                uuid_lsb: uuid.lsb(),
+                mutate_padding_after_seal: false,
+                flip_covered_span: false,
+                replay_ack_file: None,
+                replay_sent2_file: None,
+                mutate_mid_copy_trigger_file: None,
+                mutate_mid_copy_done_file: None,
             },
         ),
     };
@@ -1487,15 +2618,18 @@ fn run_direct_trait_refusal_fault(
         status_prefix: fault.status_prefix.clone(),
         timeout_ms: DIRECT_WORKER_MS,
     };
-    let (rx, tx) = run_direct_pair(bin, &cancel, &rx_spec, &tx_spec)?;
+    let (rx, tx) = run_direct_pair(bin, &cancel, &rx_spec, &tx_spec, any_worker_started)?;
     if tx.committed != 1 {
         return Err("trait-refusal fault sender did not commit frame".to_owned());
     }
+    let requested_ingress_access_class =
+        requested_ingress_access_class_from_counters(&rx.rx_counters);
     let refused_ok = rx.delivered == 0
         && rx.refusal == "trait_path_refused"
         && rx.inherent_ready_probes >= 1
         && rx.refused_op == Some(TraitOp::Poll)
         && rx.refused_outcome == Some(TraitRefusalOutcome::PollReturnedError)
+        && requested_ingress_access_class == Some(LoanAccessClass::Held)
         && rx.rx_counters.poll_calls >= 1
         && rx.rx_counters.poll_hits == 0
         && rx.expected_refusal_status_code != 0
@@ -1510,6 +2644,7 @@ fn run_direct_trait_refusal_fault(
             poll_hits: rx.rx_counters.poll_hits,
             expected_refusal_status_code: rx.expected_refusal_status_code,
             refused_status_code: rx.refused_status_code,
+            requested_ingress_access_class,
         }),
         _ => None,
     };
@@ -1523,6 +2658,7 @@ fn run_direct_trait_refusal_fault(
         abort_scrub: None,
         trait_path_refusal,
         replay_window: None,
+        cancel_recovery: None,
         detail: format!(
             "refusal op={:?} outcome={:?} status={} expected={} poll_calls={} poll_hits={} inherent_ready_probes={}",
             rx.refused_op,
@@ -1541,6 +2677,7 @@ fn run_streamer_midcopy_mutation_fault(
     tmp: &PrivateTempDir,
     scenario: &ScenarioConfig,
     fault: &ScenarioFault,
+    any_worker_started: &mut bool,
 ) -> Result<FaultCheckEvidence, String> {
     let (_, sync_dir) = prepare_shm_subdir(tmp, "fault_midcopy_sync")?;
     let mutate_now_file = sync_dir.join("mutate.now").display().to_string();
@@ -1558,6 +2695,7 @@ fn run_streamer_midcopy_mutation_fault(
         },
         true,
         false,
+        any_worker_started,
     )?;
 
     let streamer_opaque_ok = ex.streamer.forwarded == 1
@@ -1586,6 +2724,7 @@ fn run_streamer_midcopy_mutation_fault(
         abort_scrub: None,
         trait_path_refusal: None,
         replay_window: None,
+        cancel_recovery: None,
         detail: format!(
             "MidCopySourceMutation streamer_forwarded={} hook_triggered={} copy_out={} in_sa={} in_held={} rx_held={} rx_refusal={}",
             ex.streamer.forwarded,
@@ -1606,6 +2745,7 @@ fn run_streamer_trait_refusal_fault(
     tmp: &PrivateTempDir,
     scenario: &ScenarioConfig,
     fault: &ScenarioFault,
+    any_worker_started: &mut bool,
 ) -> Result<FaultCheckEvidence, String> {
     let ex = run_streamer_native_e2e_exchange(
         bin,
@@ -1616,10 +2756,13 @@ fn run_streamer_trait_refusal_fault(
         StreamerMode::IngressTraitRefusal,
         false,
         true,
+        any_worker_started,
     )?;
     if ex.tx.committed != 1 {
         return Err("streamer trait-refusal sender did not commit frame".to_owned());
     }
+    let requested_ingress_access_class =
+        requested_ingress_access_class_from_counters(&ex.streamer.ingress_rx_counters);
     let refused_ok = ex.streamer.forwarded == 0
         && ex.streamer.egress_tx_counters.commit_calls == 0
         && ex.streamer.kernel_slots_clean
@@ -1629,12 +2772,7 @@ fn run_streamer_trait_refusal_fault(
         && ex.streamer.inherent_ready_probes >= 1
         && ex.streamer.refused_op == Some(TraitOp::Poll)
         && ex.streamer.refused_outcome == Some(TraitRefusalOutcome::PollReturnedError)
-        && ex
-            .streamer
-            .ingress_rx_counters
-            .prepare_rx_source_access_calls
-            >= 1
-        && ex.streamer.ingress_rx_counters.prepare_rx_held_calls == 0
+        && requested_ingress_access_class == Some(LoanAccessClass::SourceAccess)
         && ex.streamer.ingress_rx_counters.poll_calls >= 1
         && ex.streamer.ingress_rx_counters.poll_hits == 0
         && ex.streamer.expected_refusal_status_code != 0
@@ -1649,6 +2787,7 @@ fn run_streamer_trait_refusal_fault(
             poll_hits: ex.streamer.ingress_rx_counters.poll_hits,
             expected_refusal_status_code: ex.streamer.expected_refusal_status_code,
             refused_status_code: ex.streamer.refused_status_code,
+            requested_ingress_access_class,
         }),
         _ => None,
     };
@@ -1662,6 +2801,7 @@ fn run_streamer_trait_refusal_fault(
         abort_scrub: None,
         trait_path_refusal,
         replay_window: None,
+        cancel_recovery: None,
         detail: format!(
             "streamer refusal op={:?} outcome={:?} status={} expected={} poll_calls={} poll_hits={} egress_commits={}",
             ex.streamer.refused_op,
@@ -1704,9 +2844,11 @@ pub fn run_scenario_with_worker_bin(
             ),
         };
     }
-    let Ok(tmp) = PrivateTempDir::new(&scenario.name) else {
+    let Ok(tmp) = PrivateTempDir::new(spec.id) else {
         return empty_evidence();
     };
+
+    let mut any_worker_started = false;
 
     let subcases = scenario
         .subcases
@@ -1714,11 +2856,24 @@ pub fn run_scenario_with_worker_bin(
         .map(|s| {
             match scenario.topology {
                 TopologyKind::DirectTwoProcess => {
-                    run_direct_subcase(worker_bin, &tmp, spec, scenario, s)
+                    run_direct_subcase(worker_bin, &tmp, spec, scenario, s, &mut any_worker_started)
                 }
-                TopologyKind::SafetyStreamerThreeProcess => {
-                    run_streamer_subcase(worker_bin, &tmp, spec, scenario, s)
-                }
+                TopologyKind::SafetyStreamerThreeProcess => run_streamer_subcase(
+                    worker_bin,
+                    &tmp,
+                    spec,
+                    scenario,
+                    s,
+                    &mut any_worker_started,
+                ),
+                TopologyKind::BlackChannelFourProcess => run_black_channel_subcase(
+                    worker_bin,
+                    &tmp,
+                    spec,
+                    scenario,
+                    s,
+                    &mut any_worker_started,
+                ),
             }
             .unwrap_or_else(|_| failed_subcase(&s.id))
         })
@@ -1729,37 +2884,77 @@ pub fn run_scenario_with_worker_bin(
         .iter()
         .map(|f| match (scenario.topology, f.kind) {
             (TopologyKind::DirectTwoProcess, ScenarioFaultKind::ExtentOrAbiMismatch) => {
-                run_direct_native_extent_fault(worker_bin, &tmp, scenario, f)
-                    .unwrap_or_else(|e| failed_fault(FaultInjectionKind::ExtentOrAbiMismatch, e))
+                run_direct_native_extent_fault(
+                    worker_bin,
+                    &tmp,
+                    scenario,
+                    f,
+                    &mut any_worker_started,
+                )
+                .unwrap_or_else(|e| failed_fault(FaultInjectionKind::ExtentOrAbiMismatch, e))
             }
             (TopologyKind::DirectTwoProcess, ScenarioFaultKind::ExpiredTtl) => {
-                run_direct_native_expired_ttl_fault(worker_bin, &tmp, scenario, f)
-                    .unwrap_or_else(|e| failed_fault(FaultInjectionKind::ExpiredTtl, e))
+                run_direct_native_expired_ttl_fault(
+                    worker_bin,
+                    &tmp,
+                    scenario,
+                    f,
+                    &mut any_worker_started,
+                )
+                .unwrap_or_else(|e| failed_fault(FaultInjectionKind::ExpiredTtl, e))
             }
             (TopologyKind::DirectTwoProcess, ScenarioFaultKind::CodecAbortAfterReserve) => {
-                run_direct_abort_fault(worker_bin, &tmp, scenario, f)
+                run_direct_abort_fault(worker_bin, &tmp, scenario, f, &mut any_worker_started)
                     .unwrap_or_else(|e| failed_fault(FaultInjectionKind::CodecAbortAfterReserve, e))
             }
             (TopologyKind::DirectTwoProcess, ScenarioFaultKind::BitFlip) => {
-                run_direct_bitflip_fault(worker_bin, &tmp, scenario, f)
+                run_direct_bitflip_fault(worker_bin, &tmp, scenario, f, &mut any_worker_started)
                     .unwrap_or_else(|e| failed_fault(FaultInjectionKind::BitFlip, e))
             }
             (TopologyKind::DirectTwoProcess, ScenarioFaultKind::Replay) => {
-                run_direct_native_replay_fault(worker_bin, &tmp, scenario, f)
-                    .unwrap_or_else(|e| failed_fault(FaultInjectionKind::Replay, e))
+                run_direct_native_replay_fault(
+                    worker_bin,
+                    &tmp,
+                    scenario,
+                    f,
+                    &mut any_worker_started,
+                )
+                .unwrap_or_else(|e| failed_fault(FaultInjectionKind::Replay, e))
             }
             (TopologyKind::DirectTwoProcess, ScenarioFaultKind::TraitPathRefusal) => {
-                run_direct_trait_refusal_fault(worker_bin, &tmp, scenario, f)
-                    .unwrap_or_else(|e| failed_fault(FaultInjectionKind::TraitPathRefusal, e))
+                run_direct_trait_refusal_fault(
+                    worker_bin,
+                    &tmp,
+                    scenario,
+                    f,
+                    &mut any_worker_started,
+                )
+                .unwrap_or_else(|e| failed_fault(FaultInjectionKind::TraitPathRefusal, e))
             }
             (
                 TopologyKind::SafetyStreamerThreeProcess,
                 ScenarioFaultKind::MidCopySourceMutation,
-            ) => run_streamer_midcopy_mutation_fault(worker_bin, &tmp, scenario, f)
-                .unwrap_or_else(|e| failed_fault(FaultInjectionKind::MidCopySourceMutation, e)),
+            ) => run_streamer_midcopy_mutation_fault(
+                worker_bin,
+                &tmp,
+                scenario,
+                f,
+                &mut any_worker_started,
+            )
+            .unwrap_or_else(|e| failed_fault(FaultInjectionKind::MidCopySourceMutation, e)),
             (TopologyKind::SafetyStreamerThreeProcess, ScenarioFaultKind::TraitPathRefusal) => {
-                run_streamer_trait_refusal_fault(worker_bin, &tmp, scenario, f)
-                    .unwrap_or_else(|e| failed_fault(FaultInjectionKind::TraitPathRefusal, e))
+                run_streamer_trait_refusal_fault(
+                    worker_bin,
+                    &tmp,
+                    scenario,
+                    f,
+                    &mut any_worker_started,
+                )
+                .unwrap_or_else(|e| failed_fault(FaultInjectionKind::TraitPathRefusal, e))
+            }
+            (TopologyKind::BlackChannelFourProcess, _) => {
+                run_black_channel_fault(worker_bin, &tmp, scenario, f, &mut any_worker_started)
+                    .unwrap_or_else(|e| failed_fault(f.kind.to_catalog_fault(), e))
             }
             (_, other) => failed_fault(
                 other.to_catalog_fault(),
@@ -1771,10 +2966,16 @@ pub fn run_scenario_with_worker_bin(
         })
         .collect();
 
+    let executed_tools = if any_worker_started {
+        vec![VerificationTool::TwoProc]
+    } else {
+        Vec::new()
+    };
+
     ProbeOutcome::Executed(ProbeEvidence {
         subcases,
         planted_fault_checks,
-        executed_tools: vec![VerificationTool::TwoProc],
+        executed_tools,
     })
 }
 
@@ -1798,4 +2999,58 @@ pub fn run_scenario_file(path: &Path) -> Result<(ScenarioConfig, MatrixRowResult
         })?;
     let outcome = run_scenario(&spec, &scenario);
     Ok((scenario, evaluate_row(spec, outcome)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::model::{RowStatus, VerificationStatus};
+    use crate::scenario::builtin_scenario_for_row;
+
+    #[test]
+    fn unstartable_worker_binary_gets_zero_two_proc_credit_and_not_run_verification() {
+        let spec = matrix_catalog()
+            .into_iter()
+            .find(|r| r.id == "M03")
+            .expect("M03 spec");
+        let scenario = builtin_scenario_for_row("M03")
+            .expect("M03 scenario exists")
+            .expect("valid M03 scenario");
+
+        // 1. Nonexistent worker path must never claim VerificationTool::TwoProc credit.
+        let missing_outcome = run_scenario_with_worker_bin(
+            &spec,
+            &scenario,
+            Path::new("/nonexistent/up-tck-worker-missing"),
+        );
+        let missing_res = evaluate_row(spec.clone(), missing_outcome);
+        assert!(matches!(missing_res.status, RowStatus::Fail { .. }));
+        assert_eq!(missing_res.verification, VerificationStatus::NotRun);
+        assert!(missing_res.status.executed_tools().is_empty());
+
+        // 2. Existing executable file with a missing shebang interpreter fails `spawn`
+        //    with ENOENT/ENOEXEC and must also render 0/6 NOT_RUN, never 1/6 PARTIAL.
+        #[cfg(unix)]
+        {
+            let tmp = PrivateTempDir::new("unstartable-worker").expect("temp dir");
+            let bad_script = tmp.path().join("unstartable-worker");
+            fs::write(&bad_script, "#!/nonexistent/up-tck-missing-interpreter\n")
+                .expect("write bad script");
+            let mut perms = fs::metadata(&bad_script)
+                .expect("script metadata")
+                .permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&bad_script, perms).expect("chmod 755");
+
+            let bad_outcome = run_scenario_with_worker_bin(&spec, &scenario, &bad_script);
+            let bad_res = evaluate_row(spec, bad_outcome);
+            assert!(matches!(bad_res.status, RowStatus::Fail { .. }));
+            assert_eq!(bad_res.verification, VerificationStatus::NotRun);
+            assert!(bad_res.status.executed_tools().is_empty());
+        }
+    }
 }

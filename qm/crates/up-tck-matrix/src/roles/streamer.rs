@@ -240,6 +240,65 @@ fn validate_and_build_kernel(spec: &SafetyStreamerSpec, topic: &UUri) -> Result<
     Ok(UStreamerKernel::new(cfg))
 }
 
+fn classify_step_fault(fault: StepFault) -> (&'static str, TraitOp, TraitRefusalOutcome, i32) {
+    match fault {
+        StepFault::IngressPoll(code) => (
+            "ingress_poll",
+            TraitOp::Poll,
+            TraitRefusalOutcome::PollReturnedError,
+            code.raw_code(),
+        ),
+        StepFault::IngressInspect(code) => (
+            "ingress_inspect",
+            TraitOp::Meta,
+            TraitRefusalOutcome::PostPollError,
+            code.raw_code(),
+        ),
+        StepFault::IngressInspectAfterAdmission { status, .. } => (
+            "ingress_inspect_after_admission",
+            TraitOp::MetadataBytes,
+            TraitRefusalOutcome::PostPollError,
+            status.raw_code(),
+        ),
+        StepFault::IngressRead { status, .. } => (
+            "ingress_read",
+            TraitOp::CopyPayloadInto,
+            TraitRefusalOutcome::PostPollError,
+            status.raw_code(),
+        ),
+        StepFault::Kernel(_) => (
+            "kernel",
+            TraitOp::Meta,
+            TraitRefusalOutcome::PostPollError,
+            UStatusCode::INTERNAL.raw_code(),
+        ),
+        StepFault::RouteMismatch { .. } => (
+            "route_mismatch",
+            TraitOp::Meta,
+            TraitRefusalOutcome::PostPollError,
+            UStatusCode::PERMISSION_DENIED.raw_code(),
+        ),
+        StepFault::UnexpectedKernelState => (
+            "unexpected_kernel_state",
+            TraitOp::Meta,
+            TraitRefusalOutcome::PostPollError,
+            UStatusCode::INTERNAL.raw_code(),
+        ),
+        StepFault::EgressAbort { status, .. } => (
+            "egress_abort",
+            TraitOp::Abort,
+            TraitRefusalOutcome::PostPollError,
+            status.raw_code(),
+        ),
+        StepFault::ForeignToken { status, .. } => (
+            "foreign_token",
+            TraitOp::Release,
+            TraitRefusalOutcome::PostPollError,
+            status.raw_code(),
+        ),
+    }
+}
+
 fn kernel_slots_are_clean(kernel: &M06Kernel) -> bool {
     kernel.occupied(STREAMER_ROUTE_ID) == Ok(0)
         && kernel.awaiting_release(STREAMER_ROUTE_ID) == Ok(0)
@@ -673,26 +732,23 @@ pub(crate) fn run_safety_streamer(spec_json: &str) -> Result<(), String> {
                         Some(TraitRefusalOutcome::PollReturnedEmpty),
                         0_i32,
                     ),
-                    Err(DriverError::Step(StepFault::IngressPoll(code))) => {
-                        let tag = if code == expected_refusal {
-                            "trait_path_refused"
-                        } else {
-                            "trait_path_wrong_status"
+                    Err(DriverError::Step(fault)) => {
+                        let (label, op, outcome, status_raw) = classify_step_fault(fault);
+                        let tag = match fault {
+                            StepFault::IngressPoll(code) if code == expected_refusal => {
+                                "trait_path_refused".to_owned()
+                            }
+                            StepFault::IngressPoll(_) => "trait_path_wrong_status".to_owned(),
+                            _ => format!("trait_path_unexpected_{label}"),
                         };
-                        (
-                            0_u32,
-                            tag.to_owned(),
-                            Some(TraitOp::Poll),
-                            Some(TraitRefusalOutcome::PollReturnedError),
-                            code.raw_code(),
-                        )
+                        (0_u32, tag, Some(op), Some(outcome), status_raw)
                     }
-                    Err(other) => (
+                    Err(DriverError::IngressRelease { release, .. }) => (
                         0_u32,
-                        format!("trait_path_unexpected_{other}"),
-                        Some(TraitOp::Meta),
+                        format!("trait_path_unexpected_ingress_release_{}", release.status),
+                        Some(TraitOp::Release),
                         Some(TraitRefusalOutcome::PostPollError),
-                        UStatusCode::INTERNAL.raw_code(),
+                        release.status.raw_code(),
                     ),
                     Ok(_) => (
                         0_u32,

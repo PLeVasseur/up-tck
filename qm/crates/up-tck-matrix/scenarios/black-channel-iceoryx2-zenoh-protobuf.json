@@ -1,0 +1,72 @@
+{
+  "name": "black-channel-iceoryx2-zenoh-protobuf",
+  "row_id": "M08",
+  "topology": "black_channel_four_process",
+  "wire": "protobuf",
+  "ingress_transport": "iceoryx2",
+  "classic_transport": "zenoh",
+  "egress_transport": "iceoryx2",
+  "verify_outer_metadata_equality": true,
+  "route": {
+    "authority": "veh.tck",
+    "type_id": "0x10AB",
+    "instance_id": 1,
+    "major_version": 1,
+    "resource_id": "0x8001",
+    "ttl_ms": 5000,
+    "protected_encoding_id": "0xF102"
+  },
+  "subcases": [
+    {
+      "id": "black_channel_iceoryx2_zenoh_roundtrip",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-m08-black-channel",
+      "hop_ids": [
+        "iceoryx2_ingress_to_qm_streamer",
+        "qm_streamer_to_iceoryx2_egress"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "kind": "bit_flip",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-m08-bitflip"
+    },
+    {
+      "kind": "key_mutation",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-m08-keymut"
+    },
+    {
+      "kind": "unknown_metadata",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-m08-unknown-meta"
+    },
+    {
+      "kind": "withheld_release",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-m08-withheld"
+    },
+    {
+      "kind": "cancel_before_exposure",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-m08-cancel-pre"
+    },
+    {
+      "kind": "cancel_after_exposure",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-m08-cancel-post"
+    },
+    {
+      "kind": "forced_classic_fallback_on_loan",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-m08-native-fb"
+    },
+    {
+      "kind": "trait_path_refusal",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-m08-refusal"
+    }
+  ]
+}

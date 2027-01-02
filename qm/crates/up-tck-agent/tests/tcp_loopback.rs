@@ -378,7 +378,7 @@ fn binary_loopback_handshake_and_unwired_fail_closed_responses() {
     let mut child = Command::new(bin)
         .args([
             "--transport",
-            "zenoh",
+            "mqtt5",
             "--sdkname",
             "rust_1",
             "--manager",

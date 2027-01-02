@@ -69,7 +69,7 @@ fn parse_report<T: DeserializeOwned>(out: &Output) -> T {
 }
 
 #[test]
-fn live_matrix_adapter_passes_m01_m02_m03_m06_and_leaves_12_not_run() {
+fn live_matrix_adapter_passes_m01_m02_m03_m06_m08_and_leaves_11_not_run() {
     assert!(!matrix_bin().is_empty());
     let board = CapabilityBoard::evaluate(&LiveMatrixAdapter);
 
@@ -109,7 +109,7 @@ fn live_matrix_adapter_passes_m01_m02_m03_m06_and_leaves_12_not_run() {
                             total_rx_copy_out_calls: 0,
                             held_pointer_identities_verified: 1,
                             total_observed_deliveries: 1,
-                            verified_fault_hooks: 2,
+                            verified_fault_hooks: 3,
                             ..
                         }
                     ),
@@ -163,6 +163,28 @@ fn live_matrix_adapter_passes_m01_m02_m03_m06_and_leaves_12_not_run() {
                 assert_eq!(row.verification, VerificationStatus::Partial);
                 assert_eq!(row.status.executed_tools(), &[VerificationTool::TwoProc]);
             }
+            "M08" => {
+                assert!(
+                    matches!(
+                        row.status,
+                        RowStatus::Pass {
+                            verified_subcases: 1,
+                            max_hot_alloc_calls: 0,
+                            total_tx_slot_writes: 2,
+                            total_rx_payload_borrows: 1,
+                            total_rx_copy_out_calls: 1,
+                            held_pointer_identities_verified: 1,
+                            total_observed_deliveries: 1,
+                            verified_fault_hooks: 8,
+                            ..
+                        }
+                    ),
+                    "unexpected M08 status: {:?}",
+                    row.status
+                );
+                assert_eq!(row.verification, VerificationStatus::Partial);
+                assert_eq!(row.status.executed_tools(), &[VerificationTool::TwoProc]);
+            }
             _ => {
                 assert!(matches!(row.status, RowStatus::NotRun { .. }));
                 assert_eq!(row.verification, VerificationStatus::NotRun);
@@ -183,14 +205,13 @@ fn live_matrix_adapter_passes_m01_m02_m03_m06_and_leaves_12_not_run() {
             s.capabilities.not_run,
             s.capabilities.not_implemented,
         ),
-        (16, 4, 0, 12, 4, 5, 2, 3)
+        (16, 5, 0, 11, 5, 7, 0, 3)
     );
     for cap in &board.capabilities {
         match cap.id {
-            "C01" | "C02" | "C03" | "C09" | "C10" => {
+            "C01" | "C02" | "C03" | "C04" | "C05" | "C09" | "C10" => {
                 assert_eq!(cap.status, CapabilityConformanceStatus::Pass);
             }
-            "C04" | "C05" => assert_eq!(cap.status, CapabilityConformanceStatus::NotRun),
             "C06" | "C07" | "C08" => {
                 assert_eq!(cap.status, CapabilityConformanceStatus::NotImplemented)
             }
@@ -218,15 +239,16 @@ fn cli_live_board_json_is_byte_identical_across_consecutive_runs() {
     let r1 = run();
     assert_eq!(r1, run());
     let doc: Value = serde_json::from_str(&r1).expect("valid JSON");
-    assert_eq!(doc["summary"]["compatibility"]["pass"], 4);
+    assert_eq!(doc["summary"]["compatibility"]["pass"], 5);
     assert_eq!(doc["summary"]["compatibility"]["fail"], 0);
-    assert_eq!(doc["summary"]["compatibility"]["not_run"], 12);
-    assert_eq!(doc["summary"]["capability_conformance"]["pass"], 5);
+    assert_eq!(doc["summary"]["compatibility"]["not_run"], 11);
+    assert_eq!(doc["summary"]["capability_conformance"]["pass"], 7);
+    assert_eq!(doc["summary"]["capability_conformance"]["not_run"], 0);
     assert_eq!(
         doc["summary"]["capability_conformance"]["not_implemented"],
         3
     );
-    assert_eq!(doc["summary"]["verification"]["partial"], 4);
+    assert_eq!(doc["summary"]["verification"]["partial"], 5);
 }
 
 #[test]
@@ -608,7 +630,7 @@ fn direct_two_process_verifies_zero_hot_allocs_ptr_identity_retag_bitflip_offtop
 }
 
 #[test]
-fn cli_scenario_flag_passes_m01_m02_and_m06_and_rejects_oversize_prefix_before_spawn() {
+fn cli_scenario_flag_passes_m01_m02_m06_and_m08_and_rejects_oversize_prefix_before_spawn() {
     for (file, row_id, topology, wire) in [
         (
             "direct-iceoryx2-native-plain.json",
@@ -627,6 +649,12 @@ fn cli_scenario_flag_passes_m01_m02_and_m06_and_rejects_oversize_prefix_before_s
             "M06",
             "safety_streamer_three_process",
             "native",
+        ),
+        (
+            "black-channel-iceoryx2-zenoh-protobuf.json",
+            "M08",
+            "black_channel_four_process",
+            "protobuf",
         ),
     ] {
         let path = scenarios_dir().join(file);

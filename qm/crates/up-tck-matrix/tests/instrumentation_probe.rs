@@ -6,7 +6,9 @@
 
 use std::hint::black_box;
 
-use up_core::frame::{AdmissionPath, RouteDirection, RouteSetup, RouteSpec, TransportOrigin};
+use up_core::frame::{
+    AdmissionPath, LoanAccessClass, RouteDirection, RouteSetup, RouteSpec, TransportOrigin,
+};
 use up_core::loopback::Loopback;
 use up_core::{
     AuthorityName, EncodingId, EntityId, Rx, TopicAddress, Tx, UMessage, UStatusCode, UUID, UUri,
@@ -137,6 +139,7 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                     tx_reserve_calls: tx_counts.reserve_calls,
                     tx_slot_mut_calls: tx_counts.slot_mut_calls,
                     tx_commit_calls: commit_calls,
+                    tx_abort_calls: tx_counts.abort_calls,
                     rx_prepare_calls: rx_counts.prepare_rx_calls,
                     rx_poll_hits: rx_counts.poll_hits,
                     rx_payload_borrow_calls: rx_counts.payload_borrow_calls,
@@ -178,6 +181,7 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                     }),
                     trait_path_refusal: None,
                     replay_window: None,
+                    cancel_recovery: None,
                     detail: "abort scrubbed".to_owned(),
                 },
                 FaultCheckEvidence {
@@ -189,6 +193,7 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                     abort_scrub: None,
                     trait_path_refusal: None,
                     replay_window: None,
+                    cancel_recovery: None,
                     detail: "bitflip refused".to_owned(),
                 },
                 FaultCheckEvidence {
@@ -206,8 +211,10 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                         poll_hits: 0,
                         expected_refusal_status_code: UStatusCode::UNAVAILABLE.raw_code(),
                         refused_status_code: UStatusCode::UNAVAILABLE.raw_code(),
+                        requested_ingress_access_class: Some(LoanAccessClass::Held),
                     }),
                     replay_window: None,
+                    cancel_recovery: None,
                     detail: "trait refused".to_owned(),
                 },
             ],

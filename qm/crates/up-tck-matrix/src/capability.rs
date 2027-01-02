@@ -12,8 +12,15 @@ use up_rust::{
     AttributesCodec, TransportHandle, TransportIdentity, UAttributes as QmUAttributes, UStatus,
     UTransport, WireDecoder, WireEncoder,
 };
+use up_streamer::{
+    ClassicInboxListener, ClassicToShmBinding, ClassicToShmDriver, ClassicToShmError,
+    ClassicToShmListener, ClassicToShmStep, CoreAttributesCodec, ForwardOneFuture,
+    ShmToClassicBinding, ShmToClassicDriver, ShmToClassicError, ShmToClassicStep, StreamerConfig,
+    StreamerEngine,
+};
 use up_streamer_core::{
-    ForwardDriver, ForwardStep, ForwardingBinding, UStreamerKernel, ValidatedStreamerConfig,
+    ForwardDriver, ForwardStep, ForwardingBinding, StepFault, UStreamerKernel,
+    ValidatedStreamerConfig,
 };
 use up_transport_iceoryx2::{Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber};
 use up_transport_zenoh::ZenohTransport;
@@ -83,6 +90,38 @@ const _: fn() = || {
         driver.forward_one(binding, mark, None)
     }
 
+    fn assert_qm_shm_to_classic<'a, I: Rx, E: UTransport + ?Sized, C: AttributesCodec + ?Sized>(
+        driver: &'a mut ShmToClassicDriver<'a, E, C, 1, 4, 2, 0, 1>,
+        ingress: &mut I,
+        binding: &ShmToClassicBinding,
+    ) -> ForwardOneFuture<'a, E, 1, 4, 2, 0, 1> {
+        let mark = ingress.drain_mark();
+        driver.forward_one(ingress, binding, mark, None)
+    }
+    fn assert_qm_classic_to_shm<E: Tx, C: AttributesCodec + ?Sized>(
+        kernel: &mut UStreamerKernel<1, 4, 2, 0, 1>,
+        egress: &mut E,
+        codec: &C,
+        binding: ClassicToShmBinding,
+        inbox: &ClassicInboxListener,
+    ) -> Result<up_streamer::ClassicToShmSummary, up_streamer::ClassicToShmDrainError> {
+        let mut driver = ClassicToShmDriver::new(kernel, egress);
+        driver.drain_inbox(binding, codec, inbox, 1, None)
+    }
+    fn assert_step_fault_exhaustive(fault: StepFault) -> &'static str {
+        match fault {
+            StepFault::IngressPoll(_) => "ingress_poll",
+            StepFault::IngressInspect(_) => "ingress_inspect",
+            StepFault::IngressInspectAfterAdmission { .. } => "ingress_inspect_after_admission",
+            StepFault::IngressRead { .. } => "ingress_read",
+            StepFault::Kernel(_) => "kernel",
+            StepFault::RouteMismatch { .. } => "route_mismatch",
+            StepFault::UnexpectedKernelState => "unexpected_kernel_state",
+            StepFault::EgressAbort { .. } => "egress_abort",
+            StepFault::ForeignToken { .. } => "foreign_token",
+        }
+    }
+
     type ShippingPub = Iceoryx2ShmPublisher<4, 128, 0, 0, CoreProtobufAttributesCodec<0, 0>>;
     type ShippingSub = Iceoryx2ShmSubscriber<4, 128, 0, 0, CoreProtobufAttributesCodec<0, 0>>;
 
@@ -103,6 +142,26 @@ const _: fn() = || {
         &mut Loopback<2, 64, 0, 0>,
         ForwardingBinding,
     ) -> Result<ForwardStep, up_streamer_core::DriverError> = assert_forward_driver_accepts;
+    let _ = ShmToClassicDriver::<dyn UTransport, dyn AttributesCodec, 1, 4, 2, 0, 1>::new;
+    let _ = assert_qm_shm_to_classic::<ShippingSub, dyn UTransport, dyn AttributesCodec>;
+    let _ = assert_qm_shm_to_classic::<ShippingSub, ZenohTransport, QmProtobufAttributesCodec>;
+    let _ = assert_qm_classic_to_shm::<ShippingPub, dyn AttributesCodec>;
+    let _ = assert_qm_classic_to_shm::<ShippingPub, QmProtobufAttributesCodec>;
+    assert_qm_attributes_codec::<CoreAttributesCodec<CoreProtobufAttributesCodec<0, 0>, 0, 0>>();
+    let _ = StreamerEngine::new;
+    let _ = StreamerConfig {
+        source: up_core::UUri::any(),
+        allowed_encoding: 2,
+        max_payload: 64,
+    };
+    let _ = std::marker::PhantomData::<(
+        ShmToClassicStep,
+        ShmToClassicError,
+        ClassicToShmStep,
+        ClassicToShmError,
+        ClassicToShmListener<Loopback<2, 64, 0, 0>, QmProtobufAttributesCodec, 1, 1, 0, 0, 1>,
+    )>;
+    let _ = assert_step_fault_exhaustive;
     let _ = ValidatedStreamerConfig::<1, 4, 2, 0, 1>::new;
     let _ = assert_native_wire_spine;
 
@@ -164,9 +223,9 @@ pub fn evaluate_capability_conformance(
 ) -> Vec<CapabilityConformanceRow> {
     let (tx_rx_status, tx_rx_detail) = status_from_matrix_rows(
         matrix_rows,
-        &["M01", "M02", "M03", "M06"],
-        "compile-time trait spine verified and exercised live in M01, M02, M03, and M06 via generic Tx/Rx",
-        "compile-time trait spine verified; live M01/M02/M03/M06 scenarios not all run",
+        &["M01", "M02", "M03", "M06", "M08"],
+        "compile-time trait spine verified and exercised live in M01, M02, M03, M06, and M08 via generic Tx/Rx",
+        "compile-time trait spine verified; live M01/M02/M03/M06/M08 scenarios not all run",
     );
     let (core_codec_status, core_codec_detail) = status_from_matrix_rows(
         matrix_rows,
@@ -176,21 +235,21 @@ pub fn evaluate_capability_conformance(
     );
     let (envelope_status, envelope_detail) = status_from_matrix_rows(
         matrix_rows,
-        &["M02", "M03", "M06"],
-        "compile-time trait spine verified and exercised live in M02, M03, and M06 E2E Profile 1",
-        "compile-time trait spine verified; live M02/M03/M06 E2E scenarios not all run",
+        &["M02", "M03", "M06", "M08"],
+        "compile-time trait spine verified and exercised live in M02, M03, M06, and M08 E2E Profile 1",
+        "compile-time trait spine verified; live M02/M03/M06/M08 E2E scenarios not all run",
     );
     let (classic_status, classic_detail) = status_from_matrix_rows(
         matrix_rows,
         &["M08"],
-        "compile-time trait spine verified and exercised live in M08 via UTransport",
-        "compile-time trait spine verified; live M08 QM streamer driver not wired yet",
+        "compile-time trait spine verified and exercised live in M08 via Arc<dyn UTransport> on Zenoh",
+        "compile-time trait spine verified; live M08 QM streamer scenario not run",
     );
     let (qm_codec_status, qm_codec_detail) = status_from_matrix_rows(
         matrix_rows,
         &["M08"],
         "compile-time trait spine verified and exercised live in M08 via AttributesCodec",
-        "compile-time trait spine verified; live M08 QM streamer driver not wired yet",
+        "compile-time trait spine verified; live M08 QM streamer scenario not run",
     );
     let (native_wire_status, native_wire_detail) = status_from_matrix_rows(
         matrix_rows,
