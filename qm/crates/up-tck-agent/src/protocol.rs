@@ -453,7 +453,15 @@ impl<B: TransportBackend> AgentSession<B> {
         }
         // Align with both upstream Behave feature payloads (`data.payload`)
         // and Python TestManager helper payloads (top-level `payload`).
-        let effective_payload = top_level_payload.or_else(|| map.get("payload"));
+        let effective_payload = match resolve_aliased_field(
+            top_level_payload,
+            map.get("payload"),
+            "payload",
+            "data.payload",
+        ) {
+            Ok(payload) => payload,
+            Err(status) => return status,
+        };
         self.backend.send(value, effective_payload)
     }
 
@@ -490,6 +498,30 @@ impl<B: TransportBackend> AgentSession<B> {
             );
         };
         self.backend.unregister_listener(value)
+    }
+}
+
+/// Resolves two JSON alias spellings of a single logical field under the strict
+/// uniform alias rule:
+/// - JSON `null` is treated as absent (never shadows a non-null alias).
+/// - Two simultaneous non-null spellings fail closed with `INVALID_ARGUMENT`.
+/// - A single non-null spelling returns `Ok(Some(value))`.
+/// - Both absent or `null` returns `Ok(None)`.
+pub(crate) fn resolve_aliased_field<'a>(
+    primary: Option<&'a JsonValue>,
+    secondary: Option<&'a JsonValue>,
+    primary_name: &str,
+    secondary_name: &str,
+) -> Result<Option<&'a JsonValue>, Status> {
+    let first = primary.filter(|v| !v.is_null());
+    let second = secondary.filter(|v| !v.is_null());
+    match (first, second) {
+        (Some(_), Some(_)) => Err(Status::error(
+            UCode::InvalidArgument,
+            format!("specify either '{primary_name}' or '{secondary_name}', not both"),
+        )),
+        (Some(v), None) | (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
     }
 }
 
@@ -575,5 +607,153 @@ mod tests {
             .and_then(JsonValue::as_i64);
         assert_eq!(code, Some(UCode::Unimplemented.number()));
         assert_ne!(code, Some(UCode::Ok.number()));
+    }
+
+    #[derive(Debug, Default)]
+    struct CapturingBackend {
+        sent_payloads: Vec<Option<JsonValue>>,
+    }
+
+    impl TransportBackend for CapturingBackend {
+        fn transport_kind(&self) -> TransportKind {
+            TransportKind::Zenoh
+        }
+
+        fn initialize_transport(&mut self, _data: &JsonValue) -> Status {
+            Status::ok()
+        }
+
+        fn send(&mut self, _data: &JsonValue, payload: Option<&JsonValue>) -> Status {
+            self.sent_payloads.push(payload.cloned());
+            Status::ok()
+        }
+
+        fn register_listener(&mut self, _data: &JsonValue) -> Result<ListenerHandle, Status> {
+            Ok(ListenerHandle(1))
+        }
+
+        fn unregister_listener(&mut self, _data: &JsonValue) -> Status {
+            Status::ok()
+        }
+    }
+
+    #[test]
+    fn resolve_aliased_field_treats_null_as_absent_and_rejects_dual_non_null() {
+        let null = JsonValue::Null;
+        let a = JsonValue::from("a");
+        let b = JsonValue::from("b");
+
+        assert_eq!(resolve_aliased_field(None, None, "p", "s"), Ok(None));
+        assert_eq!(resolve_aliased_field(Some(&null), None, "p", "s"), Ok(None));
+        assert_eq!(resolve_aliased_field(None, Some(&null), "p", "s"), Ok(None));
+        assert_eq!(
+            resolve_aliased_field(Some(&null), Some(&null), "p", "s"),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_aliased_field(Some(&a), None, "p", "s"),
+            Ok(Some(&a))
+        );
+        assert_eq!(
+            resolve_aliased_field(Some(&a), Some(&null), "p", "s"),
+            Ok(Some(&a))
+        );
+        assert_eq!(
+            resolve_aliased_field(None, Some(&b), "p", "s"),
+            Ok(Some(&b))
+        );
+        assert_eq!(
+            resolve_aliased_field(Some(&null), Some(&b), "p", "s"),
+            Ok(Some(&b))
+        );
+
+        let err = resolve_aliased_field(Some(&a), Some(&b), "p", "s")
+            .expect_err("two non-null spellings must fail closed");
+        assert_eq!(err.code, UCode::InvalidArgument);
+        let err_same = resolve_aliased_field(Some(&a), Some(&a), "p", "s")
+            .expect_err("two identical non-null spellings must fail closed");
+        assert_eq!(err_same.code, UCode::InvalidArgument);
+    }
+
+    #[test]
+    fn handle_send_enforces_strict_top_and_nested_payload_alias_rules() {
+        let mut session = AgentSession::new("rust_alias", CapturingBackend::default());
+        let init = parse_json(
+            r#"{"action":"initialize_transport","data":"up://tck.alias/2/1/1/0","test_id":"i"}"#,
+        )
+        .expect("init json");
+        assert_eq!(
+            session
+                .handle_message(&init)
+                .get("data")
+                .and_then(|d| d.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(UCode::Ok.number())
+        );
+
+        // Top-level null must not shadow nested data.payload.
+        let null_top = parse_json(
+            r#"{"action":"send","payload":null,"data":{"attributes":{"type":1},"payload":"HEX:0001ff"},"test_id":"t1"}"#,
+        )
+        .expect("null_top json");
+        assert_eq!(
+            session
+                .handle_message(&null_top)
+                .get("data")
+                .and_then(|d| d.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(UCode::Ok.number())
+        );
+
+        // Nested null must not conflict with concrete top-level payload.
+        let null_nested = parse_json(
+            r#"{"action":"send","payload":"HEX:0900","data":{"attributes":{"type":1},"payload":null},"test_id":"t2"}"#,
+        )
+        .expect("null_nested json");
+        assert_eq!(
+            session
+                .handle_message(&null_nested)
+                .get("data")
+                .and_then(|d| d.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(UCode::Ok.number())
+        );
+
+        // Both null yields None.
+        let both_null = parse_json(
+            r#"{"action":"send","payload":null,"data":{"attributes":{"type":1},"payload":null},"test_id":"t3"}"#,
+        )
+        .expect("both_null json");
+        assert_eq!(
+            session
+                .handle_message(&both_null)
+                .get("data")
+                .and_then(|d| d.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(UCode::Ok.number())
+        );
+
+        // Two non-null spellings must fail closed with INVALID_ARGUMENT before backend.send.
+        let both_concrete = parse_json(
+            r#"{"action":"send","payload":"HEX:0900","data":{"attributes":{"type":1},"payload":"HEX:0001ff"},"test_id":"t4"}"#,
+        )
+        .expect("both_concrete json");
+        assert_eq!(
+            session
+                .handle_message(&both_concrete)
+                .get("data")
+                .and_then(|d| d.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(UCode::InvalidArgument.number())
+        );
+
+        assert_eq!(
+            session.backend().sent_payloads,
+            vec![
+                Some(JsonValue::from("HEX:0001ff")),
+                Some(JsonValue::from("HEX:0900")),
+                None,
+            ]
+        );
     }
 }

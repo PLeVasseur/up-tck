@@ -1120,3 +1120,878 @@ fn independent_zenoh_backends_mint_distinct_message_ids_when_omitted() {
     }
     assert_eq!(seen_ids.len(), 16);
 }
+
+#[test]
+fn send_encoding_and_payload_aliases_deliver_or_reject_fail_closed() {
+    let mut rx = AgentSession::new("rust_rx_send_alias", ZenohBackend::new());
+    let mut tx = AgentSession::new("rust_tx_send_alias", ZenohBackend::new());
+
+    let init_rx = rx.handle_message(&json!({
+        "action": "initialize_transport",
+        "data": {
+            "authority_name": "tck.salias.rx",
+            "listen_endpoints": ["tcp/127.0.0.1:0"]
+        },
+        "test_id": "sa-rx-init"
+    }));
+    assert_eq!(resp_code(&init_rx), UCode::Ok.number(), "{init_rx}");
+    let locator = rx.backend().listening_locators().expect("locators")[0].clone();
+
+    let init_tx = tx.handle_message(&json!({
+        "action": "initialize_transport",
+        "data": {
+            "authority_name": "tck.salias.tx",
+            "connect_endpoints": [locator]
+        },
+        "test_id": "sa-tx-init"
+    }));
+    assert_eq!(resp_code(&init_tx), UCode::Ok.number(), "{init_tx}");
+
+    let topic = "//tck.salias.tx/2/1/1/8001";
+    let reg = rx.handle_message(&json!({
+        "action": "registerlistener",
+        "data": {"source": topic},
+        "test_id": "sa-reg"
+    }));
+    assert_eq!(resp_code(&reg), UCode::Ok.number(), "{reg}");
+
+    let topic_uri = UUri::parse(topic.as_bytes()).expect("topic uri");
+    assert!(
+        tx.backend()
+            .wait_for_matching_subscriber(
+                UMessageType::Publish,
+                &topic_uri,
+                None,
+                Duration::from_secs(5),
+            )
+            .expect("wait match")
+    );
+
+    // 1. `"encoding": null` + `"payload_format": "UPAYLOAD_FORMAT_PROTOBUF"` -> delivers 2 (NOT 6).
+    let st_null_enc_pb = tx.handle_message(&json!({
+        "action": "send",
+        "data": {
+            "attributes": {
+                "type": 1,
+                "source": topic,
+                "encoding": null,
+                "payload_format": "UPAYLOAD_FORMAT_PROTOBUF"
+            },
+            "payload": "HEX:0001ff"
+        },
+        "test_id": "sa-null-enc-pb"
+    }));
+    assert_eq!(
+        resp_code(&st_null_enc_pb),
+        UCode::Ok.number(),
+        "{st_null_enc_pb}"
+    );
+    let got_pb = rx
+        .backend()
+        .recv_message_timeout(Duration::from_secs(3))
+        .expect("receive protobuf message behind null encoding");
+    assert_eq!(got_pb.attributes.encoding(), Some(EncodingId(2)));
+    assert_eq!(got_pb.onreceive_data["attributes"]["encoding"], json!(2));
+    assert_eq!(
+        got_pb.payload.as_deref(),
+        Some([0x00, 0x01, 0xff].as_slice())
+    );
+
+    // 2. Top-level `"payload": null` + nested `data.payload: "HEX:0001ff"` -> delivers exact bytes.
+    let st_null_top = tx.handle_message(&json!({
+        "action": "send",
+        "payload": null,
+        "data": {
+            "attributes": {
+                "type": 1,
+                "source": topic
+            },
+            "payload": "HEX:0001ff"
+        },
+        "test_id": "sa-null-top"
+    }));
+    assert_eq!(resp_code(&st_null_top), UCode::Ok.number(), "{st_null_top}");
+    let got_nested = rx
+        .backend()
+        .recv_message_timeout(Duration::from_secs(3))
+        .expect("receive nested payload behind null top-level payload");
+    assert_eq!(got_nested.attributes.encoding(), Some(EncodingId(6)));
+    assert_eq!(
+        got_nested.payload.as_deref(),
+        Some([0x00, 0x01, 0xff].as_slice())
+    );
+    assert_eq!(got_nested.onreceive_data["payload"], json!("HEX:0001ff"));
+
+    // 3. Combined `"encoding": null` + `"payload_format"` + `"payload": null` + nested `data.payload`.
+    let st_combined = tx.handle_message(&json!({
+        "action": "send",
+        "payload": null,
+        "data": {
+            "attributes": {
+                "type": 1,
+                "source": topic,
+                "encoding": null,
+                "payload_format": "UPAYLOAD_FORMAT_PROTOBUF"
+            },
+            "payload": "HEX:0001ff"
+        },
+        "test_id": "sa-combined"
+    }));
+    assert_eq!(resp_code(&st_combined), UCode::Ok.number(), "{st_combined}");
+    let got_combined = rx
+        .backend()
+        .recv_message_timeout(Duration::from_secs(3))
+        .expect("receive combined null-shadowed payload and format");
+    assert_eq!(got_combined.attributes.encoding(), Some(EncodingId(2)));
+    assert_eq!(
+        got_combined.payload.as_deref(),
+        Some([0x00, 0x01, 0xff].as_slice())
+    );
+
+    // 4. Single explicit non-null `"encoding": 0` and top-level `"payload": "HEX:0900"` (with null aliases).
+    let st_explicit = tx.handle_message(&json!({
+        "action": "send",
+        "payload": "HEX:0900",
+        "data": {
+            "attributes": {
+                "type": 1,
+                "source": topic,
+                "encoding": 0,
+                "payload_format": null
+            },
+            "payload": null
+        },
+        "test_id": "sa-explicit"
+    }));
+    assert_eq!(resp_code(&st_explicit), UCode::Ok.number(), "{st_explicit}");
+    let got_explicit = rx
+        .backend()
+        .recv_message_timeout(Duration::from_secs(3))
+        .expect("receive explicit encoding 0 and top-level payload");
+    assert_eq!(got_explicit.attributes.encoding(), Some(EncodingId(0)));
+    assert_eq!(
+        got_explicit.payload.as_deref(),
+        Some([0x09, 0x00].as_slice())
+    );
+
+    // 5. All invalid/conflicting send alias combinations MUST return INVALID_ARGUMENT with 0 deliveries.
+    let invalid_cases = [
+        (
+            "null-enc-unknown-format",
+            json!({
+                "action": "send",
+                "data": {
+                    "attributes": {
+                        "type": 1,
+                        "source": topic,
+                        "encoding": null,
+                        "payload_format": "UNKNOWN_FORMAT"
+                    },
+                    "payload": "HEX:0001ff"
+                },
+                "test_id": "sa-bad-1"
+            }),
+        ),
+        (
+            "concrete-enc-unknown-format",
+            json!({
+                "action": "send",
+                "data": {
+                    "attributes": {
+                        "type": 1,
+                        "source": topic,
+                        "encoding": 0,
+                        "payload_format": "UNKNOWN_FORMAT"
+                    },
+                    "payload": "HEX:0001ff"
+                },
+                "test_id": "sa-bad-2"
+            }),
+        ),
+        (
+            "concrete-enc-and-concrete-format",
+            json!({
+                "action": "send",
+                "data": {
+                    "attributes": {
+                        "type": 1,
+                        "source": topic,
+                        "encoding": 0,
+                        "payload_format": "UPAYLOAD_FORMAT_PROTOBUF"
+                    },
+                    "payload": "HEX:0001ff"
+                },
+                "test_id": "sa-bad-3"
+            }),
+        ),
+        (
+            "concrete-enc-and-matching-format",
+            json!({
+                "action": "send",
+                "data": {
+                    "attributes": {
+                        "type": 1,
+                        "source": topic,
+                        "encoding": 2,
+                        "payload_format": "UPAYLOAD_FORMAT_PROTOBUF"
+                    },
+                    "payload": "HEX:0001ff"
+                },
+                "test_id": "sa-bad-4"
+            }),
+        ),
+        (
+            "null-top-malformed-nested-payload",
+            json!({
+                "action": "send",
+                "payload": null,
+                "data": {
+                    "attributes": {
+                        "type": 1,
+                        "source": topic
+                    },
+                    "payload": true
+                },
+                "test_id": "sa-bad-5"
+            }),
+        ),
+        (
+            "malformed-top-null-nested-payload",
+            json!({
+                "action": "send",
+                "payload": false,
+                "data": {
+                    "attributes": {
+                        "type": 1,
+                        "source": topic
+                    },
+                    "payload": null
+                },
+                "test_id": "sa-bad-6"
+            }),
+        ),
+        (
+            "two-non-null-payloads-differing",
+            json!({
+                "action": "send",
+                "payload": "HEX:0900",
+                "data": {
+                    "attributes": {
+                        "type": 1,
+                        "source": topic
+                    },
+                    "payload": "HEX:0001ff"
+                },
+                "test_id": "sa-bad-7"
+            }),
+        ),
+        (
+            "two-non-null-payloads-identical",
+            json!({
+                "action": "send",
+                "payload": "HEX:0900",
+                "data": {
+                    "attributes": {
+                        "type": 1,
+                        "source": topic
+                    },
+                    "payload": "HEX:0900"
+                },
+                "test_id": "sa-bad-8"
+            }),
+        ),
+    ];
+
+    for (label, req) in invalid_cases {
+        let resp = tx.handle_message(&req);
+        assert_eq!(
+            resp_code(&resp),
+            UCode::InvalidArgument.number(),
+            "{label} must fail closed with INVALID_ARGUMENT: {resp}"
+        );
+    }
+
+    assert!(
+        rx.backend()
+            .recv_message_timeout(Duration::from_millis(300))
+            .is_none(),
+        "rejected send alias cases must produce zero deliveries"
+    );
+}
+
+#[test]
+fn listener_source_and_sink_aliases_route_notifications_and_enforce_filter_validation() {
+    let mut rx = AgentSession::new("rust_rx_lalias", ZenohBackend::new());
+    let mut tx = AgentSession::new("rust_tx_lalias", ZenohBackend::new());
+
+    let init_rx = rx.handle_message(&json!({
+        "action": "initialize_transport",
+        "data": {
+            "authority_name": "tck.lalias.rx",
+            "listen_endpoints": ["tcp/127.0.0.1:0"]
+        },
+        "test_id": "la-rx-init"
+    }));
+    assert_eq!(resp_code(&init_rx), UCode::Ok.number(), "{init_rx}");
+    let locator = rx.backend().listening_locators().expect("locators")[0].clone();
+
+    let init_tx = tx.handle_message(&json!({
+        "action": "initialize_transport",
+        "data": {
+            "authority_name": "tck.lalias.tx",
+            "connect_endpoints": [locator]
+        },
+        "test_id": "la-tx-init"
+    }));
+    assert_eq!(resp_code(&init_tx), UCode::Ok.number(), "{init_tx}");
+
+    let topic = "//tck.lalias.tx/2/1/1/8001";
+    let notif_sink = "//tck.lalias.rx/2/1/1/0";
+    let topic_uri = UUri::parse(topic.as_bytes()).expect("topic uri");
+    let notif_sink_uri = UUri::parse(notif_sink.as_bytes()).expect("notif sink uri");
+
+    // 1. `"sink": null` + `"sink_filter"` on a Notification topic must register the
+    //    directed Notification route (NOT Publish), deliver Notification only, and
+    //    remove cleanly by the directed filter.
+    let reg_notif = rx.handle_message(&json!({
+        "action": "registerlistener",
+        "data": {
+            "source": topic,
+            "sink": null,
+            "sink_filter": notif_sink
+        },
+        "test_id": "la-reg-notif"
+    }));
+    assert_eq!(resp_code(&reg_notif), UCode::Ok.number(), "{reg_notif}");
+    assert_eq!(rx.active_listener_count(), 1);
+
+    assert!(
+        tx.backend()
+            .wait_for_matching_subscriber(
+                UMessageType::Notification,
+                &topic_uri,
+                Some(&notif_sink_uri),
+                Duration::from_secs(5),
+            )
+            .expect("wait notification match"),
+        "null sink with sink_filter must subscribe the directed Notification route"
+    );
+
+    // Publish on the same topic must NOT match the directed Notification listener.
+    let pub_send = tx.handle_message(&json!({
+        "action": "send",
+        "data": {
+            "attributes": {
+                "type": 1,
+                "source": topic,
+                "encoding": 6
+            },
+            "payload": "HEX:dead"
+        },
+        "test_id": "la-send-pub"
+    }));
+    assert_eq!(resp_code(&pub_send), UCode::Ok.number(), "{pub_send}");
+    assert!(
+        rx.backend()
+            .recv_message_timeout(Duration::from_millis(250))
+            .is_none(),
+        "directed Notification listener must not receive Publish traffic"
+    );
+
+    // Notification to the directed sink MUST arrive.
+    let notif_send = tx.handle_message(&json!({
+        "action": "send",
+        "data": {
+            "attributes": {
+                "type": 4,
+                "source": topic,
+                "sink": notif_sink,
+                "encoding": 6
+            },
+            "payload": "HEX:beef"
+        },
+        "test_id": "la-send-notif"
+    }));
+    assert_eq!(resp_code(&notif_send), UCode::Ok.number(), "{notif_send}");
+    let got_notif = rx
+        .backend()
+        .recv_message_timeout(Duration::from_secs(3))
+        .expect("directed Notification must arrive");
+    assert_eq!(got_notif.attributes.kind(), UMessageType::Notification);
+    assert_eq!(got_notif.attributes.sink(), Some(&notif_sink_uri));
+    assert_eq!(got_notif.payload.as_deref(), Some([0xbe, 0xef].as_slice()));
+
+    // Source-only unregister must return NOT_FOUND (not remove the directed route).
+    let unreg_source_only = rx.handle_message(&json!({
+        "action": "unregisterlistener",
+        "data": {"source": topic},
+        "test_id": "la-unreg-wrong"
+    }));
+    assert_eq!(
+        resp_code(&unreg_source_only),
+        UCode::NotFound.number(),
+        "{unreg_source_only}"
+    );
+    assert_eq!(rx.active_listener_count(), 1);
+
+    // Unregistering by directed filter (without null shadow) must succeed cleanly.
+    let unreg_directed = rx.handle_message(&json!({
+        "action": "unregisterlistener",
+        "data": {"source": topic, "sink_filter": notif_sink},
+        "test_id": "la-unreg-directed"
+    }));
+    assert_eq!(
+        resp_code(&unreg_directed),
+        UCode::Ok.number(),
+        "{unreg_directed}"
+    );
+    assert_eq!(rx.active_listener_count(), 0);
+    assert_eq!(rx.backend().active_guard_count(), 0);
+
+    // 2. `"sink": null` + authority-only `"sink_filter"` on a concrete topic MUST fail
+    //    with INVALID_ARGUMENT (filter validation cannot be bypassed via null sink).
+    let auth_only_null_sink = rx.handle_message(&json!({
+        "action": "registerlistener",
+        "data": {
+            "source": topic,
+            "sink": null,
+            "sink_filter": "//tck.lalias.rx/FFFF/FFFF/FF/FFFF"
+        },
+        "test_id": "la-auth-only-null-sink"
+    }));
+    assert_eq!(
+        resp_code(&auth_only_null_sink),
+        UCode::InvalidArgument.number(),
+        "null sink must not bypass concrete-topic + authority-only sink refusal: {auth_only_null_sink}"
+    );
+    assert_eq!(rx.active_listener_count(), 0);
+
+    // Additional parity checks for absent sink vs null sink across filter shapes.
+    for (label, src, bad_sink) in [
+        ("zero-sink", topic, json!("//tck.lalias.rx/0/0/0/0")),
+        ("bool-sink", topic, json!(false)),
+    ] {
+        let absent = rx.handle_message(&json!({
+            "action": "registerlistener",
+            "data": {"source": src, "sink_filter": bad_sink},
+            "test_id": format!("la-absent-{label}")
+        }));
+        let with_null = rx.handle_message(&json!({
+            "action": "registerlistener",
+            "data": {"source": src, "sink": null, "sink_filter": bad_sink},
+            "test_id": format!("la-null-{label}")
+        }));
+        assert_eq!(
+            resp_code(&absent),
+            UCode::InvalidArgument.number(),
+            "{label} absent: {absent}"
+        );
+        assert_eq!(
+            resp_code(&with_null),
+            UCode::InvalidArgument.number(),
+            "{label} with null: {with_null}"
+        );
+    }
+
+    // Request route with null sink + directed sink_filter registers and unregisters cleanly.
+    let req_src = "//tck.lalias.tx/2/1/1/0";
+    let req_sink = "//tck.lalias.rx/2/1/1/1";
+    assert_eq!(
+        resp_code(&rx.handle_message(&json!({
+            "action": "registerlistener",
+            "data": {"source": req_src, "sink": null, "sink_filter": req_sink},
+            "test_id": "la-req-reg"
+        }))),
+        UCode::Ok.number()
+    );
+    assert_eq!(
+        resp_code(&rx.handle_message(&json!({
+            "action": "unregisterlistener",
+            "data": {"source": req_src, "sink": req_sink},
+            "test_id": "la-req-unreg"
+        }))),
+        UCode::Ok.number()
+    );
+
+    // 3. `"source": null` + `"source_filter"` registers Publish route, delivers, and unregisters cleanly.
+    let reg_src_alias = rx.handle_message(&json!({
+        "action": "registerlistener",
+        "data": {"source": null, "source_filter": topic},
+        "test_id": "la-src-alias-reg"
+    }));
+    assert_eq!(
+        resp_code(&reg_src_alias),
+        UCode::Ok.number(),
+        "{reg_src_alias}"
+    );
+    assert!(
+        tx.backend()
+            .wait_for_matching_subscriber(
+                UMessageType::Publish,
+                &topic_uri,
+                None,
+                Duration::from_secs(5),
+            )
+            .expect("wait publish match for source_filter")
+    );
+    assert_eq!(
+        resp_code(&tx.handle_message(&json!({
+            "action": "send",
+            "data": {
+                "attributes": {"type": 1, "source": topic, "encoding": 6},
+                "payload": "HEX:cafe"
+            },
+            "test_id": "la-src-alias-send"
+        }))),
+        UCode::Ok.number()
+    );
+    let got_pub = rx
+        .backend()
+        .recv_message_timeout(Duration::from_secs(3))
+        .expect("Publish delivery via null source + source_filter");
+    assert_eq!(got_pub.payload.as_deref(), Some([0xca, 0xfe].as_slice()));
+    assert_eq!(
+        resp_code(&rx.handle_message(&json!({
+            "action": "unregisterlistener",
+            "data": {"source": topic, "source_filter": null},
+            "test_id": "la-src-alias-unreg"
+        }))),
+        UCode::Ok.number()
+    );
+    assert_eq!(rx.active_listener_count(), 0);
+
+    // 4. Two non-null sink spellings or two non-null source spellings MUST fail closed with
+    //    INVALID_ARGUMENT on both registerlistener and unregisterlistener.
+    let dual_cases = [
+        (
+            "dual-sink-same",
+            json!({"source": topic, "sink": notif_sink, "sink_filter": notif_sink}),
+        ),
+        (
+            "dual-sink-auth-only-second",
+            json!({"source": topic, "sink": notif_sink, "sink_filter": "//tck.lalias.rx/FFFF/FFFF/FF/FFFF"}),
+        ),
+        (
+            "dual-sink-malformed-second",
+            json!({"source": topic, "sink": notif_sink, "sink_filter": false}),
+        ),
+        (
+            "dual-source-same",
+            json!({"source": topic, "source_filter": topic}),
+        ),
+        (
+            "dual-source-diff",
+            json!({"source": topic, "source_filter": "//tck.lalias.tx/2/1/1/8002"}),
+        ),
+        (
+            "dual-source-malformed-second",
+            json!({"source": topic, "source_filter": false}),
+        ),
+    ];
+
+    for (label, data) in dual_cases {
+        for action in ["registerlistener", "unregisterlistener"] {
+            let resp = rx.handle_message(&json!({
+                "action": action,
+                "data": data,
+                "test_id": format!("la-{action}-{label}")
+            }));
+            assert_eq!(
+                resp_code(&resp),
+                UCode::InvalidArgument.number(),
+                "{action} {label} must fail closed with INVALID_ARGUMENT: {resp}"
+            );
+        }
+    }
+    assert_eq!(rx.active_listener_count(), 0);
+}
+
+#[test]
+fn two_process_zenoh_agent_binaries_enforce_strict_send_and_listener_aliases() {
+    let bin = env!("CARGO_BIN_EXE_up-tck-agent");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind manager listener");
+    let manager_addr = listener.local_addr().expect("manager addr");
+
+    let mut rx_child = Command::new(bin)
+        .args([
+            "--transport",
+            "zenoh",
+            "--sdkname",
+            "rust_rx_alias_bin",
+            "--manager",
+            &manager_addr.to_string(),
+        ])
+        .spawn()
+        .expect("spawn receiver agent");
+    let (mut rx_conn, _) = listener.accept().expect("accept receiver agent");
+    rx_conn
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("rx timeout");
+    let mut rx_reader = BufReader::new(rx_conn.try_clone().expect("clone rx stream"));
+    let _rx_hello = read_json_line(&mut rx_reader);
+
+    let mut tx_child = Command::new(bin)
+        .args([
+            "--transport",
+            "zenoh",
+            "--sdkname",
+            "rust_tx_alias_bin",
+            "--manager",
+            &manager_addr.to_string(),
+        ])
+        .spawn()
+        .expect("spawn sender agent");
+    let (mut tx_conn, _) = listener.accept().expect("accept sender agent");
+    tx_conn
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("tx timeout");
+    let mut tx_reader = BufReader::new(tx_conn.try_clone().expect("clone tx stream"));
+    let _tx_hello = read_json_line(&mut tx_reader);
+
+    send_json_line(
+        &mut rx_conn,
+        &json!({
+            "action": "initialize_transport",
+            "data": {
+                "authority_name": "tck.ab.rx",
+                "listen_endpoints": ["tcp/127.0.0.1:0"]
+            },
+            "test_id": "ab-rx-init"
+        }),
+    );
+    let rx_init = read_json_line(&mut rx_reader);
+    assert_eq!(resp_code(&rx_init), UCode::Ok.number(), "{rx_init}");
+    let locator = resp_message(&rx_init)
+        .strip_prefix("listening=")
+        .and_then(|s| s.split(',').next())
+        .expect("listening locator")
+        .to_owned();
+
+    let pub_topic = "//tck.ab.tx/2/1/1/8001";
+    let notif_topic = "//tck.ab.tx/2/1/1/8002";
+    let notif_sink = "//tck.ab.rx/2/1/1/0";
+
+    // Register Publish listener via null source + source_filter, and Notification listener
+    // via null sink + sink_filter.
+    send_json_line(
+        &mut rx_conn,
+        &json!({
+            "action": "registerlistener",
+            "data": {"source": null, "source_filter": pub_topic},
+            "test_id": "ab-reg-pub"
+        }),
+    );
+    assert_eq!(
+        resp_code(&read_json_line(&mut rx_reader)),
+        UCode::Ok.number()
+    );
+
+    send_json_line(
+        &mut rx_conn,
+        &json!({
+            "action": "registerlistener",
+            "data": {"source": notif_topic, "sink": null, "sink_filter": notif_sink},
+            "test_id": "ab-reg-notif"
+        }),
+    );
+    assert_eq!(
+        resp_code(&read_json_line(&mut rx_reader)),
+        UCode::Ok.number()
+    );
+
+    // Authority-only sink_filter behind null sink MUST be rejected over TCP too.
+    send_json_line(
+        &mut rx_conn,
+        &json!({
+            "action": "registerlistener",
+            "data": {
+                "source": notif_topic,
+                "sink": null,
+                "sink_filter": "//tck.ab.rx/FFFF/FFFF/FF/FFFF"
+            },
+            "test_id": "ab-reg-bad-auth-sink"
+        }),
+    );
+    assert_eq!(
+        resp_code(&read_json_line(&mut rx_reader)),
+        UCode::InvalidArgument.number()
+    );
+
+    // Initialize sender binary via null authority_name + authority alias.
+    send_json_line(
+        &mut tx_conn,
+        &json!({
+            "action": "initialize_transport",
+            "data": {
+                "authority_name": null,
+                "authority": "tck.ab.tx",
+                "connect_endpoints": [locator]
+            },
+            "test_id": "ab-tx-init"
+        }),
+    );
+    assert_eq!(
+        resp_code(&read_json_line(&mut tx_reader)),
+        UCode::Ok.number()
+    );
+
+    // Warm up Zenoh routing using null encoding + UPAYLOAD_FORMAT_PROTOBUF + null top payload.
+    let send_pb = json!({
+        "action": "send",
+        "payload": null,
+        "data": {
+            "attributes": {
+                "type": 1,
+                "source": pub_topic,
+                "encoding": null,
+                "payload_format": "UPAYLOAD_FORMAT_PROTOBUF"
+            },
+            "payload": "HEX:0001ff"
+        },
+        "test_id": "ab-send-pb"
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_pb: Option<JsonValue> = None;
+    while Instant::now() < deadline && got_pb.is_none() {
+        send_json_line(&mut tx_conn, &send_pb);
+        let resp = read_json_line(&mut tx_reader);
+        assert_eq!(resp_code(&resp), UCode::Ok.number(), "{resp}");
+        if let Some(evt) = try_read_json_line_timeout(&mut rx_reader, Duration::from_millis(150)) {
+            got_pb = Some(evt);
+        }
+    }
+    let pb_evt = got_pb.expect("receiver binary must deliver protobuf event over TCP");
+    assert_eq!(pb_evt["data"]["attributes"]["encoding"], json!(2));
+    assert_eq!(pb_evt["data"]["payload"], json!("HEX:0001ff"));
+
+    // Drain any warmup duplicate before sending Publish/Notification and rejection checks.
+    while try_read_json_line_timeout(&mut rx_reader, Duration::from_millis(120)).is_some() {}
+
+    // Publish on notif_topic must NOT match the directed Notification listener.
+    send_json_line(
+        &mut tx_conn,
+        &json!({
+            "action": "send",
+            "data": {
+                "attributes": {
+                    "type": 1,
+                    "source": notif_topic,
+                    "encoding": 6
+                },
+                "payload": "HEX:dead"
+            },
+            "test_id": "ab-send-pub-on-notif"
+        }),
+    );
+    assert_eq!(
+        resp_code(&read_json_line(&mut tx_reader)),
+        UCode::Ok.number()
+    );
+    assert!(
+        try_read_json_line_timeout(&mut rx_reader, Duration::from_millis(250)).is_none(),
+        "directed Notification listener over TCP must not receive Publish traffic"
+    );
+
+    // Send Notification on notif_topic -> notif_sink and verify delivery.
+    send_json_line(
+        &mut tx_conn,
+        &json!({
+            "action": "send",
+            "data": {
+                "attributes": {
+                    "type": 4,
+                    "source": notif_topic,
+                    "sink": notif_sink,
+                    "encoding": 6
+                },
+                "payload": "HEX:a1b2"
+            },
+            "test_id": "ab-send-notif"
+        }),
+    );
+    assert_eq!(
+        resp_code(&read_json_line(&mut tx_reader)),
+        UCode::Ok.number()
+    );
+    rx_conn
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("restore rx timeout");
+    let notif_evt = read_json_line(&mut rx_reader);
+    assert_eq!(
+        notif_evt["data"]["attributes"]["type"],
+        json!("UMESSAGE_TYPE_NOTIFICATION")
+    );
+    assert_eq!(notif_evt["data"]["payload"], json!("HEX:a1b2"));
+
+    // Verify dual-spelling rejections over live TCP produce INVALID_ARGUMENT and 0 events.
+    for (tid, req) in [
+        (
+            "ab-bad-enc",
+            json!({
+                "action": "send",
+                "data": {
+                    "attributes": {
+                        "type": 1,
+                        "source": pub_topic,
+                        "encoding": 0,
+                        "payload_format": "UNKNOWN_FORMAT"
+                    },
+                    "payload": "HEX:1122"
+                },
+                "test_id": "ab-bad-enc"
+            }),
+        ),
+        (
+            "ab-bad-payload",
+            json!({
+                "action": "send",
+                "payload": "HEX:0900",
+                "data": {
+                    "attributes": {
+                        "type": 1,
+                        "source": pub_topic
+                    },
+                    "payload": "HEX:0001ff"
+                },
+                "test_id": "ab-bad-payload"
+            }),
+        ),
+    ] {
+        send_json_line(&mut tx_conn, &req);
+        let resp = read_json_line(&mut tx_reader);
+        assert_eq!(
+            resp_code(&resp),
+            UCode::InvalidArgument.number(),
+            "{tid}: {resp}"
+        );
+    }
+    assert!(
+        try_read_json_line_timeout(&mut rx_reader, Duration::from_millis(250)).is_none(),
+        "rejected sends over TCP must emit zero onreceive events"
+    );
+
+    // Unregister directed Notification listener cleanly via directed filter.
+    rx_conn
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("restore rx timeout");
+    send_json_line(
+        &mut rx_conn,
+        &json!({
+            "action": "unregisterlistener",
+            "data": {"source": notif_topic, "sink": notif_sink},
+            "test_id": "ab-unreg-notif"
+        }),
+    );
+    assert_eq!(
+        resp_code(&read_json_line(&mut rx_reader)),
+        UCode::Ok.number()
+    );
+
+    drop(rx_reader);
+    drop(rx_conn);
+    drop(tx_reader);
+    drop(tx_conn);
+
+    assert!(rx_child.wait().expect("wait rx").success());
+    assert!(tx_child.wait().expect("wait tx").success());
+}

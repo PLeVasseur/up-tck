@@ -40,7 +40,9 @@ use up_wire_protobuf::ProtobufAttributesCodec;
 
 use crate::cli::TransportKind;
 use crate::json::{JsonMap, JsonValue};
-use crate::protocol::{ListenerHandle, Status, TransportBackend, UCode, UnwiredBackend};
+use crate::protocol::{
+    ListenerHandle, Status, TransportBackend, UCode, UnwiredBackend, resolve_aliased_field,
+};
 
 /// Default timeout applied to bounded async transport calls (`send`, `register_listener`,
 /// `unregister`).
@@ -345,34 +347,45 @@ fn parse_uuri_value(val: &JsonValue) -> Result<UUri, Status> {
         )
     })?;
 
-    let entity_id = if let Some(ue_id_val) = obj.get("ue_id") {
-        if obj.contains_key("ue_type_id") || obj.contains_key("ue_instance_id") {
+    let ue_id_val = obj.get("ue_id").filter(|v| !v.is_null());
+    let ue_type_val = obj.get("ue_type_id").filter(|v| !v.is_null());
+    let ue_instance_val = obj.get("ue_instance_id").filter(|v| !v.is_null());
+    let entity_id = match (ue_id_val, ue_type_val, ue_instance_val) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
             return Err(Status::error(
                 UCode::InvalidArgument,
                 "specify either 'ue_id' or ('ue_type_id', 'ue_instance_id'), not both",
             ));
         }
-        let packed = parse_u32_field(ue_id_val, "ue_id")?;
-        let type_id = u16::try_from(packed & 0xFFFF).unwrap_or(0);
-        let instance_id = u16::try_from((packed >> 16) & 0xFFFF).unwrap_or(0);
-        EntityId::from_parts(type_id, instance_id)
-    } else if obj.contains_key("ue_type_id") || obj.contains_key("ue_instance_id") {
-        let type_id = parse_u16_field(
-            obj.get("ue_type_id")
-                .ok_or_else(|| Status::error(UCode::InvalidArgument, "missing 'ue_type_id'"))?,
-            "ue_type_id",
-        )?;
-        let instance_id = parse_u16_field(
-            obj.get("ue_instance_id")
-                .ok_or_else(|| Status::error(UCode::InvalidArgument, "missing 'ue_instance_id'"))?,
-            "ue_instance_id",
-        )?;
-        EntityId::from_parts(type_id, instance_id)
-    } else {
-        return Err(Status::error(
-            UCode::InvalidArgument,
-            "UUri object requires 'ue_id' or ('ue_type_id', 'ue_instance_id')",
-        ));
+        (Some(packed_val), None, None) => {
+            let packed = parse_u32_field(packed_val, "ue_id")?;
+            let type_id = u16::try_from(packed & 0xFFFF).unwrap_or(0);
+            let instance_id = u16::try_from((packed >> 16) & 0xFFFF).unwrap_or(0);
+            EntityId::from_parts(type_id, instance_id)
+        }
+        (None, Some(type_val), Some(instance_val)) => {
+            let type_id = parse_u16_field(type_val, "ue_type_id")?;
+            let instance_id = parse_u16_field(instance_val, "ue_instance_id")?;
+            EntityId::from_parts(type_id, instance_id)
+        }
+        (None, Some(_), None) => {
+            return Err(Status::error(
+                UCode::InvalidArgument,
+                "missing 'ue_instance_id'",
+            ));
+        }
+        (None, None, Some(_)) => {
+            return Err(Status::error(
+                UCode::InvalidArgument,
+                "missing 'ue_type_id'",
+            ));
+        }
+        (None, None, None) => {
+            return Err(Status::error(
+                UCode::InvalidArgument,
+                "UUri object requires 'ue_id' or ('ue_type_id', 'ue_instance_id')",
+            ));
+        }
     };
 
     let major_version = parse_u8_field(
@@ -668,34 +681,54 @@ fn parse_zenoh_config(data: &JsonValue) -> Result<ZenohTransportConfig, Status> 
                     ));
                 }
             }
-            let auth = if let Some(v) = map.get("authority_name").or_else(|| map.get("authority")) {
-                let Some(s) = v.as_str() else {
+            let direct_authority = resolve_aliased_field(
+                map.get("authority_name"),
+                map.get("authority"),
+                "authority_name",
+                "authority",
+            )?;
+            let uri_val = map.get("uri").filter(|v| !v.is_null());
+            let auth = match (direct_authority, uri_val) {
+                (Some(_), Some(_)) => {
                     return Err(Status::error(
                         UCode::InvalidArgument,
-                        "'authority_name' must be a string",
+                        "specify either 'authority_name'/'authority' or 'uri', not both",
                     ));
-                };
-                s.to_owned()
-            } else if let Some(v) = map.get("uri") {
-                let Some(s) = v.as_str() else {
+                }
+                (Some(v), None) => {
+                    let Some(s) = v.as_str() else {
+                        return Err(Status::error(
+                            UCode::InvalidArgument,
+                            "'authority_name'/'authority' must be a string",
+                        ));
+                    };
+                    s.to_owned()
+                }
+                (None, Some(v)) => {
+                    let Some(s) = v.as_str() else {
+                        return Err(Status::error(
+                            UCode::InvalidArgument,
+                            "'uri' must be a string",
+                        ));
+                    };
+                    let parsed = UUri::parse(s.as_bytes()).map_err(|err| {
+                        Status::error(UCode::InvalidArgument, format!("invalid 'uri': {err:?}"))
+                    })?;
+                    std::str::from_utf8(parsed.authority_bytes())
+                        .map_err(|_| {
+                            Status::error(
+                                UCode::InvalidArgument,
+                                "URI authority is not valid UTF-8",
+                            )
+                        })?
+                        .to_owned()
+                }
+                (None, None) => {
                     return Err(Status::error(
                         UCode::InvalidArgument,
-                        "'uri' must be a string",
+                        "initialize_transport object requires 'authority_name' (or 'uri')",
                     ));
-                };
-                let parsed = UUri::parse(s.as_bytes()).map_err(|err| {
-                    Status::error(UCode::InvalidArgument, format!("invalid 'uri': {err:?}"))
-                })?;
-                std::str::from_utf8(parsed.authority_bytes())
-                    .map_err(|_| {
-                        Status::error(UCode::InvalidArgument, "URI authority is not valid UTF-8")
-                    })?
-                    .to_owned()
-            } else {
-                return Err(Status::error(
-                    UCode::InvalidArgument,
-                    "initialize_transport object requires 'authority_name' (or 'uri')",
-                ));
+                }
             };
             if auth.is_empty() || auth == "*" {
                 return Err(Status::error(
@@ -764,18 +797,26 @@ fn parse_listener_filter(data: &JsonValue) -> Result<(UUri, Option<UUri>), Statu
                 ));
             }
         }
-        let source_val = map
-            .get("source")
-            .or_else(|| map.get("source_filter"))
-            .ok_or_else(|| {
-                Status::error(
-                    UCode::InvalidArgument,
-                    "listener filter requires 'source' (or 'source_filter')",
-                )
-            })?;
+        let source_val = resolve_aliased_field(
+            map.get("source"),
+            map.get("source_filter"),
+            "source",
+            "source_filter",
+        )?
+        .ok_or_else(|| {
+            Status::error(
+                UCode::InvalidArgument,
+                "listener filter requires 'source' (or 'source_filter')",
+            )
+        })?;
         let source = parse_uuri_value(source_val)?;
-        let sink = match map.get("sink").or_else(|| map.get("sink_filter")) {
-            None | Some(JsonValue::Null) => None,
+        let sink = match resolve_aliased_field(
+            map.get("sink"),
+            map.get("sink_filter"),
+            "sink",
+            "sink_filter",
+        )? {
+            None => None,
             Some(v) => Some(parse_uuri_value(v)?),
         };
         Ok((source, sink))
@@ -904,11 +945,13 @@ fn parse_send_message(
     };
 
     let payload_bytes = parse_payload_value(payload)?;
-    let explicit_encoding = match attrs_obj
-        .get("encoding")
-        .or_else(|| attrs_obj.get("payload_format"))
-    {
-        None | Some(JsonValue::Null) => None,
+    let explicit_encoding = match resolve_aliased_field(
+        attrs_obj.get("encoding"),
+        attrs_obj.get("payload_format"),
+        "encoding",
+        "payload_format",
+    )? {
+        None => None,
         Some(v) => Some(parse_encoding(v)?),
     };
     let encoding = match (&payload_bytes, explicit_encoding) {
@@ -2003,5 +2046,267 @@ mod tests {
             UCode::FailedPrecondition,
             "{rollback_err:?}"
         );
+    }
+
+    #[test]
+    fn parse_send_message_enforces_strict_encoding_alias_rules() {
+        let uuid_gen = new_agent_uuid_generator();
+        let topic = "//tck.unit.tx/2/1/1/8001";
+        let body = json!("HEX:0001ff");
+
+        // Null primary encoding must not shadow valid payload_format.
+        let null_primary_pb = parse_send_message(
+            &json!({
+                "attributes": {
+                    "type": 1,
+                    "source": topic,
+                    "encoding": null,
+                    "payload_format": "UPAYLOAD_FORMAT_PROTOBUF"
+                }
+            }),
+            Some(&body),
+            &uuid_gen,
+        )
+        .expect("null encoding with valid payload_format must succeed");
+        assert_eq!(null_primary_pb.attributes().encoding(), Some(EncodingId(2)));
+
+        // Null primary encoding must not shadow an unknown payload_format.
+        let null_primary_bad = parse_send_message(
+            &json!({
+                "attributes": {
+                    "type": 1,
+                    "source": topic,
+                    "encoding": null,
+                    "payload_format": "UNKNOWN_FORMAT"
+                }
+            }),
+            Some(&body),
+            &uuid_gen,
+        )
+        .expect_err("null encoding with unknown payload_format must fail closed");
+        assert_eq!(null_primary_bad.code, UCode::InvalidArgument);
+
+        // Explicit concrete primary encoding + null secondary preserves explicit 0.
+        let explicit_zero = parse_send_message(
+            &json!({
+                "attributes": {
+                    "type": 1,
+                    "source": topic,
+                    "encoding": 0,
+                    "payload_format": null
+                }
+            }),
+            Some(&body),
+            &uuid_gen,
+        )
+        .expect("explicit encoding 0 with null payload_format must succeed");
+        assert_eq!(explicit_zero.attributes().encoding(), Some(EncodingId(0)));
+
+        // Concrete encoding + unknown/conflicting/duplicate payload_format all fail closed.
+        for second in [
+            json!("UNKNOWN_FORMAT"),
+            json!("UPAYLOAD_FORMAT_PROTOBUF"),
+            json!("UPAYLOAD_FORMAT_UNSPECIFIED"),
+        ] {
+            let err = parse_send_message(
+                &json!({
+                    "attributes": {
+                        "type": 1,
+                        "source": topic,
+                        "encoding": 0,
+                        "payload_format": second
+                    }
+                }),
+                Some(&body),
+                &uuid_gen,
+            )
+            .expect_err("two non-null encoding spellings must fail closed");
+            assert_eq!(err.code, UCode::InvalidArgument, "{err:?}");
+        }
+
+        // Malformed primary encoding + null secondary still fails closed.
+        let bad_primary = parse_send_message(
+            &json!({
+                "attributes": {
+                    "type": 1,
+                    "source": topic,
+                    "encoding": "UNKNOWN_FORMAT",
+                    "payload_format": null
+                }
+            }),
+            Some(&body),
+            &uuid_gen,
+        )
+        .expect_err("malformed primary encoding must fail closed");
+        assert_eq!(bad_primary.code, UCode::InvalidArgument);
+
+        // Both null with payload defaults to RAW (6).
+        let both_null = parse_send_message(
+            &json!({
+                "attributes": {
+                    "type": 1,
+                    "source": topic,
+                    "encoding": null,
+                    "payload_format": null
+                }
+            }),
+            Some(&body),
+            &uuid_gen,
+        )
+        .expect("both null with payload defaults to RAW");
+        assert_eq!(both_null.attributes().encoding(), Some(EncodingId(6)));
+    }
+
+    #[test]
+    fn parse_listener_filter_enforces_strict_source_and_sink_alias_rules() {
+        let src = "//tck.unit.tx/2/1/1/8001";
+        let snk = "//tck.unit.rx/2/1/1/0";
+        let expected_src = UUri::parse(src.as_bytes()).expect("src uri");
+        let expected_snk = UUri::parse(snk.as_bytes()).expect("snk uri");
+
+        // Null primary sink must not shadow sink_filter.
+        assert_eq!(
+            parse_listener_filter(&json!({"source": src, "sink": null, "sink_filter": snk})),
+            Ok((expected_src.clone(), Some(expected_snk.clone())))
+        );
+        // Null secondary sink_filter does not conflict with concrete sink.
+        assert_eq!(
+            parse_listener_filter(&json!({"source": src, "sink": snk, "sink_filter": null})),
+            Ok((expected_src.clone(), Some(expected_snk.clone())))
+        );
+        // Both sink spellings null resolves to None.
+        assert_eq!(
+            parse_listener_filter(&json!({"source": src, "sink": null, "sink_filter": null})),
+            Ok((expected_src.clone(), None))
+        );
+        // Null primary sink must not hide malformed sink_filter.
+        let bad_sink =
+            parse_listener_filter(&json!({"source": src, "sink": null, "sink_filter": false}))
+                .expect_err("malformed sink_filter behind null sink must fail");
+        assert_eq!(bad_sink.code, UCode::InvalidArgument);
+
+        // Two non-null sink spellings fail closed even when identical or secondary invalid.
+        for second in [
+            json!(snk),
+            json!("//tck.unit.rx/FFFF/FFFF/FF/FFFF"),
+            json!(false),
+        ] {
+            let err =
+                parse_listener_filter(&json!({"source": src, "sink": snk, "sink_filter": second}))
+                    .expect_err("two non-null sink spellings must fail closed");
+            assert_eq!(err.code, UCode::InvalidArgument, "{err:?}");
+        }
+
+        // Null primary source must not shadow source_filter.
+        assert_eq!(
+            parse_listener_filter(&json!({"source": null, "source_filter": src})),
+            Ok((expected_src.clone(), None))
+        );
+        // Null secondary source_filter does not conflict with concrete source.
+        assert_eq!(
+            parse_listener_filter(&json!({"source": src, "source_filter": null})),
+            Ok((expected_src, None))
+        );
+        // Both source spellings null fails closed.
+        let missing_src = parse_listener_filter(&json!({"source": null, "source_filter": null}))
+            .expect_err("both source spellings null must fail");
+        assert_eq!(missing_src.code, UCode::InvalidArgument);
+        // Two non-null source spellings fail closed.
+        for second in [json!(src), json!("//tck.unit.tx/2/1/1/8002"), json!(false)] {
+            let err = parse_listener_filter(&json!({"source": src, "source_filter": second}))
+                .expect_err("two non-null source spellings must fail closed");
+            assert_eq!(err.code, UCode::InvalidArgument, "{err:?}");
+        }
+    }
+
+    #[test]
+    fn parse_zenoh_config_and_uuri_enforce_strict_alias_rules() {
+        // authority_name / authority / uri alias rules in initialize_transport config.
+        let from_alias = parse_zenoh_config(&json!({
+            "authority_name": null,
+            "authority": "tck.cfg.alias"
+        }))
+        .expect("null authority_name with concrete authority must succeed");
+        assert_eq!(from_alias.local_authority, "tck.cfg.alias");
+
+        let from_primary = parse_zenoh_config(&json!({
+            "authority_name": "tck.cfg.primary",
+            "authority": null,
+            "uri": null
+        }))
+        .expect("concrete authority_name with null aliases must succeed");
+        assert_eq!(from_primary.local_authority, "tck.cfg.primary");
+
+        let from_uri = parse_zenoh_config(&json!({
+            "authority_name": null,
+            "authority": null,
+            "uri": "up://tck.cfg.uri/2/1/1/0"
+        }))
+        .expect("null authority aliases with concrete uri must succeed");
+        assert_eq!(from_uri.local_authority, "tck.cfg.uri");
+
+        for conflict in [
+            json!({"authority_name": "tck.a", "authority": "tck.a"}),
+            json!({"authority_name": "tck.a", "authority": "tck.b"}),
+            json!({"authority_name": "tck.a", "authority": 123}),
+            json!({"authority_name": "tck.a", "uri": "up://tck.b/2/1/1/0"}),
+            json!({"authority_name": "tck.a", "uri": "not-a-uri"}),
+            json!({"authority": "tck.a", "uri": "up://tck.b/2/1/1/0"}),
+            json!({"authority_name": null, "authority": null}),
+            json!({"authority_name": null, "authority": 123}),
+        ] {
+            let err = parse_zenoh_config(&conflict)
+                .expect_err("conflicting or missing authority aliases must fail closed");
+            assert_eq!(err.code, UCode::InvalidArgument, "{conflict}: {err:?}");
+        }
+
+        // ue_id vs (ue_type_id, ue_instance_id) alias rules in UUri object parsing.
+        let split_with_null_packed = parse_uuri_value(&json!({
+            "authority_name": "tck.uuri",
+            "ue_id": null,
+            "ue_type_id": 2,
+            "ue_instance_id": 1,
+            "ue_version_major": 1,
+            "resource_id": 32769
+        }))
+        .expect("null ue_id must not shadow ue_type_id/ue_instance_id");
+        let packed_with_null_split = parse_uuri_value(&json!({
+            "authority_name": "tck.uuri",
+            "ue_id": 65538,
+            "ue_type_id": null,
+            "ue_instance_id": null,
+            "ue_version_major": 1,
+            "resource_id": 32769
+        }))
+        .expect("null ue_type_id/ue_instance_id must not conflict with ue_id");
+        assert_eq!(split_with_null_packed, packed_with_null_split);
+
+        for bad_uuri in [
+            json!({
+                "authority_name": "tck.uuri",
+                "ue_id": 65538,
+                "ue_type_id": 2,
+                "ue_instance_id": 1,
+                "ue_version_major": 1,
+                "resource_id": 32769
+            }),
+            json!({
+                "authority_name": "tck.uuri",
+                "ue_id": 65538,
+                "ue_type_id": "bad",
+                "ue_version_major": 1,
+                "resource_id": 32769
+            }),
+            json!({
+                "authority_name": "tck.uuri",
+                "ue_id": null,
+                "ue_version_major": 1,
+                "resource_id": 32769
+            }),
+        ] {
+            let err = parse_uuri_value(&bad_uuri)
+                .expect_err("conflicting or missing entity id spellings must fail closed");
+            assert_eq!(err.code, UCode::InvalidArgument, "{bad_uuri}: {err:?}");
+        }
     }
 }
