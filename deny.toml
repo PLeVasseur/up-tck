@@ -69,6 +69,8 @@ allow-git = [
     "https://github.com/PLeVasseur/up-rust",
     "https://github.com/PLeVasseur/up-wire-protobuf-rust",
     "https://github.com/PLeVasseur/up-wire-e2e-rust",
+    "https://github.com/PLeVasseur/up-wire-native-rust",
+    "https://github.com/PLeVasseur/up-streamer-rust",
     "https://github.com/PLeVasseur/up-transport-iceoryx2-rust",
     "https://github.com/PLeVasseur/up-transport-zenoh-rust",
 ]

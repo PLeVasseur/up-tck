@@ -19,7 +19,9 @@ up-rust = { git = "https://github.com/PLeVasseur/up-rust", rev = "bb83306bd2089f
 up-wire-protobuf-core = { git = "https://github.com/PLeVasseur/up-wire-protobuf-rust", rev = "1a84627ef79dc31a68ec42104b92ce74680581df", default-features = false }
 up-wire-protobuf = { git = "https://github.com/PLeVasseur/up-wire-protobuf-rust", rev = "1a84627ef79dc31a68ec42104b92ce74680581df", default-features = false }
 up-wire-e2e = { git = "https://github.com/PLeVasseur/up-wire-e2e-rust", rev = "18767ce457f27a75079734187085900c7ac59299", default-features = false }
-up-transport-iceoryx2 = { git = "https://github.com/PLeVasseur/up-transport-iceoryx2-rust", rev = "827af1488385c1ad33baeb2cd65aeed5de5e428d", default-features = false }
+up-wire-native = { git = "https://github.com/PLeVasseur/up-wire-native-rust", rev = "d588db797d45702db89b5ac521d132fdee9ce707", default-features = false }
+up-streamer-core = { git = "https://github.com/PLeVasseur/up-streamer-rust", rev = "82206d7ef81af0bf48c74e77e931412af1ade12c", default-features = false }
+up-transport-iceoryx2 = { git = "https://github.com/PLeVasseur/up-transport-iceoryx2-rust", rev = "1f444a900a829d29d076be10ccc2c744e08c2e79", default-features = false }
 up-transport-zenoh = { git = "https://github.com/PLeVasseur/up-transport-zenoh-rust", rev = "d917c44648a9d1df19445c84139efdcfd4916120", default-features = false }
 
 [profile.release]

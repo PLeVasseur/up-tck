@@ -8,17 +8,26 @@
 
 use std::sync::Arc;
 
-use up_core::frame::{AdmissionPath, RouteDirection, RouteSetup, RouteSpec, TransportOrigin};
+use up_core::frame::{
+    AdmissionPath, LeaseEvidence, LoanAccessClass, RouteDirection, RouteSetup, RouteSpec,
+    TransportOrigin,
+};
 use up_core::loopback::Loopback;
 use up_core::wire::{decode_framed, encode_framed};
 use up_core::{
     AuthorityName, EncodingId, EntityId, NoEnvelope, Rx, TopicAddress, Tx,
-    UAttributes as CoreUAttributes, UMessage as CoreUMessage, UStatusCode, UUID, UUri, WireCodec,
-    WireEnvelope, WireFormatId,
+    UAttributes as CoreUAttributes, UCode, UMessage as CoreUMessage, UStatusCode, UUID, UUri,
+    WireCodec, WireEnvelope, WireFormatId,
 };
 use up_rust::{
     AttributesCodec, AuthToken, TransportHandle, TransportIdentity, UAttributes as QmUAttributes,
     UStatus, UTransport, WireDecoder, WireEncoder,
+};
+use up_streamer_core::{
+    CarrierLeg, CoverageChange, DriverError, ForwardDriver, ForwardStep, ForwardingBinding,
+    LoanAccess, MetadataEvidence, NativeIdentity, OverflowStrategy, PayloadPolicy, ProtectionClaim,
+    QueuePolicy, RetryCodes, RetryPolicy, RouteDescriptor, RouteLimits, RoutePath, UStreamerKernel,
+    ValidatedStreamerConfig,
 };
 use up_transport_iceoryx2::{Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber};
 use up_transport_zenoh::{ZenohTransport, ZenohTransportConfig};
@@ -26,6 +35,13 @@ use up_wire_e2e::{
     CanonicalEndpoint, CoveredFrame, CoveredSpan, DataId, DataIdTuple, E2eEnvelope, E2eError,
     E2eProfile1, FrameKind, Incarnation, OriginKind, ReplayWindow, SequenceCounter, SequenceStamp,
     StartMillis, VerifiedPayload, VerifiedSpans,
+};
+use up_wire_native::{
+    AccessEvidence, AccessPath, AdmittedArrival, ArrivalFrame, DeclarationCheck, EncodingEvidence,
+    ExtentCeiling, FieldSpan, LayoutAgreement, LayoutEvidence, NativeLayout, NativeLease,
+    NativeProfile, NativeWire, PayloadPresence, PeerCompatibility, ProtectedLease, RegistryState,
+    ReturnStatus, ReturnTiming, ScreenCheck, SharingMode, WaitPolicy, WireSetup, WriterEvidence,
+    WriterRequirement,
 };
 use up_wire_protobuf::ProtobufAttributesCodec as QmProtobufAttributesCodec;
 use up_wire_protobuf_core::{
@@ -99,6 +115,24 @@ type GenericTxRxDriverFn = fn(
     &UUri,
     WireFormatId,
 ) -> Result<(), UStatusCode>;
+type SafetyStreamerKernel = UStreamerKernel<1, 4, 2, 0, 1>;
+type GenericForwardDriverFn = fn(
+    &mut SafetyStreamerKernel,
+    &mut ShippingShmSubscriber,
+    &mut ShippingShmPublisher,
+    ForwardingBinding,
+) -> Result<ForwardStep, DriverError>;
+
+fn type_check_forward_driver<I: Rx, E: Tx>(
+    kernel: &mut SafetyStreamerKernel,
+    ingress: &mut I,
+    egress: &mut E,
+    binding: ForwardingBinding,
+) -> Result<ForwardStep, DriverError> {
+    let mark = ingress.drain_mark();
+    let mut driver = ForwardDriver::new(kernel, ingress, egress);
+    driver.forward_one(binding, mark, None)
+}
 
 fn assert_type_exists<T>() {}
 
@@ -111,22 +145,36 @@ fn shipping_trait_spine_binds_all_advertised_traits_and_single_up_core_identity(
     assert_core_rx::<Loopback<2, 64, 0, 0>>();
     let _: GenericTxRxDriverFn = type_check_generic_tx_rx_driver;
 
-    // 2. QM Classic transport (`up-transport-zenoh`) -> `up_rust::{UTransport, TransportIdentity}`
+    // 2. Safety streamer (`up-streamer-core`) -> `ForwardDriver` generic over `Iceoryx2ShmSubscriber` / `Iceoryx2ShmPublisher`.
+    let _: GenericForwardDriverFn = type_check_forward_driver;
+    assert_type_exists::<ValidatedStreamerConfig<1, 4, 2, 0, 1>>();
+    assert_type_exists::<
+        ForwardDriver<'_, ShippingShmSubscriber, ShippingShmPublisher, 1, 4, 2, 0, 1>,
+    >();
+
+    // 3. Safety native wire (`up-wire-native`) -> unified with `up-core` and `up-wire-e2e`.
+    assert_type_exists::<NativeWire>();
+    assert_type_exists::<ArrivalFrame>();
+    assert_type_exists::<AdmittedArrival<'_, '_>>();
+    assert_type_exists::<NativeLease>();
+    assert_type_exists::<ProtectedLease<'_, '_>>();
+
+    // 4. QM Classic transport (`up-transport-zenoh`) -> `up_rust::{UTransport, TransportIdentity}`
     //    (where `TransportIdentity: Send + Sync + PortKind`).
     assert_qm_classic_transport::<ZenohTransport>();
     let _ = type_check_zenoh_handle_and_codec_constructor;
 
-    // 3. QM Protobuf attributes codec (`up-wire-protobuf`) -> `up_rust::AttributesCodec`.
+    // 5. QM Protobuf attributes codec (`up-wire-protobuf`) -> `up_rust::AttributesCodec`.
     assert_qm_attributes_codec::<QmProtobufAttributesCodec>();
 
-    // 4. Safety Protobuf wire codecs (`up-wire-protobuf-core`) -> `up_core::WireCodec`.
+    // 6. Safety Protobuf wire codecs (`up-wire-protobuf-core`) -> `up_core::WireCodec`.
     assert_core_wire_codec::<CoreProtobufAttributesCodec<0, 0>, CoreUAttributes<0, 0>>();
     assert_core_wire_codec::<ProtobufStatusCodec<64>, OwnedStatus<64>>();
     assert_core_wire_codec::<ProtobufUuidCodec, UUID>();
     assert_core_wire_codec::<ProtobufUUriCodec, UUri>();
     assert_core_wire_codec::<ProtobufMessageCodec<0, 0, 64>, OwnedMessage<0, 0, 64>>();
 
-    // 5. E2E Profile 1 (`up-wire-e2e`) -> `up_core::WireEnvelope` and Profile 1 API types.
+    // 7. E2E Profile 1 (`up-wire-e2e`) -> `up_core::WireEnvelope` and Profile 1 API types.
     assert_core_wire_envelope::<E2eEnvelope<'_>>();
     assert_core_wire_envelope::<NoEnvelope>();
     assert_type_exists::<DataId>();
@@ -145,9 +193,10 @@ fn shipping_trait_spine_binds_all_advertised_traits_and_single_up_core_identity(
     assert_type_exists::<ReplayWindow>();
     assert_type_exists::<E2eError>();
 
-    // 6. Unified `up-core` type identity across all five pinned repositories.
+    // 8. Unified `up-core` and `up-wire-e2e` type identity across all pinned repositories.
     fn assert_same_core_uri(_: &up_core::UUri, _: &up_rust::UUri, _: &up_transport_zenoh::UUri) {}
     fn assert_same_wire_format_id(_: up_core::WireFormatId, _: up_rust::WireFormatId) {}
+    fn assert_same_e2e_spans(_: &[CoveredSpan], _: &[CoveredSpan]) {}
 
     let uri = UUri::new(
         AuthorityName::from_utf8_bytes(b"veh.tck").expect("authority"),
@@ -161,6 +210,7 @@ fn shipping_trait_spine_binds_all_advertised_traits_and_single_up_core_identity(
         PROTOBUF_WIRE_FORMAT_ID,
         up_wire_protobuf::PROTOBUF_WIRE_FORMAT_ID,
     );
+    assert_same_e2e_spans(&[], &[]);
 }
 
 #[test]
@@ -241,4 +291,219 @@ fn shipping_codecs_and_e2e_profile1_compose_over_core_and_qm_traits() {
         })
         .expect("generic Rx::recv");
     assert_eq!(seen, Some(n));
+}
+
+#[test]
+fn shipping_native_wire_and_safety_streamer_driver_compose_over_core_traits() {
+    #[repr(align(8))]
+    struct Aligned<const N: usize>([u8; N]);
+
+    const SENDER: DataId = DataId::new(0xD10B_AA8F);
+    const SPANS: [FieldSpan; 2] = [
+        FieldSpan {
+            offset: 0,
+            size: 10,
+        },
+        FieldSpan {
+            offset: 12,
+            size: 12,
+        },
+    ];
+    let topic: UUri = "//veh.tck/10AB/1/1/8001".parse().expect("parse topic");
+    let setup = WireSetup {
+        route: NativeProfile::Topic,
+        ceiling: ExtentCeiling::V1,
+        value_layout: LayoutEvidence {
+            value: NativeLayout::new(24, 8).expect("layout"),
+            agreement: LayoutAgreement::Matching,
+            declaration: DeclarationCheck::Flattened,
+            spans: Some(&SPANS),
+        },
+        encoding: EncodingEvidence {
+            encoding_id: 0xF001,
+            registry: RegistryState::Registered(0xF001),
+        },
+        access: AccessEvidence {
+            path: AccessPath::Direct(PeerCompatibility {
+                writer_level: Some(3),
+                reader_level: 2,
+                sharing: SharingMode::OneWay,
+                service_level: 0,
+            }),
+            copy_service: None,
+        },
+        writer: WriterRequirement {
+            fingerprint: 0xABCD,
+            generation: 7,
+            selector: None,
+        },
+        declared_senders: &[SENDER],
+    };
+    let wire = NativeWire::setup(&setup).expect("native wire setup");
+    let mut frame_buf = Aligned([0_u8; 56]);
+    frame_buf.0[32..42].copy_from_slice(&[0x11; 10]);
+    frame_buf.0[42..44].copy_from_slice(&[0xEE; 2]); // interior padding
+    frame_buf.0[44..56].copy_from_slice(&[0x22; 12]);
+    let stamp = SequenceStamp::new(
+        SequenceCounter::new(1).expect("seq"),
+        Incarnation::from_start(StartMillis::new(10_000).expect("start"), 0x5678),
+    );
+    let hdr = E2eProfile1::protect_origin_spans(
+        OriginKind::Topic,
+        SENDER,
+        stamp,
+        &frame_buf.0[32..56],
+        wire.covered_spans(),
+    )
+    .expect("protect_origin_spans");
+    frame_buf.0[..32].copy_from_slice(hdr.as_bytes());
+    // Mutating interior padding must not break multi-span CRC.
+    frame_buf.0[42] ^= 0xFF;
+
+    let evidence = LeaseEvidence {
+        payload_base: frame_buf.0.as_ptr().addr(),
+        payload_align: 8,
+        extent: 56,
+        initialized_len: 56,
+        generation: 1,
+        access_class: LoanAccessClass::Held,
+    };
+    let arrival_frame = ArrivalFrame::from_lease_evidence(
+        evidence,
+        56,
+        PayloadPresence::Present,
+        0xF001,
+        Some(WriterEvidence {
+            fingerprint: 0xABCD,
+            generation: 7,
+            selector: None,
+        }),
+    )
+    .expect("arrival frame");
+    let admitted = wire
+        .screen(
+            &arrival_frame,
+            &ScreenCheck::ingress(WaitPolicy::Idle, SENDER),
+        )
+        .expect("screen")
+        .preflight(&frame_buf.0)
+        .expect("preflight");
+    assert!(admitted.plain_image().is_none());
+    let protected = NativeLease::issue_protected(admitted).expect("issue_protected");
+    assert_eq!(protected.owner(), ReturnStatus::Held);
+    assert_eq!(protected.span_count(), 2);
+    assert_eq!(protected.span(0), Some(&[0x11; 10][..]));
+    assert_eq!(protected.span(1), Some(&[0x22; 12][..]));
+    assert_eq!(protected.verified().data_id(), SENDER);
+    let released = protected.release(ReturnTiming::Immediate);
+    assert_eq!(released.owner(), ReturnStatus::Returned);
+
+    // Exercise `up_streamer_core::ForwardDriver` over `Loopback` (`SourceAccess` -> `Held`).
+    let native_id = Some(NativeIdentity {
+        name: 0xABCD,
+        encoding: 0xF001,
+        alignment: 8,
+    });
+    let transient = RetryCodes::new().including(UCode::Unavailable);
+    let mut cfg = ValidatedStreamerConfig::<1, 4, 2, 0, 1>::new();
+    cfg.add_route(RouteDescriptor {
+        id: 1,
+        source: topic.clone(),
+        path: RoutePath {
+            ingress: CarrierLeg::Slot,
+            egress: CarrierLeg::Slot,
+            ingress_native: native_id,
+            egress_native: native_id,
+            loan_access: LoanAccess::SourceAccess,
+            output_layout: 0,
+        },
+        payload: PayloadPolicy {
+            declared_native: native_id,
+            encoding_filter: None,
+        },
+        limits: RouteLimits {
+            max_payload: 64,
+            max_token: 0,
+            envelope_fields: 12,
+        },
+        retry: RetryPolicy {
+            retries: 0,
+            transient,
+            eligible: transient,
+        },
+        queue: QueuePolicy {
+            retention: 1,
+            capacity: 2,
+            overflow: OverflowStrategy::Oldest,
+        },
+        monitors: [],
+    })
+    .expect("add route");
+    let mut kernel = UStreamerKernel::new(cfg);
+    let mut ingress = Loopback::<2, 64, 0, 0>::new(TransportOrigin(201));
+    let mut egress = Loopback::<2, 64, 0, 0>::new(TransportOrigin(202));
+    let in_route = ingress
+        .prepare_tx(
+            RouteSpec::new(&topic, None, PROTOBUF_WIRE_FORMAT_ID),
+            RouteSetup::new(
+                AdmissionPath::SnapshotUntrustedWriter,
+                RouteDirection::Bidirectional,
+                8,
+                64,
+            )
+            .expect("ingress setup"),
+        )
+        .expect("prepare ingress");
+    let out_route = egress
+        .prepare_tx(
+            RouteSpec::new(&topic, None, PROTOBUF_WIRE_FORMAT_ID),
+            RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::Bidirectional,
+                8,
+                64,
+            )
+            .expect("egress setup"),
+        )
+        .expect("prepare egress");
+
+    let id = UUID::from_words((1_000_u64 << 16) | 0x7000, 0x8000_0000_0000_0001);
+    let msg = CoreUMessage::publish(id, TopicAddress::new(&topic).expect("topic addr"))
+        .expect("publish msg")
+        .with_ttl(up_core::time::TtlMs::SEC_5)
+        .with_payload(EncodingId(0xF001), &frame_buf.0);
+    ingress
+        .send(in_route, &msg, PROTOBUF_WIRE_FORMAT_ID)
+        .expect("ingress send");
+
+    let binding = ForwardingBinding {
+        route_id: 1,
+        ingress: in_route,
+        egress: out_route,
+        metadata: MetadataEvidence::reused(0, CoverageChange::Unchanged, ProtectionClaim::Claimed),
+        native_representation: Some(0xABCD),
+    };
+    let mark = ingress.drain_mark();
+    let step = {
+        let mut driver = ForwardDriver::new(&mut kernel, &mut ingress, &mut egress);
+        driver
+            .forward_one(binding, mark, Some(1_000))
+            .expect("forward_one")
+    };
+    assert!(matches!(
+        step,
+        ForwardStep::Forwarded {
+            route: 1,
+            ordinal: 0,
+            attempts: 1,
+            payload_bytes: Some(56),
+            ..
+        }
+    ));
+    let out_mark = egress.drain_mark();
+    let out_len = egress
+        .recv(out_route, out_mark, |m| Ok(m.payload().map(<[u8]>::len)))
+        .expect("egress recv")
+        .flatten();
+    assert_eq!(out_len, Some(56));
 }

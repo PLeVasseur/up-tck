@@ -12,9 +12,16 @@ use up_rust::{
     AttributesCodec, TransportHandle, TransportIdentity, UAttributes as QmUAttributes, UStatus,
     UTransport, WireDecoder, WireEncoder,
 };
+use up_streamer_core::{
+    ForwardDriver, ForwardStep, ForwardingBinding, UStreamerKernel, ValidatedStreamerConfig,
+};
 use up_transport_iceoryx2::{Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber};
 use up_transport_zenoh::ZenohTransport;
-use up_wire_e2e::E2eEnvelope;
+use up_wire_e2e::{CoveredSpan, DataId, E2eEnvelope, VerifiedSpans};
+use up_wire_native::{
+    AdmittedArrival, ArrivalFrame, NativeLease, NativeWire, ProtectedLease, ReturnTiming,
+    ScreenCheck,
+};
 use up_wire_protobuf::ProtobufAttributesCodec as QmProtobufAttributesCodec;
 use up_wire_protobuf_core::{
     OwnedMessage, OwnedStatus, ProtobufAttributesCodec as CoreProtobufAttributesCodec,
@@ -40,14 +47,64 @@ const _: fn() = || {
     fn assert_core_codec<C: WireCodec<Message = M>, M>() {}
     fn assert_wire_envelope<E: WireEnvelope>() {}
     fn assert_same_wire_format(_: WireFormatId, _: up_rust::WireFormatId) {}
+    fn assert_same_covered_spans<'a>(_: &'a [CoveredSpan], _: &'a [CoveredSpan]) {}
+    fn assert_same_data_id(_: DataId, _: DataId) {}
     fn assert_handle_accepts_zenoh(t: Arc<ZenohTransport>) -> Result<TransportHandle, UStatus> {
         TransportHandle::new(t.transport_id()).with_classic(t)
     }
+    fn assert_native_wire_spine<'a, 'i>(
+        wire: &'a NativeWire,
+        frame: &ArrivalFrame,
+        check: &ScreenCheck,
+        payload: &'i [u8],
+    ) {
+        assert_same_covered_spans(wire.covered_spans(), &[]);
+        if let Ok(screened) = wire.screen(frame, check)
+            && let Ok(admitted) = screened.preflight(payload)
+        {
+            let _: &AdmittedArrival<'a, 'i> = &admitted;
+            if let Ok(protected) = NativeLease::issue_protected(admitted) {
+                let lease: ProtectedLease<'a, 'i> = protected;
+                let verified: VerifiedSpans<'_, 'a> = lease.verified();
+                assert_same_data_id(lease.data_id(), verified.data_id());
+                let _ = lease.span(0);
+                let _released: NativeLease = lease.release(ReturnTiming::Immediate);
+            }
+        }
+    }
+    fn assert_forward_driver_accepts<I: Rx, E: Tx>(
+        kernel: &mut UStreamerKernel<1, 4, 2, 0, 1>,
+        ingress: &mut I,
+        egress: &mut E,
+        binding: ForwardingBinding,
+    ) -> Result<ForwardStep, up_streamer_core::DriverError> {
+        let mark = ingress.drain_mark();
+        let mut driver = ForwardDriver::new(kernel, ingress, egress);
+        driver.forward_one(binding, mark, None)
+    }
 
-    assert_tx::<Iceoryx2ShmPublisher<4, 128, 0, 0, CoreProtobufAttributesCodec<0, 0>>>();
-    assert_rx::<Iceoryx2ShmSubscriber<4, 128, 0, 0, CoreProtobufAttributesCodec<0, 0>>>();
+    type ShippingPub = Iceoryx2ShmPublisher<4, 128, 0, 0, CoreProtobufAttributesCodec<0, 0>>;
+    type ShippingSub = Iceoryx2ShmSubscriber<4, 128, 0, 0, CoreProtobufAttributesCodec<0, 0>>;
+
+    assert_tx::<ShippingPub>();
+    assert_rx::<ShippingSub>();
     assert_tx::<Loopback<2, 64, 0, 0>>();
     assert_rx::<Loopback<2, 64, 0, 0>>();
+
+    let _: fn(
+        &mut UStreamerKernel<1, 4, 2, 0, 1>,
+        &mut ShippingSub,
+        &mut ShippingPub,
+        ForwardingBinding,
+    ) -> Result<ForwardStep, up_streamer_core::DriverError> = assert_forward_driver_accepts;
+    let _: fn(
+        &mut UStreamerKernel<1, 4, 2, 0, 1>,
+        &mut Loopback<2, 64, 0, 0>,
+        &mut Loopback<2, 64, 0, 0>,
+        ForwardingBinding,
+    ) -> Result<ForwardStep, up_streamer_core::DriverError> = assert_forward_driver_accepts;
+    let _ = ValidatedStreamerConfig::<1, 4, 2, 0, 1>::new;
+    let _ = assert_native_wire_spine;
 
     assert_classic::<ZenohTransport>();
     let _ = assert_handle_accepts_zenoh;
