@@ -21,35 +21,30 @@
       "id": "iceoryx2_protobuf_plain",
       "protection": "plain",
       "status_prefix": "up-tck-iceoryx2-protobuf-plain",
-      "declared_hops": [
-        {
-          "hop_id": "iceoryx2_direct_shm",
-          "declared_copies": 1
-        }
-      ]
+      "hop_ids": ["iceoryx2_direct_shm"]
     },
     {
       "id": "iceoryx2_protobuf_e2e",
       "protection": "e2e_profile1",
       "status_prefix": "up-tck-iceoryx2-protobuf-e2e",
-      "declared_hops": [
-        {
-          "hop_id": "iceoryx2_direct_shm",
-          "declared_copies": 1
-        }
-      ]
+      "hop_ids": ["iceoryx2_direct_shm"]
     }
   ],
   "faults": [
     {
       "kind": "codec_abort_after_reserve",
       "protection": "plain",
-      "status_prefix": "up-tck-iceoryx2-protobuf-cal"
+      "status_prefix": "up-tck-iceoryx2-protobuf-abort"
     },
     {
       "kind": "bit_flip",
       "protection": "e2e_profile1",
       "status_prefix": "up-tck-iceoryx2-protobuf-flip"
+    },
+    {
+      "kind": "trait_path_refusal",
+      "protection": "plain",
+      "status_prefix": "up-tck-iceoryx2-protobuf-refusal"
     }
   ]
 }

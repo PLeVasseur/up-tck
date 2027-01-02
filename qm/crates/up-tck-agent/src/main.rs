@@ -2,6 +2,8 @@
 
 //! CLI entrypoint for `up-tck-agent`.
 
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 
 use up_tck_agent::cli::{CliError, parse_args};

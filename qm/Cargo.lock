@@ -425,7 +425,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2057,9 +2057,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.157"
+version = "1.0.158"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+checksum = "32677bed4724cf5acfc0a6e253be59bdf934239bd35e0e5f7c67966db69bf39a"
 dependencies = [
  "itoa",
  "memchr",
@@ -2334,18 +2334,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.30"
+version = "2.0.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e72bd5725cd8a3a56d81a92de131c7ee547b4197a9936e3002faa58f2ab4fbf9"
+checksum = "57fbff919f794f6ba95147b59dae8081ef492bc1074df2c8b37ce353e448a76c"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.30"
+version = "2.0.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ae202eebd806adbad2b4f062a93543f8994f95f6fb710b3a6a57b4b1a3f6b38"
+checksum = "297f3dfdf5dc109245ee931890ac18b1c6f7402c64f9d30f011c9130f85afe1e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2662,23 +2662,15 @@ dependencies = [
 [[package]]
 name = "up-core"
 version = "0.1.0"
-source = "git+https://github.com/PLeVasseur/up-rust?rev=49c07c4c7a7998694c76c4c627ef936f0e1fe63a#49c07c4c7a7998694c76c4c627ef936f0e1fe63a"
+source = "git+https://github.com/PLeVasseur/up-rust?rev=bb83306bd2089fb8ff48e148bd70430c6261e800#bb83306bd2089fb8ff48e148bd70430c6261e800"
 
 [[package]]
-name = "up-streamer"
+name = "up-rust"
 version = "0.1.0"
-source = "git+https://github.com/PLeVasseur/up-streamer-rust?rev=59191a2633d4923fcdaf25a188bfd3feea4ac704#59191a2633d4923fcdaf25a188bfd3feea4ac704"
+source = "git+https://github.com/PLeVasseur/up-rust?rev=bb83306bd2089fb8ff48e148bd70430c6261e800#bb83306bd2089fb8ff48e148bd70430c6261e800"
 dependencies = [
  "up-core",
- "up-streamer-core",
-]
-
-[[package]]
-name = "up-streamer-core"
-version = "0.1.0"
-source = "git+https://github.com/PLeVasseur/up-streamer-rust?rev=59191a2633d4923fcdaf25a188bfd3feea4ac704#59191a2633d4923fcdaf25a188bfd3feea4ac704"
-dependencies = [
- "up-core",
+ "zeroize",
 ]
 
 [[package]]
@@ -2696,41 +2688,53 @@ dependencies = [
  "serde",
  "serde_json",
  "up-core",
- "up-streamer",
+ "up-rust",
  "up-transport-iceoryx2",
  "up-transport-zenoh",
  "up-wire-e2e",
+ "up-wire-protobuf",
  "up-wire-protobuf-core",
 ]
 
 [[package]]
 name = "up-transport-iceoryx2"
 version = "0.1.0"
-source = "git+https://github.com/PLeVasseur/up-transport-iceoryx2-rust?rev=6fece6e2e7dbcc2a71014382479639422d7ab647#6fece6e2e7dbcc2a71014382479639422d7ab647"
+source = "git+https://github.com/PLeVasseur/up-transport-iceoryx2-rust?rev=827af1488385c1ad33baeb2cd65aeed5de5e428d#827af1488385c1ad33baeb2cd65aeed5de5e428d"
 dependencies = [
  "iceoryx2",
+ "up-core",
 ]
 
 [[package]]
 name = "up-transport-zenoh"
 version = "0.1.0"
-source = "git+https://github.com/PLeVasseur/up-transport-zenoh-rust?rev=89ebd529194805f4dfeae1e4e4028c6f50da67e1#89ebd529194805f4dfeae1e4e4028c6f50da67e1"
+source = "git+https://github.com/PLeVasseur/up-transport-zenoh-rust?rev=d917c44648a9d1df19445c84139efdcfd4916120#d917c44648a9d1df19445c84139efdcfd4916120"
 dependencies = [
+ "up-rust",
  "zenoh",
 ]
 
 [[package]]
 name = "up-wire-e2e"
 version = "0.1.0"
-source = "git+https://github.com/PLeVasseur/up-wire-e2e-rust?rev=c8a846a1de64e29dd1c4a1633d12bb4becdf0d80#c8a846a1de64e29dd1c4a1633d12bb4becdf0d80"
+source = "git+https://github.com/PLeVasseur/up-wire-e2e-rust?rev=18767ce457f27a75079734187085900c7ac59299#18767ce457f27a75079734187085900c7ac59299"
 dependencies = [
  "up-core",
 ]
 
 [[package]]
+name = "up-wire-protobuf"
+version = "0.1.0"
+source = "git+https://github.com/PLeVasseur/up-wire-protobuf-rust?rev=1a84627ef79dc31a68ec42104b92ce74680581df#1a84627ef79dc31a68ec42104b92ce74680581df"
+dependencies = [
+ "up-rust",
+ "up-wire-protobuf-core",
+]
+
+[[package]]
 name = "up-wire-protobuf-core"
 version = "0.1.0"
-source = "git+https://github.com/PLeVasseur/up-wire-protobuf-rust?rev=de6bf314953bc5cd7cfee8445304cdb075f05fe8#de6bf314953bc5cd7cfee8445304cdb075f05fe8"
+source = "git+https://github.com/PLeVasseur/up-wire-protobuf-rust?rev=1a84627ef79dc31a68ec42104b92ce74680581df#1a84627ef79dc31a68ec42104b92ce74680581df"
 dependencies = [
  "up-core",
 ]
@@ -2939,6 +2943,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]

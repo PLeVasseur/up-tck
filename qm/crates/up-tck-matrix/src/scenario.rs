@@ -81,16 +81,8 @@ pub enum ScenarioFaultKind {
     CodecAbortAfterReserve,
     /// Flip 1 bit in an E2E-protected frame and verify receiver `DATA_LOSS` refusal with zero deliveries.
     BitFlip,
-}
-
-/// Probe-declared copy count specification for one named transport/SHM hop.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeclaredHopSpec {
-    /// Unique non-empty hop identifier within the subcase.
-    pub hop_id: String,
-    /// Probe-declared copy count on this hop.
-    pub declared_copies: u32,
+    /// Refuse SDK trait data-plane calls while inherent port readiness succeeds -> 0 deliveries.
+    TraitPathRefusal,
 }
 
 /// Pre-configured Publish route parameters bound independently at setup time.
@@ -129,8 +121,8 @@ pub struct ScenarioSubcase {
     pub protection: ProtectionKind,
     /// Prefix used to build fresh per-run Protobuf `OwnedStatus` payloads.
     pub status_prefix: String,
-    /// Per-hop probe-declared copy specifications.
-    pub declared_hops: Vec<DeclaredHopSpec>,
+    /// Non-empty unique hop identifiers measured via live runtime instrumentation.
+    pub hop_ids: Vec<String>,
 }
 
 /// Declarative planted-fault check within a scenario.
@@ -152,7 +144,7 @@ pub struct ScenarioFault {
 pub struct ScenarioConfig {
     /// Unique non-empty scenario name.
     pub name: String,
-    /// Target matrix catalog row ID (e.g. `"M03"`, `"M08"`).
+    /// Target matrix catalog row ID (e.g. `"M03"`).
     pub row_id: String,
     /// Execution topology (2-PID direct).
     pub topology: TopologyKind,
@@ -235,12 +227,12 @@ impl ScenarioConfig {
                     sub.id
                 ));
             }
-            if sub.declared_hops.is_empty() {
-                return Err(format!("subcase '{id}' declared_hops must be non-empty"));
+            if sub.hop_ids.is_empty() {
+                return Err(format!("subcase '{id}' hop_ids must be non-empty"));
             }
             let mut seen_hops = BTreeSet::new();
-            for hop in &sub.declared_hops {
-                let h = hop.hop_id.trim();
+            for hop_id in &sub.hop_ids {
+                let h = hop_id.trim();
                 if h.is_empty() || !seen_hops.insert(h) {
                     return Err(format!("invalid or duplicate hop_id in subcase '{id}'"));
                 }
@@ -273,6 +265,16 @@ impl ScenarioConfig {
                         return Err("bit_flip fault requires e2e_profile1 protection".to_owned());
                     }
                     uses_e2e = true;
+                }
+                ScenarioFaultKind::TraitPathRefusal => {
+                    if self.topology != TopologyKind::DirectTwoProcess
+                        || fault.protection != ProtectionKind::Plain
+                    {
+                        return Err(
+                            "trait_path_refusal requires direct_two_process + plain".to_owned()
+                        );
+                    }
+                    uses_plain = true;
                 }
             }
         }
@@ -434,6 +436,7 @@ mod tests {
                         FaultInjectionKind::CodecAbortAfterReserve
                     }
                     ScenarioFaultKind::BitFlip => FaultInjectionKind::BitFlip,
+                    ScenarioFaultKind::TraitPathRefusal => FaultInjectionKind::TraitPathRefusal,
                 })
                 .collect();
             let req_faults: Vec<FaultInjectionKind> =
@@ -453,6 +456,16 @@ mod tests {
         doc["unexpected_top_level"] = serde_json::json!(true);
         assert!(
             ScenarioConfig::parse_json(&doc.to_string())
+                .unwrap_err()
+                .contains("unknown field")
+        );
+
+        let mut declared_copies_rejected: serde_json::Value =
+            serde_json::from_str(DIRECT_ICEORYX2_PROTOBUF_JSON).expect("direct");
+        declared_copies_rejected["subcases"][0]["declared_hops"] =
+            serde_json::json!([{"hop_id": "x", "declared_copies": 1}]);
+        assert!(
+            ScenarioConfig::parse_json(&declared_copies_rejected.to_string())
                 .unwrap_err()
                 .contains("unknown field")
         );
@@ -494,10 +507,5 @@ mod tests {
             mutate(&mut v);
             assert!(ScenarioConfig::parse_json(&v.to_string()).is_err());
         }
-
-        let mut direct_bridge: serde_json::Value =
-            serde_json::from_str(DIRECT_ICEORYX2_PROTOBUF_JSON).expect("direct");
-        direct_bridge["bridge_transport"] = serde_json::json!("zenoh");
-        assert!(ScenarioConfig::parse_json(&direct_bridge.to_string()).is_err());
     }
 }

@@ -17,6 +17,8 @@
 //! - Unsolicited `onreceive` push notifications from live transport listeners remain
 //!   `UNIMPLEMENTED` until transport backends are wired into `up-tck`.
 
+#![forbid(unsafe_code)]
+
 pub mod cli;
 pub mod json;
 pub mod protocol;

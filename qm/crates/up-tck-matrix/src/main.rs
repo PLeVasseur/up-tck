@@ -7,10 +7,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use up_tck_matrix::evaluator::{CapabilityBoard, LiveMatrixAdapter, UnwiredAdapter};
+use up_tck_matrix::instrumentation::CountingSystemAlloc;
 use up_tck_matrix::model::RowStatus;
 use up_tck_matrix::render::{BoardFormat, render_scenario_result};
 use up_tck_matrix::roles::run_internal_scenario_worker;
 use up_tck_matrix::runner::run_scenario_file;
+
+#[global_allocator]
+static GLOBAL_ALLOC: CountingSystemAlloc = CountingSystemAlloc::new();
 
 fn usage() -> &'static str {
     "Usage: up-tck-matrix [--board] [--unwired] [--scenario <PATH>] [--format <markdown|json> | --json]\n\

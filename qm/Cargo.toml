@@ -14,19 +14,22 @@ license = "Apache-2.0"
 [workspace.dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-up-core = { git = "https://github.com/PLeVasseur/up-rust", rev = "49c07c4c7a7998694c76c4c627ef936f0e1fe63a", default-features = false }
-up-wire-protobuf-core = { git = "https://github.com/PLeVasseur/up-wire-protobuf-rust", rev = "de6bf314953bc5cd7cfee8445304cdb075f05fe8", default-features = false }
-up-wire-e2e = { git = "https://github.com/PLeVasseur/up-wire-e2e-rust", rev = "c8a846a1de64e29dd1c4a1633d12bb4becdf0d80", default-features = false }
-up-transport-iceoryx2 = { git = "https://github.com/PLeVasseur/up-transport-iceoryx2-rust", rev = "6fece6e2e7dbcc2a71014382479639422d7ab647", default-features = false }
-up-streamer = { git = "https://github.com/PLeVasseur/up-streamer-rust", rev = "59191a2633d4923fcdaf25a188bfd3feea4ac704", default-features = false }
-up-transport-zenoh = { git = "https://github.com/PLeVasseur/up-transport-zenoh-rust", rev = "89ebd529194805f4dfeae1e4e4028c6f50da67e1", default-features = false }
+up-core = { git = "https://github.com/PLeVasseur/up-rust", rev = "bb83306bd2089fb8ff48e148bd70430c6261e800", default-features = false }
+up-rust = { git = "https://github.com/PLeVasseur/up-rust", rev = "bb83306bd2089fb8ff48e148bd70430c6261e800", default-features = false }
+up-wire-protobuf-core = { git = "https://github.com/PLeVasseur/up-wire-protobuf-rust", rev = "1a84627ef79dc31a68ec42104b92ce74680581df", default-features = false }
+up-wire-protobuf = { git = "https://github.com/PLeVasseur/up-wire-protobuf-rust", rev = "1a84627ef79dc31a68ec42104b92ce74680581df", default-features = false }
+up-wire-e2e = { git = "https://github.com/PLeVasseur/up-wire-e2e-rust", rev = "18767ce457f27a75079734187085900c7ac59299", default-features = false }
+up-transport-iceoryx2 = { git = "https://github.com/PLeVasseur/up-transport-iceoryx2-rust", rev = "827af1488385c1ad33baeb2cd65aeed5de5e428d", default-features = false }
+up-transport-zenoh = { git = "https://github.com/PLeVasseur/up-transport-zenoh-rust", rev = "d917c44648a9d1df19445c84139efdcfd4916120", default-features = false }
 
 [profile.release]
 overflow-checks = true
 panic = "abort"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# `up-tck-agent` enforces `#![forbid(unsafe_code)]`; workspace-level `deny`
+# lets `up-tck-matrix`'s counting `GlobalAlloc` opt in narrowly.
+unsafe_code = "deny"
 dead_code = "deny"
 unreachable_pub = "deny"
 missing_debug_implementations = "deny"

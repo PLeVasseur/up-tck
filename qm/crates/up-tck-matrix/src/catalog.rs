@@ -3,10 +3,11 @@
 //! Exact `M01..M16` 2x2x2 + Streamer compatibility matrix catalog,
 //! enforcing locked safety-vs-QM boundaries (`iceoryx2` and `LoLa` are Safety-only, never QM),
 //! explicit Direct Safety Serialized Plain coverage, per-subcase coverage for combined rows,
-//! multi-recipient fan-out on `M16`, and separated `planned_tools` metadata (zero `Oracle` tags).
+//! multi-recipient fan-out on `M16`, API-level pass / allocator expectations, and separated
+//! `planned_tools` metadata.
 
 use crate::model::{
-    CopyExpectation, FaultEgressRule, FaultInjectionKind, MatrixRowSpec, RefusalCause,
+    ApiPassExpectation, FaultEgressRule, FaultInjectionKind, MatrixRowSpec, RefusalCause,
     RefusalEgressRule, ReplayWindowRule, RequiredFaultSpec, RowCategory, SubcaseKind, SubcaseSpec,
     VerificationTool,
 };
@@ -24,14 +25,14 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::DirectSafetyShm,
             path: "iceoryx2(no_std) -> Direct -> iceoryx2(no_std)",
             wire_and_safety_mode: "Native Plain (safety, 0 qm/)",
-            copy_expectation: CopyExpectation::ZeroCopy,
-            copy_assertion_summary: "0-copy in-place NativeView; align_up(H,A)+N",
+            api_pass_expectation: ApiPassExpectation::ZeroCopyHeld,
+            api_pass_summary: "0 copy_payload_into, Held Rx::payload ptr identity, 0 hot allocs",
             required_subcases: &[SubcaseSpec {
                 id: "iceoryx2_native_plain",
                 kind: SubcaseKind::PositiveDelivery {
                     expected_recipients: 1,
-                    copy_expectation: CopyExpectation::ZeroCopy,
-                    required_copy_hops: 1,
+                    api_pass_expectation: ApiPassExpectation::ZeroCopyHeld,
+                    required_hops: 1,
                     require_black_channel_frame_match: false,
                 },
             }],
@@ -56,14 +57,14 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::DirectSafetyShm,
             path: "iceoryx2(no_std) -> Direct -> iceoryx2(no_std)",
             wire_and_safety_mode: "Native + E2E P1 (safety, 0 qm/)",
-            copy_expectation: CopyExpectation::ZeroCopy,
-            copy_assertion_summary: "0-copy read loan; CRC-64 covers field spans only",
+            api_pass_expectation: ApiPassExpectation::ZeroCopyHeld,
+            api_pass_summary: "0 copy_payload_into, Held Rx::payload ptr identity, 0 hot allocs",
             required_subcases: &[SubcaseSpec {
                 id: "iceoryx2_native_e2e_p1",
                 kind: SubcaseKind::PositiveDelivery {
                     expected_recipients: 1,
-                    copy_expectation: CopyExpectation::ZeroCopy,
-                    required_copy_hops: 1,
+                    api_pass_expectation: ApiPassExpectation::ZeroCopyHeld,
+                    required_hops: 1,
                     require_black_channel_frame_match: false,
                 },
             }],
@@ -96,15 +97,15 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::DirectSafetyShm,
             path: "iceoryx2(no_std) -> Direct -> iceoryx2(no_std)",
             wire_and_safety_mode: "Serialized (Protobuf) Plain + E2E (safety, 0 qm/)",
-            copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-            copy_assertion_summary: "1-write bounded slot; volatile scrub on abort",
+            api_pass_expectation: ApiPassExpectation::SingleWriteBoundedSlot,
+            api_pass_summary: "1 Tx::slot_mut write, 0 copy_payload_into, Held ptr identity, 0 hot allocs",
             required_subcases: &[
                 SubcaseSpec {
                     id: "iceoryx2_protobuf_plain",
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
-                        copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                        required_copy_hops: 1,
+                        api_pass_expectation: ApiPassExpectation::SingleWriteBoundedSlot,
+                        required_hops: 1,
                         require_black_channel_frame_match: false,
                     },
                 },
@@ -112,8 +113,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     id: "iceoryx2_protobuf_e2e",
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
-                        copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                        required_copy_hops: 1,
+                        api_pass_expectation: ApiPassExpectation::SingleWriteBoundedSlot,
+                        required_hops: 1,
                         require_black_channel_frame_match: false,
                     },
                 },
@@ -129,8 +130,13 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     expected_refusal_cause: RefusalCause::InvalidE2eIntegrity,
                     egress_rule: FaultEgressRule::MustBeZeroDelivery,
                 },
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::TraitPathRefusal,
+                    expected_refusal_cause: RefusalCause::TraitPathRefused,
+                    egress_rule: FaultEgressRule::MustBeZeroDelivery,
+                },
             ],
-            planted_fault_summary: "Fail codec after reserve -> seq advances, slot wiped; 1-bit E2E flip -> DATA_LOSS",
+            planted_fault_summary: "Abort scrub + seq advance; 1-bit E2E flip -> DATA_LOSS; refusing trait -> 0 delivery",
             planned_tools: &[
                 VerificationTool::StaticVectors,
                 VerificationTool::Miri,
@@ -146,15 +152,15 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::DirectSafetyShm,
             path: "LoLa(no_std) -> Direct -> LoLa(no_std)",
             wire_and_safety_mode: "Native Plain + Native+E2E (safety, 0 qm/)",
-            copy_expectation: CopyExpectation::ZeroCopy,
-            copy_assertion_summary: "0-copy 24B ULOL v2 header; non-unit CommitCtx",
+            api_pass_expectation: ApiPassExpectation::ZeroCopyHeld,
+            api_pass_summary: "0 copy_payload_into, Held Rx::payload ptr identity, 0 hot allocs",
             required_subcases: &[
                 SubcaseSpec {
                     id: "lola_native_plain",
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
-                        copy_expectation: CopyExpectation::ZeroCopy,
-                        required_copy_hops: 1,
+                        api_pass_expectation: ApiPassExpectation::ZeroCopyHeld,
+                        required_hops: 1,
                         require_black_channel_frame_match: false,
                     },
                 },
@@ -162,8 +168,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     id: "lola_native_e2e",
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
-                        copy_expectation: CopyExpectation::ZeroCopy,
-                        required_copy_hops: 1,
+                        api_pass_expectation: ApiPassExpectation::ZeroCopyHeld,
+                        required_hops: 1,
                         require_black_channel_frame_match: false,
                     },
                 },
@@ -197,15 +203,19 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::DirectSafetyShm,
             path: "LoLa(no_std) -> Direct -> LoLa(no_std)",
             wire_and_safety_mode: "Serialized (XCDR2) Plain + E2E (safety, 0 qm/)",
-            copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-            copy_assertion_summary: "1-write bounded LoLa slot; aligned padding checked",
+            api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                max_copy_out_calls: 1,
+            },
+            api_pass_summary: "<=1 copy_payload_into, 1 bounded LoLa slot write, 0 hot allocs",
             required_subcases: &[
                 SubcaseSpec {
                     id: "lola_xcdr2_plain",
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
-                        copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                        required_copy_hops: 1,
+                        api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                            max_copy_out_calls: 1,
+                        },
+                        required_hops: 1,
                         require_black_channel_frame_match: false,
                     },
                 },
@@ -213,8 +223,10 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     id: "lola_xcdr2_e2e",
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
-                        copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                        required_copy_hops: 1,
+                        api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                            max_copy_out_calls: 1,
+                        },
+                        required_hops: 1,
                         require_black_channel_frame_match: false,
                     },
                 },
@@ -247,14 +259,18 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::SafetyStreamer,
             path: "iceoryx2(no_std) -> Safety Streamer -> iceoryx2(no_std)",
             wire_and_safety_mode: "Native + E2E (safety, 0 qm/)",
-            copy_expectation: CopyExpectation::ExactCopies { expected_copies: 1 },
-            copy_assertion_summary: "1 opaque copy to egress loan (iceoryx2 0.11 no adopt)",
+            api_pass_expectation: ApiPassExpectation::ExactCopyOut {
+                expected_copy_out_calls: 1,
+            },
+            api_pass_summary: "1 SourceAccess copy_payload_into, 0 Rx::payload borrows, 0 hot allocs",
             required_subcases: &[SubcaseSpec {
                 id: "safety_streamer_iceoryx2_native_e2e",
                 kind: SubcaseKind::PositiveDelivery {
                     expected_recipients: 1,
-                    copy_expectation: CopyExpectation::ExactCopies { expected_copies: 1 },
-                    required_copy_hops: 1,
+                    api_pass_expectation: ApiPassExpectation::ExactCopyOut {
+                        expected_copy_out_calls: 1,
+                    },
+                    required_hops: 1,
                     require_black_channel_frame_match: false,
                 },
             }],
@@ -278,15 +294,19 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::SafetyStreamer,
             path: "iceoryx2(no_std) -> Safety Streamer -> LoLa(no_std)",
             wire_and_safety_mode: "XCDR2 / Native + E2E (safety, 0 qm/)",
-            copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-            copy_assertion_summary: "<=1 copy to LoLa loan; 0 transcode; meta convert",
+            api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                max_copy_out_calls: 1,
+            },
+            api_pass_summary: "<=1 copy_payload_into to LoLa loan, 0 transcode, 0 hot allocs",
             required_subcases: &[
                 SubcaseSpec {
                     id: "iceoryx2_to_lola_xcdr2_e2e",
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
-                        copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                        required_copy_hops: 1,
+                        api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                            max_copy_out_calls: 1,
+                        },
+                        required_hops: 1,
                         require_black_channel_frame_match: false,
                     },
                 },
@@ -294,8 +314,10 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     id: "iceoryx2_to_lola_native_e2e",
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
-                        copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                        required_copy_hops: 1,
+                        api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                            max_copy_out_calls: 1,
+                        },
+                        required_hops: 1,
                         require_black_channel_frame_match: false,
                     },
                 },
@@ -327,14 +349,18 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::CrossDomainBlackChannel,
             path: "iceoryx2(no_std, Safety) -> QM Streamer -> zenoh(QM) -> QM Streamer -> iceoryx2(no_std, Safety)",
             wire_and_safety_mode: "Protobuf + E2E (Black Channel)",
-            copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-            copy_assertion_summary: "<=1 copy/SHM hop; byte-identical E2E across QM",
+            api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                max_copy_out_calls: 1,
+            },
+            api_pass_summary: "<=1 API copy_payload_into/SHM hop; byte-identical E2E across QM",
             required_subcases: &[SubcaseSpec {
                 id: "black_channel_iceoryx2_zenoh_roundtrip",
                 kind: SubcaseKind::PositiveDelivery {
                     expected_recipients: 1,
-                    copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                    required_copy_hops: 2,
+                    api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                        max_copy_out_calls: 1,
+                    },
+                    required_hops: 2,
                     require_black_channel_frame_match: true,
                 },
             }],
@@ -351,21 +377,25 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::Aeneas,
                 VerificationTool::TwoProc,
             ],
-            unwired_not_run_reason: "QM Streamer, iceoryx2, and zenoh transports not wired yet",
+            unwired_not_run_reason: "QM streamer driver over shipping Tx/Rx and UTransport not wired yet",
         },
         MatrixRowSpec {
             id: "M09",
             category: RowCategory::CrossDomainBlackChannel,
             path: "iceoryx2(no_std, Safety) -> QM Streamer -> zenoh(QM) -> QM Streamer -> iceoryx2(no_std, Safety)",
             wire_and_safety_mode: "Protobuf + E2E (Black Channel)",
-            copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-            copy_assertion_summary: "0 transcode; replay state survives QM restart/dup",
+            api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                max_copy_out_calls: 1,
+            },
+            api_pass_summary: "0 transcode; replay state survives QM restart/dup",
             required_subcases: &[SubcaseSpec {
                 id: "black_channel_replay_survives_qm_restart",
                 kind: SubcaseKind::PositiveDelivery {
                     expected_recipients: 1,
-                    copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                    required_copy_hops: 2,
+                    api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                        max_copy_out_calls: 1,
+                    },
+                    required_hops: 2,
                     require_black_channel_frame_match: true,
                 },
             }],
@@ -395,14 +425,18 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::CrossDomainBlackChannel,
             path: "LoLa(no_std, Safety) -> QM Streamer -> mqtt5(QM) -> QM Streamer -> LoLa(no_std, Safety)",
             wire_and_safety_mode: "XCDR2 + E2E (Black Channel)",
-            copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-            copy_assertion_summary: "<=1 copy/SHM leg; MQTT5 props keep TTL/encoding",
+            api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                max_copy_out_calls: 1,
+            },
+            api_pass_summary: "<=1 copy_payload_into/SHM leg; MQTT5 props keep TTL/encoding",
             required_subcases: &[SubcaseSpec {
                 id: "black_channel_lola_mqtt5_roundtrip",
                 kind: SubcaseKind::PositiveDelivery {
                     expected_recipients: 1,
-                    copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                    required_copy_hops: 2,
+                    api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                        max_copy_out_calls: 1,
+                    },
+                    required_hops: 2,
                     require_black_channel_frame_match: true,
                 },
             }],
@@ -425,15 +459,19 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::QmCrossNet,
             path: "zenoh(QM) -> QM Streamer -> mqtt5(QM)",
             wire_and_safety_mode: "v1.6 Protobuf Plain + E2E (QM Cross-Net + Foreign Peer)",
-            copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-            copy_assertion_summary: "0-stage pass-through; ZBytes -> MQTT5 exact",
+            api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                max_copy_out_calls: 1,
+            },
+            api_pass_summary: "0-stage pass-through; ZBytes -> MQTT5 exact",
             required_subcases: &[
                 SubcaseSpec {
                     id: "zenoh_to_mqtt5_protobuf_plain",
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
-                        copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                        required_copy_hops: 1,
+                        api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                            max_copy_out_calls: 1,
+                        },
+                        required_hops: 1,
                         require_black_channel_frame_match: false,
                     },
                 },
@@ -441,8 +479,10 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     id: "zenoh_to_mqtt5_protobuf_e2e",
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
-                        copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                        required_copy_hops: 1,
+                        api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                            max_copy_out_calls: 1,
+                        },
+                        required_hops: 1,
                         require_black_channel_frame_match: false,
                     },
                 },
@@ -450,8 +490,10 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     id: "foreign_peer_wire_interop",
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
-                        copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                        required_copy_hops: 1,
+                        api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                            max_copy_out_calls: 1,
+                        },
+                        required_hops: 1,
                         require_black_channel_frame_match: false,
                     },
                 },
@@ -481,8 +523,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::RefusalAndCompanion,
             path: "iceoryx2/LoLa(Safety) -> QM Streamer -> zenoh/mqtt5(QM)",
             wire_and_safety_mode: "Native -> Net Refusal w/o ABI + Serialized Control (Negative)",
-            copy_expectation: CopyExpectation::ZeroEgressBytes,
-            copy_assertion_summary: "0 egress bytes sent; byte-leg refused (Cause.native); control frame passes",
+            api_pass_expectation: ApiPassExpectation::ZeroEgressBytes,
+            api_pass_summary: "0 egress bytes sent; byte-leg refused (Cause.native); control frame passes",
             required_subcases: &[
                 SubcaseSpec {
                     id: "iceoryx2_native_to_zenoh_refused",
@@ -504,8 +546,10 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     id: "serialized_control_frame_delivered",
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
-                        copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                        required_copy_hops: 1,
+                        api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                            max_copy_out_calls: 1,
+                        },
+                        required_hops: 1,
                         require_black_channel_frame_match: false,
                     },
                 },
@@ -528,8 +572,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::RefusalAndCompanion,
             path: "iceoryx2(Safety)/zenoh(QM) -> Streamer -> iceoryx2(Safety)/zenoh(QM)",
             wire_and_safety_mode: "Invalid E2E + ASIL Setup Misuse (Negative)",
-            copy_expectation: CopyExpectation::ZeroDelivery,
-            copy_assertion_summary: "0 delivery; replay window intact; classic on ASIL refused",
+            api_pass_expectation: ApiPassExpectation::ZeroDelivery,
+            api_pass_summary: "0 delivery; replay window intact; classic on ASIL refused",
             required_subcases: &[
                 SubcaseSpec {
                     id: "invalid_e2e_drop_replay_intact",
@@ -585,15 +629,19 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::RefusalAndCompanion,
             path: "iceoryx2(no_std, Safety) -> QM Streamer -> zenoh(QM)",
             wire_and_safety_mode: "L2 RPC + E2E Echo / Timeout / Cancel (Companion)",
-            copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-            copy_assertion_summary: "<=1 copy/leg; correlated Streamer RPC error reply",
+            api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                max_copy_out_calls: 1,
+            },
+            api_pass_summary: "<=1 copy_payload_into/leg; correlated Streamer RPC error reply",
             required_subcases: &[
                 SubcaseSpec {
                     id: "rpc_e2e_echo",
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
-                        copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                        required_copy_hops: 1,
+                        api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                            max_copy_out_calls: 1,
+                        },
+                        required_hops: 1,
                         require_black_channel_frame_match: false,
                     },
                 },
@@ -601,8 +649,10 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     id: "rpc_timeout_reply",
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
-                        copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                        required_copy_hops: 1,
+                        api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                            max_copy_out_calls: 1,
+                        },
+                        required_hops: 1,
                         require_black_channel_frame_match: false,
                     },
                 },
@@ -641,15 +691,19 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::RefusalAndCompanion,
             path: "zenoh(QM)/iceoryx2(no_std, Safety) -> Direct/Streamer -> uSubscription(L3)",
             wire_and_safety_mode: "Protobuf L3 Wildcard + Expiry (Companion)",
-            copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-            copy_assertion_summary: "QM L2 RPC/Notifier; v4 wildcard instance/major",
+            api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                max_copy_out_calls: 1,
+            },
+            api_pass_summary: "QM L2 RPC/Notifier; v4 wildcard instance/major",
             required_subcases: &[
                 SubcaseSpec {
                     id: "l3_wildcard_delivery",
                     kind: SubcaseKind::PositiveDelivery {
                         expected_recipients: 1,
-                        copy_expectation: CopyExpectation::MaxCopies { max_copies: 1 },
-                        required_copy_hops: 1,
+                        api_pass_expectation: ApiPassExpectation::MaxCopyOut {
+                            max_copy_out_calls: 1,
+                        },
+                        required_hops: 1,
                         require_black_channel_frame_match: false,
                     },
                 },
@@ -687,14 +741,14 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::DirectSafetyShm,
             path: "iceoryx2(no_std) -> Direct -> 2x iceoryx2(no_std)",
             wire_and_safety_mode: "Multi-PID Custody + Backpressure (safety)",
-            copy_expectation: CopyExpectation::ZeroCopy,
-            copy_assertion_summary: "0-copy fan-out to 2 independent subscribers; held loan pins slot",
+            api_pass_expectation: ApiPassExpectation::ZeroCopyHeld,
+            api_pass_summary: "0 copy_payload_into fan-out to 2 independent subscribers; held loan pins slot",
             required_subcases: &[SubcaseSpec {
                 id: "iceoryx2_two_subscriber_fanout_custody",
                 kind: SubcaseKind::PositiveDelivery {
                     expected_recipients: 2,
-                    copy_expectation: CopyExpectation::ZeroCopy,
-                    required_copy_hops: 1,
+                    api_pass_expectation: ApiPassExpectation::ZeroCopyHeld,
+                    required_hops: 1,
                     require_black_channel_frame_match: false,
                 },
             }],

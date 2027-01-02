@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Consolidated live multi-process integration verification for the
-//! config-driven scenario harness: `M03` 2-PID direct `iceoryx2` Protobuf
-//! Plain/E2E/abort-scrub/bit-flip and `--scenario` CLI execution.
+//! config-driven scenario harness: `M03` 2-PID direct `iceoryx2` over generic
+//! `up_core::{Tx, Rx}`, `CountingSystemAlloc` steady-state 0-alloc checks,
+//! `Held` pointer-identity checks, abort scrub, 1-bit E2E flip, and
+//! `TraitPathRefusal`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -12,10 +14,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use up_tck_matrix::evaluator::CapabilityBoard;
-use up_tck_matrix::model::{RowStatus, STANDING_DISCLOSURES, VerificationStatus, VerificationTool};
+use up_tck_matrix::model::{
+    CapabilityConformanceStatus, RowStatus, STANDING_DISCLOSURES, VerificationStatus,
+    VerificationTool,
+};
 use up_tck_matrix::roles::WORKER_REPORT_PREFIX;
 use up_tck_matrix::roles::endpoint::{
-    ReceiverMode, SafetyReceiverReport, SafetyReceiverSpec, SafetySenderSpec, SenderMode,
+    ReceiverMode, SafetyReceiverReport, SafetyReceiverSpec, SafetySenderReport, SafetySenderSpec,
+    SenderMode,
 };
 use up_tck_matrix::wires::e2e::PROTOBUF_E2E_PROFILE1_ENCODING;
 use up_tck_matrix::wires::protobuf::{PROTOBUF_ENCODING, TopicFields};
@@ -59,23 +65,31 @@ fn parse_report<T: DeserializeOwned>(out: &Output) -> T {
 }
 
 #[test]
-fn live_matrix_adapter_passes_m03_with_partial_verification_and_leaves_15_not_run() {
+fn live_matrix_adapter_passes_m03_over_shipping_tx_rx_and_leaves_15_not_run() {
     assert!(!matrix_bin().is_empty());
     let board = CapabilityBoard::evaluate(&LiveMatrixAdapter);
 
     for row in &board.rows {
         match row.spec.id {
             "M03" => {
-                assert!(matches!(
-                    row.status,
-                    RowStatus::Pass {
-                        verified_subcases: 2,
-                        max_declared_hop_copies: 1,
-                        total_observed_deliveries: 2,
-                        verified_fault_hooks: 2,
-                        ..
-                    }
-                ));
+                assert!(
+                    matches!(
+                        row.status,
+                        RowStatus::Pass {
+                            verified_subcases: 2,
+                            max_hot_alloc_calls: 0,
+                            total_tx_slot_writes: 2,
+                            total_rx_payload_borrows: 2,
+                            total_rx_copy_out_calls: 0,
+                            held_pointer_identities_verified: 2,
+                            total_observed_deliveries: 2,
+                            verified_fault_hooks: 3,
+                            ..
+                        }
+                    ),
+                    "unexpected M03 status: {:?}",
+                    row.status
+                );
                 assert_eq!(row.verification, VerificationStatus::Partial);
                 assert_eq!(row.status.executed_tools(), &[VerificationTool::TwoProc]);
             }
@@ -89,9 +103,28 @@ fn live_matrix_adapter_passes_m03_with_partial_verification_and_leaves_15_not_ru
 
     let s = board.summary();
     assert_eq!(
-        (s.total, s.pass, s.fail, s.not_run, s.verification_partial),
-        (16, 1, 0, 15, 1)
+        (
+            s.total,
+            s.pass,
+            s.fail,
+            s.not_run,
+            s.verification_partial,
+            s.capabilities.pass,
+            s.capabilities.not_run,
+            s.capabilities.not_implemented,
+        ),
+        (16, 1, 0, 15, 1, 3, 2, 3)
     );
+    for cap in &board.capabilities {
+        match cap.id {
+            "C01" | "C02" | "C03" => assert_eq!(cap.status, CapabilityConformanceStatus::Pass),
+            "C04" | "C05" => assert_eq!(cap.status, CapabilityConformanceStatus::NotRun),
+            "C06" | "C07" | "C08" => {
+                assert_eq!(cap.status, CapabilityConformanceStatus::NotImplemented)
+            }
+            other => panic!("unexpected capability id {other}"),
+        }
+    }
 }
 
 #[test]
@@ -101,7 +134,11 @@ fn cli_live_board_json_is_byte_identical_across_consecutive_runs() {
             .args(["--board", "--json"])
             .output()
             .expect("run --board --json");
-        assert!(out.status.success());
+        assert!(
+            out.status.success(),
+            "board failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let s = String::from_utf8(out.stdout).expect("UTF-8");
         assert!(!s.contains('!'));
         s
@@ -109,10 +146,15 @@ fn cli_live_board_json_is_byte_identical_across_consecutive_runs() {
     let r1 = run();
     assert_eq!(r1, run());
     let doc: Value = serde_json::from_str(&r1).expect("valid JSON");
-    assert_eq!(doc["summary"]["pass"], 1);
-    assert_eq!(doc["summary"]["fail"], 0);
-    assert_eq!(doc["summary"]["not_run"], 15);
-    assert_eq!(doc["summary"]["verification_partial"], 1);
+    assert_eq!(doc["summary"]["compatibility"]["pass"], 1);
+    assert_eq!(doc["summary"]["compatibility"]["fail"], 0);
+    assert_eq!(doc["summary"]["compatibility"]["not_run"], 15);
+    assert_eq!(doc["summary"]["capability_conformance"]["pass"], 3);
+    assert_eq!(
+        doc["summary"]["capability_conformance"]["not_implemented"],
+        3
+    );
+    assert_eq!(doc["summary"]["verification"]["partial"], 1);
 }
 
 #[test]
@@ -128,9 +170,9 @@ fn cli_scenario_flag_runs_passing_json_files_and_rejects_invalid_scenario_files(
     let doc: Value = serde_json::from_str(&stdout).expect("valid scenario JSON");
     assert_eq!(doc["scenario"]["row_id"], "M03");
     assert_eq!(doc["scenario"]["verify_outer_metadata_equality"], false);
-    assert_eq!(doc["row"]["id"], "M03");
-    assert_eq!(doc["row"]["compatibility"], "PASS");
-    assert_eq!(doc["row"]["verification"], "PARTIAL");
+    assert_eq!(doc["compatibility_row"]["id"], "M03");
+    assert_eq!(doc["compatibility_row"]["compatibility"], "PASS");
+    assert_eq!(doc["verification_row"]["verification"], "PARTIAL");
 
     let md_out = Command::new(matrix_bin())
         .args(["--scenario", direct_path.to_str().unwrap()])
@@ -167,8 +209,14 @@ fn run_two_proc(label: &str, tx_auth: &str, tx_enc: u16, bitflip: bool) -> (Outp
     fs::create_dir_all(&shm_dir).unwrap();
     fs::create_dir_all(&sync_dir).unwrap();
     let root = shm_dir.to_str().unwrap().to_owned();
-    let ready = sync_dir.join("receiver.ready").display().to_string();
-    let done = sync_dir.join("receiver.done").display().to_string();
+    let f = |n: &str| sync_dir.join(n).display().to_string();
+    let (ready, sender_ready, connected, sent, done) = (
+        f("receiver.ready"),
+        f("sender.ready"),
+        f("connected.ready"),
+        f("sent.ready"),
+        f("receiver.done"),
+    );
     let service = format!("uprotocol/v0/tck/scenario/reg_{label}");
     let nonce = 0x0011_2233_4455_6677_u64;
     let (uuid_msb, uuid_lsb) = (0x0190_e4c3_1a2b_7c3d_u64, 0x8e4f_5a6b_7c8d_9e0f_u64);
@@ -185,9 +233,13 @@ fn run_two_proc(label: &str, tx_auth: &str, tx_enc: u16, bitflip: bool) -> (Outp
                 declared_data_id: None,
                 expect_bitflip: bitflip,
             },
+            origin: 2,
             root: root.clone(),
             service: service.clone(),
             ready_file: ready.clone(),
+            wait_sender_ready: sender_ready.clone(),
+            connected_file: connected.clone(),
+            wait_sent: sent.clone(),
             done_file: done.clone(),
             timeout_ms: 8_000,
         },
@@ -200,9 +252,13 @@ fn run_two_proc(label: &str, tx_auth: &str, tx_enc: u16, bitflip: bool) -> (Outp
                 uuid_lsb,
                 inject_bitflip: bitflip,
             },
+            origin: 1,
             root,
             service,
             wait_ready: ready,
+            sender_ready_file: sender_ready,
+            wait_connected: connected,
+            sent_file: sent,
             wait_done: done,
             nonce,
             source: topic(tx_auth),
@@ -222,7 +278,40 @@ fn run_two_proc(label: &str, tx_auth: &str, tx_enc: u16, bitflip: bool) -> (Outp
 }
 
 #[test]
-fn direct_two_process_rejects_retagged_plain_encoding_before_crc_and_off_topic_authority() {
+fn direct_two_process_verifies_zero_hot_allocs_ptr_identity_retag_bitflip_offtopic_and_refusal() {
+    // 1. Positive E2E exchange proves 0 hot-window GlobalAlloc calls, verified
+    //    Held pointer identity, distinct origins, and trait call counters.
+    let (pos_rx, pos_tx) = run_two_proc(
+        "pos-inst",
+        "veh.tck",
+        PROTOBUF_E2E_PROFILE1_ENCODING.0,
+        false,
+    );
+    assert!(
+        pos_tx.status.success() && pos_rx.status.success(),
+        "tx stderr={}, rx stderr={}",
+        String::from_utf8_lossy(&pos_tx.stderr),
+        String::from_utf8_lossy(&pos_rx.stderr)
+    );
+    let tx_rep: SafetySenderReport = parse_report(&pos_tx);
+    let rx_rep: SafetyReceiverReport = parse_report(&pos_rx);
+    assert_eq!((tx_rep.origin, rx_rep.origin), (1, 2));
+    assert_eq!((tx_rep.hot_alloc_calls, rx_rep.hot_alloc_calls), (0, 0));
+    assert_eq!(tx_rep.tx_counters.commit_calls, 1);
+    assert_eq!(tx_rep.tx_counters.slot_mut_calls, 1);
+    assert_eq!(rx_rep.rx_counters.poll_hits, 1);
+    assert_eq!(rx_rep.rx_counters.payload_borrow_calls, 1);
+    assert_eq!(rx_rep.rx_counters.copy_payload_into_calls, 0);
+    assert_eq!(rx_rep.rx_counters.release_calls, 1);
+    assert!(
+        rx_rep
+            .held_pointer_identity
+            .is_some_and(|obs| obs.matches_held_loan()),
+        "expected matching Held pointer identity: {:?}",
+        rx_rep.held_pointer_identity
+    );
+
+    // 2. Retagged plain encoding refused strictly before CRC verification.
     let (rx, tx) = run_two_proc("retag-e2e", "veh.tck", PROTOBUF_ENCODING.0, false);
     assert!(tx.status.success() && !rx.status.success());
     assert!(!String::from_utf8_lossy(&rx.stdout).contains(WORKER_REPORT_PREFIX));
@@ -236,6 +325,7 @@ fn direct_two_process_rejects_retagged_plain_encoding_before_crc_and_off_topic_a
         (0, "unprotected_encoding")
     );
 
+    // 3. 1-bit E2E corruption rejected with DATA_LOSS (`invalid_e2e_integrity`).
     let (bf_ok_rx, bf_ok_tx) =
         run_two_proc("tag-bf", "veh.tck", PROTOBUF_E2E_PROFILE1_ENCODING.0, true);
     assert!(bf_ok_tx.status.success() && bf_ok_rx.status.success());
@@ -245,6 +335,7 @@ fn direct_two_process_rejects_retagged_plain_encoding_before_crc_and_off_topic_a
         (0, "invalid_e2e_integrity")
     );
 
+    // 4. Off-topic authority rejected fail-closed by `Rx::poll` route binding (`DATA_LOSS`).
     let (off_rx, off_tx) = run_two_proc(
         "offtopic-e2e",
         "veh.offtopic",
@@ -252,5 +343,9 @@ fn direct_two_process_rejects_retagged_plain_encoding_before_crc_and_off_topic_a
         false,
     );
     assert!(off_tx.status.success() && !off_rx.status.success());
-    assert!(String::from_utf8_lossy(&off_rx.stderr).contains("undeclared_source"));
+    assert!(
+        String::from_utf8_lossy(&off_rx.stderr).contains("Rx::poll failed"),
+        "expected Rx::poll fail-closed rejection on off-topic authority, got: {}",
+        String::from_utf8_lossy(&off_rx.stderr)
+    );
 }

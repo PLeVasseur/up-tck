@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Generic multi-process scenario runner supporting `DirectTwoProcess`
-//! topologies from declarative [`ScenarioConfig`] definitions.
+//! topologies from declarative [`ScenarioConfig`] definitions, enforcing
+//! pairwise distinct `TransportOrigin` assignment and assembling real
+//! `up_core::{Tx, Rx}` API-level / `GlobalAlloc` / pointer-identity
+//! instrumentation.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -14,9 +17,9 @@ use serde::de::DeserializeOwned;
 use crate::catalog::matrix_catalog;
 use crate::evaluator::evaluate_row;
 use crate::model::{
-    AbortScrubEvidence, DeliveryObservation, FaultCheckEvidence, FaultInjectionKind, HopCopyCount,
-    MatrixRowResult, MatrixRowSpec, ProbeEvidence, ProbeOutcome, RefusalCause, SubcaseObservation,
-    VerificationTool,
+    AbortScrubEvidence, DeliveryObservation, FaultCheckEvidence, FaultInjectionKind,
+    HopInstrumentation, MatrixRowResult, MatrixRowSpec, ProbeEvidence, ProbeOutcome, RefusalCause,
+    SubcaseObservation, TraitPathRefusalEvidence, VerificationTool,
 };
 use crate::process_harness::{
     ChildKillGuard, PrivateTempDir, decode_hex, next_fresh_nonce, resolve_self_matrix_binary,
@@ -38,6 +41,8 @@ use crate::wires::protobuf::{
 
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DIRECT_WORKER_MS: u64 = 8_000;
+const SENDER_ORIGIN: u32 = 1;
+const RECEIVER_ORIGIN: u32 = 2;
 
 fn spawn_role<S: Serialize>(bin: &Path, role: &str, spec: &S) -> Result<ChildKillGuard, String> {
     let json = serde_json::to_string(spec).map_err(|e| format!("serialize {role}: {e}"))?;
@@ -71,11 +76,28 @@ fn verify_distinct_pids(entries: &[(&str, u32, u32)]) -> Result<(), String> {
     Ok(())
 }
 
+fn verify_distinct_origins(entries: &[(&str, u32, u32)]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for &(label, expected, observed) in entries {
+        if expected == 0 || observed != expected || !seen.insert(observed) {
+            return Err(format!(
+                "invalid or duplicate TransportOrigin on {label} (expected={expected}, observed={observed})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run_direct_pair(
     bin: &Path,
     rx_spec: &SafetyReceiverSpec,
     tx_spec: &SafetySenderSpec,
 ) -> Result<(SafetyReceiverReport, SafetySenderReport), String> {
+    verify_distinct_origins(&[
+        ("safety-sender(config)", tx_spec.origin, tx_spec.origin),
+        ("safety-receiver(config)", rx_spec.origin, rx_spec.origin),
+    ])?;
+
     let outs = wait_group_bounded(
         vec![
             (
@@ -92,6 +114,10 @@ fn run_direct_pair(
     verify_distinct_pids(&[
         ("safety-receiver", rx_out.pid, rx.pid),
         ("safety-sender", tx_out.pid, tx.pid),
+    ])?;
+    verify_distinct_origins(&[
+        ("safety-sender", tx_spec.origin, tx.origin),
+        ("safety-receiver", rx_spec.origin, rx.origin),
     ])?;
     Ok((rx, tx))
 }
@@ -110,7 +136,7 @@ fn failed_subcase(id: &str) -> SubcaseObservation {
         observed_sent: 1,
         expected_payload_bytes: Vec::new(),
         deliveries: Vec::new(),
-        declared_hop_copies: Vec::new(),
+        hop_instrumentation: Vec::new(),
         observed_egress_bytes: 0,
         observed_refusal_cause: None,
         replay_window: None,
@@ -126,6 +152,7 @@ fn failed_fault(fault: FaultInjectionKind, err: String) -> FaultCheckEvidence {
         observed_egress_bytes: 0,
         observed_refusal_cause: None,
         abort_scrub: None,
+        trait_path_refusal: None,
         detail: err.replace('!', ""),
     }
 }
@@ -148,7 +175,13 @@ fn run_direct_exchange(
     let (protection, status_prefix, bitflip) = mode;
     let (root, sync_dir) = prepare_shm_subdir(tmp, subdir)?;
     let f = |n: &str| sync_dir.join(n).display().to_string();
-    let (ready, done) = (f("receiver.ready"), f("receiver.done"));
+    let (ready, sender_ready, connected, sent, done) = (
+        f("receiver.ready"),
+        f("sender.ready"),
+        f("connected.ready"),
+        f("sent.ready"),
+        f("receiver.done"),
+    );
     let nonce = next_fresh_nonce();
     let uuid = fresh_uuid_v7(nonce);
     let service = format!("uprotocol/v0/tck/scenario/{subdir}_{nonce:016x}");
@@ -201,17 +234,25 @@ fn run_direct_exchange(
 
     let rx_spec = SafetyReceiverSpec {
         mode: rx_mode,
+        origin: RECEIVER_ORIGIN,
         root: root.clone(),
         service: service.clone(),
         ready_file: ready.clone(),
+        wait_sender_ready: sender_ready.clone(),
+        connected_file: connected.clone(),
+        wait_sent: sent.clone(),
         done_file: done.clone(),
         timeout_ms: DIRECT_WORKER_MS,
     };
     let tx_spec = SafetySenderSpec {
         mode: tx_mode,
+        origin: SENDER_ORIGIN,
         root,
         service,
         wait_ready: ready,
+        sender_ready_file: sender_ready,
+        wait_connected: connected,
+        sent_file: sent,
         wait_done: done,
         nonce,
         source: topic,
@@ -243,7 +284,7 @@ fn run_direct_subcase(
         &sub.id,
         (sub.protection, &sub.status_prefix, false),
     )?;
-    if ex.tx.delivered != 1
+    if ex.tx.committed != 1
         || ex.rx.delivered != 1
         || ex.rx.refusal != "none"
         || ex.tx.encoding != ex.encoding_id
@@ -260,6 +301,30 @@ fn run_direct_subcase(
         }
     }
     let expected = encode_plain_status_wire(&sub.status_prefix, ex.nonce)?;
+    let hop_instrumentation = sub
+        .hop_ids
+        .iter()
+        .map(|hop_id| HopInstrumentation {
+            hop_id: hop_id.clone(),
+            sender_origin: ex.tx.origin,
+            receiver_origin: ex.rx.origin,
+            tx_prepare_calls: ex.tx.tx_counters.prepare_tx_calls,
+            tx_reserve_calls: ex.tx.tx_counters.reserve_calls,
+            tx_slot_mut_calls: ex.tx.tx_counters.slot_mut_calls,
+            tx_commit_calls: ex.tx.tx_counters.commit_calls,
+            rx_prepare_calls: ex.rx.rx_counters.prepare_rx_calls,
+            rx_poll_hits: ex.rx.rx_counters.poll_hits,
+            rx_payload_borrow_calls: ex.rx.rx_counters.payload_borrow_calls,
+            rx_copy_payload_into_calls: ex.rx.rx_counters.copy_payload_into_calls,
+            rx_release_calls: ex.rx.rx_counters.release_calls,
+            tx_hot_alloc_calls: ex.tx.hot_alloc_calls,
+            rx_hot_alloc_calls: ex.rx.hot_alloc_calls,
+            tx_cold_alloc_calls: ex.tx.cold_alloc_calls,
+            rx_cold_alloc_calls: ex.rx.cold_alloc_calls,
+            held_pointer_identity: ex.rx.held_pointer_identity,
+        })
+        .collect();
+
     Ok(SubcaseObservation {
         subcase_id: sub.id.clone(),
         observed_sent: 1,
@@ -268,14 +333,7 @@ fn run_direct_subcase(
             recipient_id: format!("sub-pid-{}", ex.rx.pid),
             observed_payload_bytes: decode_hex(&ex.rx.inner_hex)?,
         }],
-        declared_hop_copies: sub
-            .declared_hops
-            .iter()
-            .map(|h| HopCopyCount {
-                hop_id: h.hop_id.clone(),
-                declared_copies: h.declared_copies,
-            })
-            .collect(),
+        hop_instrumentation,
         observed_egress_bytes: expected.len(),
         observed_refusal_cause: None,
         replay_window: None,
@@ -291,36 +349,45 @@ fn run_direct_abort_fault(
 ) -> Result<FaultCheckEvidence, String> {
     let (root, sync_dir) = prepare_shm_subdir(tmp, "fault_abort")?;
     let f = |n: &str| sync_dir.join(n).display().to_string();
-    let (ready, cal_done, abort_done, done) = (
+    let (ready, sender_ready, connected, abort_done, done) = (
         f("receiver.ready"),
-        f("cal.done"),
+        f("sender.ready"),
+        f("connected.ready"),
         f("abort.done"),
         f("receiver.done"),
     );
     let nonce = next_fresh_nonce();
     let service = format!("uprotocol/v0/tck/scenario/abort_{nonce:016x}");
+    let topic = TopicFields::from_uri(&scenario.topic_uri()?);
     let rx_spec = SafetyReceiverSpec {
         mode: ReceiverMode::Abort {
-            cal_done_file: cal_done.clone(),
+            declared: topic.clone(),
             abort_done_file: abort_done.clone(),
         },
+        origin: RECEIVER_ORIGIN,
         root: root.clone(),
         service: service.clone(),
         ready_file: ready.clone(),
+        wait_sender_ready: sender_ready.clone(),
+        connected_file: connected.clone(),
+        wait_sent: abort_done.clone(),
         done_file: done.clone(),
         timeout_ms: DIRECT_WORKER_MS,
     };
     let tx_spec = SafetySenderSpec {
         mode: SenderMode::Abort {
-            wait_cal_done: cal_done,
-            abort_done_file: abort_done,
+            abort_done_file: abort_done.clone(),
         },
+        origin: SENDER_ORIGIN,
         root,
         service,
         wait_ready: ready,
+        sender_ready_file: sender_ready,
+        wait_connected: connected,
+        sent_file: abort_done,
         wait_done: done,
         nonce,
-        source: TopicFields::from_uri(&scenario.topic_uri()?),
+        source: topic,
         encoding_id: scenario
             .route
             .plain_encoding_id
@@ -335,6 +402,7 @@ fn run_direct_abort_fault(
     let readback = decode_hex(tx.readback_hex.as_deref().ok_or("missing readback_hex")?)?;
     let scrub_ok = rx.unexpected_deliveries == 0
         && rx.unexpected_egress_bytes == 0
+        && tx.tx_counters.abort_calls == 1
         && !readback.is_empty()
         && readback.iter().all(|&b| b == 0)
         && before.checked_add(1) == Some(after);
@@ -350,8 +418,8 @@ fn run_direct_abort_fault(
             sender_counter_before: before,
             sender_counter_after: after,
         }),
-        detail: "1-slot SHM codec abort scrubbed in /dev/shm and advanced sender counter"
-            .to_owned(),
+        trait_path_refusal: None,
+        detail: "1-slot SHM Tx::abort scrubbed in /dev/shm and advanced sender counter".to_owned(),
     })
 }
 
@@ -379,9 +447,95 @@ fn run_direct_bitflip_fault(
         observed_refusal_cause: (ex.rx.delivered == 0 && ex.rx.refusal == "invalid_e2e_integrity")
             .then_some(RefusalCause::InvalidE2eIntegrity),
         abort_scrub: None,
+        trait_path_refusal: None,
         detail: format!(
             "E2E Profile 1 1-bit flip receiver refusal={}",
             ex.rx.refusal
+        ),
+    })
+}
+
+fn run_direct_trait_refusal_fault(
+    bin: &Path,
+    tmp: &PrivateTempDir,
+    scenario: &ScenarioConfig,
+    fault: &ScenarioFault,
+) -> Result<FaultCheckEvidence, String> {
+    let (root, sync_dir) = prepare_shm_subdir(tmp, "fault_trait_refusal")?;
+    let f = |n: &str| sync_dir.join(n).display().to_string();
+    let (ready, sender_ready, connected, sent, done) = (
+        f("receiver.ready"),
+        f("sender.ready"),
+        f("connected.ready"),
+        f("sent.ready"),
+        f("receiver.done"),
+    );
+    let nonce = next_fresh_nonce();
+    let uuid = fresh_uuid_v7(nonce);
+    let service = format!("uprotocol/v0/tck/scenario/trait_refusal_{nonce:016x}");
+    let topic = TopicFields::from_uri(&scenario.topic_uri()?);
+    let enc = scenario
+        .route
+        .plain_encoding_id
+        .unwrap_or(PROTOBUF_ENCODING.0);
+
+    let rx_spec = SafetyReceiverSpec {
+        mode: ReceiverMode::TraitRefusal {
+            declared: topic.clone(),
+        },
+        origin: RECEIVER_ORIGIN,
+        root: root.clone(),
+        service: service.clone(),
+        ready_file: ready.clone(),
+        wait_sender_ready: sender_ready.clone(),
+        connected_file: connected.clone(),
+        wait_sent: sent.clone(),
+        done_file: done.clone(),
+        timeout_ms: DIRECT_WORKER_MS,
+    };
+    let tx_spec = SafetySenderSpec {
+        mode: SenderMode::Plain {
+            uuid_msb: uuid.msb(),
+            uuid_lsb: uuid.lsb(),
+        },
+        origin: SENDER_ORIGIN,
+        root,
+        service,
+        wait_ready: ready,
+        sender_ready_file: sender_ready,
+        wait_connected: connected,
+        sent_file: sent,
+        wait_done: done,
+        nonce,
+        source: topic,
+        encoding_id: enc,
+        ttl_ms: scenario.route.ttl_ms,
+        status_prefix: fault.status_prefix.clone(),
+        timeout_ms: DIRECT_WORKER_MS,
+    };
+    let (rx, tx) = run_direct_pair(bin, &rx_spec, &tx_spec)?;
+    if tx.committed != 1 {
+        return Err("trait-refusal fault sender did not commit frame".to_owned());
+    }
+    let refused_ok = rx.delivered == 0
+        && rx.refusal == "trait_path_refused"
+        && rx.inherent_ready_probes >= 1
+        && rx.refused_status_code != 0;
+
+    Ok(FaultCheckEvidence {
+        fault: FaultInjectionKind::TraitPathRefusal,
+        injected_events: 1,
+        observed_deliveries: rx.delivered,
+        observed_egress_bytes: 0,
+        observed_refusal_cause: refused_ok.then_some(RefusalCause::TraitPathRefused),
+        abort_scrub: None,
+        trait_path_refusal: Some(TraitPathRefusalEvidence {
+            inherent_ready_probes: rx.inherent_ready_probes,
+            refused_status_code: rx.refused_status_code,
+        }),
+        detail: format!(
+            "refusing Rx::poll returned status {} while inherent readiness probes={}",
+            rx.refused_status_code, rx.inherent_ready_probes
         ),
     })
 }
@@ -433,6 +587,10 @@ pub fn run_scenario_with_worker_bin(
             (TopologyKind::DirectTwoProcess, ScenarioFaultKind::BitFlip) => {
                 run_direct_bitflip_fault(worker_bin, &tmp, scenario, f)
                     .unwrap_or_else(|e| failed_fault(FaultInjectionKind::BitFlip, e))
+            }
+            (TopologyKind::DirectTwoProcess, ScenarioFaultKind::TraitPathRefusal) => {
+                run_direct_trait_refusal_fault(worker_bin, &tmp, scenario, f)
+                    .unwrap_or_else(|e| failed_fault(FaultInjectionKind::TraitPathRefusal, e))
             }
         })
         .collect();

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Subprocess CLI verification for `up-tck-matrix --board` (Markdown and JSON),
-//! parsing JSON output structurally via `serde_json` rather than substring matching.
+//! parsing JSON output structurally via `serde_json` and asserting the three
+//! separated sections: Compatibility, Capability Conformance, and Verification.
 
 use std::process::Command;
 
@@ -9,7 +10,7 @@ use serde_json::Value;
 use up_tck_matrix::model::{STANDING_DISCLOSURE_ITEMS, STANDING_DISCLOSURES};
 
 #[test]
-fn cli_board_unwired_prints_honest_0_of_16_markdown_without_oracle_or_iceoryx2_qm() {
+fn cli_board_unwired_prints_separated_sections_and_not_implemented_qm_capabilities() {
     let bin = env!("CARGO_BIN_EXE_up-tck-matrix");
     let output = Command::new(bin)
         .args(["--board", "--unwired"])
@@ -21,47 +22,53 @@ fn cli_board_unwired_prints_honest_0_of_16_markdown_without_oracle_or_iceoryx2_q
     );
     let stdout = String::from_utf8(output.stdout).expect("valid UTF-8 stdout");
     assert!(stdout.contains(STANDING_DISCLOSURES));
+    assert!(stdout.contains("- **Compatibility:** **0/16 PASS** (0 FAIL, 16 NOT_RUN)"));
     assert!(stdout.contains(
-        "Compatibility: **0/16 PASS** (0 FAIL, 16 NOT_RUN) · Verification: **0/16 COMPLETE** (0 PARTIAL, 16 NOT_RUN)"
+        "- **Capability Conformance:** **0/8 PASS** (0 FAIL, 5 NOT_RUN, 3 NOT_IMPLEMENTED)"
     ));
-    assert!(stdout.contains("| Copy Assertion (Probe-Declared) |"));
-    assert!(
-        stdout
-            .contains("| Planned Tools | Executed Tools | Compatibility | Verification | Detail |")
-    );
-    assert_eq!(stdout.matches("| NOT_RUN | NOT_RUN |").count(), 16);
+    assert!(stdout.contains("- **Verification:** **0/16 COMPLETE** (0 PARTIAL, 16 NOT_RUN)"));
+    assert!(stdout.contains("## Compatibility (M01..M16)"));
+    assert!(stdout.contains("## Capability Conformance"));
+    assert!(stdout.contains("## Verification (M01..M16)"));
+    assert!(stdout.contains("| Measured API-Level Passes & Alloc |"));
+    assert_eq!(stdout.matches("| NOT_IMPLEMENTED |").count(), 3);
     assert_eq!(stdout.matches("| PASS |").count(), 0);
-    assert!(
-        !stdout.contains("Oracle"),
-        "bogus Oracle tag must be pruned"
-    );
-    assert!(
-        !stdout.contains("iceoryx2(QM)"),
-        "iceoryx2 must never be labeled QM"
-    );
-    assert!(stdout.contains("StaticVectors"));
-    assert!(stdout.contains("2-Proc"));
+    assert!(!stdout.contains("probe_declared"));
+    assert!(!stdout.contains("Oracle"));
+    assert!(!stdout.contains("iceoryx2(QM)"));
     assert!(!stdout.contains('!'));
 }
 
 #[test]
-fn cli_board_live_default_prints_1_of_16_markdown_with_m03_pass_partial_and_m08_not_run() {
+fn cli_board_live_default_prints_1_of_16_compatibility_with_m03_pass_and_m08_not_run() {
     let bin = env!("CARGO_BIN_EXE_up-tck-matrix");
     let output = Command::new(bin)
         .arg("--board")
         .output()
         .expect("run up-tck-matrix --board");
-    assert!(output.status.success(), "expected exit 0 from --board");
+    assert!(
+        output.status.success(),
+        "expected exit 0 from --board, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8(output.stdout).expect("valid UTF-8 stdout");
     assert!(stdout.contains(STANDING_DISCLOSURES));
+    assert!(stdout.contains("- **Compatibility:** **1/16 PASS** (0 FAIL, 15 NOT_RUN)"));
     assert!(stdout.contains(
-        "Compatibility: **1/16 PASS** (0 FAIL, 15 NOT_RUN) · Verification: **0/16 COMPLETE** (1 PARTIAL, 15 NOT_RUN)"
+        "- **Capability Conformance:** **3/8 PASS** (0 FAIL, 2 NOT_RUN, 3 NOT_IMPLEMENTED)"
     ));
-    assert_eq!(stdout.matches("| PASS |").count(), 1);
-    assert_eq!(stdout.matches("| NOT_RUN | NOT_RUN |").count(), 15);
+    assert!(stdout.contains("- **Verification:** **0/16 COMPLETE** (1 PARTIAL, 15 NOT_RUN)"));
     assert!(stdout.contains(
-        "| 2-Proc | PASS | PARTIAL (1/6: 2-Proc; not run: StaticVectors, Miri, Kani, Aeneas, ELF-QEMU) |"
+        "| M03 | StaticVectors, Miri, Kani, Aeneas, ELF-QEMU, 2-Proc | 2-Proc | PARTIAL (1/6: 2-Proc; not run: StaticVectors, Miri, Kani, Aeneas, ELF-QEMU) |"
     ));
+    assert!(stdout.contains(
+        "| C06 | QM Owned Transport | up_rust::UOwnedTransport | none | NOT_IMPLEMENTED |"
+    ));
+    assert!(stdout.contains("| C07 | QM Byte-Loan Transport | up_rust::UZeroCopyByteTransport | none | NOT_IMPLEMENTED |"));
+    assert!(stdout.contains("| C08 | QM Typed Zero-Copy Transport | up_rust::{UTypedZeroCopyTransport, UpNativeLayout} | none | NOT_IMPLEMENTED |"));
+    assert!(stdout.contains("max_hot_global_alloc_calls=0"));
+    assert!(stdout.contains("held_ptr_identities=2"));
+    assert!(!stdout.contains("probe_declared"));
     assert!(!stdout.contains("Oracle"));
     assert!(!stdout.contains("iceoryx2(QM)"));
     assert!(!stdout.contains('!'));
@@ -88,49 +95,54 @@ fn cli_board_unwired_json_parses_cleanly_with_serde_json_and_unknown_flag_fails_
         .collect();
     assert_eq!(disclosures, &expected_disclosures);
 
-    assert_eq!(doc["summary"]["pass"], 0);
-    assert_eq!(doc["summary"]["fail"], 0);
-    assert_eq!(doc["summary"]["not_run"], 16);
-    assert_eq!(doc["summary"]["total"], 16);
-    assert_eq!(doc["summary"]["verification_complete"], 0);
-    assert_eq!(doc["summary"]["verification_partial"], 0);
-    assert_eq!(doc["summary"]["verification_not_run"], 16);
+    assert_eq!(
+        doc["instrumentation_scope"],
+        "api_level_passes_and_rust_global_alloc"
+    );
+    assert_eq!(doc["summary"]["compatibility"]["pass"], 0);
+    assert_eq!(doc["summary"]["compatibility"]["fail"], 0);
+    assert_eq!(doc["summary"]["compatibility"]["not_run"], 16);
+    assert_eq!(doc["summary"]["compatibility"]["total"], 16);
+    assert_eq!(doc["summary"]["capability_conformance"]["pass"], 0);
+    assert_eq!(doc["summary"]["capability_conformance"]["not_run"], 5);
+    assert_eq!(
+        doc["summary"]["capability_conformance"]["not_implemented"],
+        3
+    );
+    assert_eq!(doc["summary"]["verification"]["complete"], 0);
+    assert_eq!(doc["summary"]["verification"]["partial"], 0);
+    assert_eq!(doc["summary"]["verification"]["not_run"], 16);
 
-    let rows = doc["rows"].as_array().expect("rows array");
+    let rows = doc["compatibility_rows"].as_array().expect("rows array");
     assert_eq!(rows.len(), 16);
     assert_eq!(rows[0]["id"], "M01");
     assert_eq!(rows[15]["id"], "M16");
-
     for row in rows {
         assert_eq!(row["compatibility"], "NOT_RUN");
-        assert_eq!(row["verification"], "NOT_RUN");
-        assert_eq!(row["status"], "NOT_RUN");
-        assert_eq!(row["copy_count_source"], "probe_declared");
+        assert_eq!(
+            row["instrumentation_scope"],
+            "api_level_passes_and_rust_global_alloc"
+        );
         let path = row["path"].as_str().expect("row path string");
         assert!(
             !path.contains("iceoryx2(QM)") && !path.contains("LoLa(QM)"),
             "safety SHM transport must never be labeled QM in {path}"
         );
-        let planned = row["planned_tools"]
-            .as_array()
-            .expect("planned_tools array");
-        assert!(!planned.is_empty());
-        assert!(
-            planned.iter().all(|t| t.as_str() != Some("Oracle")),
-            "bogus Oracle tag must never appear in planned_tools"
-        );
-        let executed = row["executed_tools"]
-            .as_array()
-            .expect("executed_tools array");
-        assert!(
-            executed.is_empty(),
-            "NOT_RUN rows must report empty executed_tools"
-        );
-        let unrun = row["unrun_planned_tools"]
-            .as_array()
-            .expect("unrun_planned_tools array");
-        assert_eq!(unrun, planned);
     }
+
+    let ver_rows = doc["verification_rows"].as_array().expect("ver rows");
+    assert_eq!(ver_rows.len(), 16);
+    for vrow in ver_rows {
+        assert_eq!(vrow["verification"], "NOT_RUN");
+        assert!(vrow["executed_tools"].as_array().unwrap().is_empty());
+        assert_eq!(vrow["unrun_planned_tools"], vrow["planned_tools"]);
+    }
+
+    let caps = doc["capability_conformance"].as_array().expect("caps");
+    assert_eq!(caps.len(), 8);
+    assert_eq!(caps[5]["status"], "NOT_IMPLEMENTED");
+    assert_eq!(caps[6]["status"], "NOT_IMPLEMENTED");
+    assert_eq!(caps[7]["status"], "NOT_IMPLEMENTED");
 
     let bad = Command::new(bin)
         .arg("--bogus")
@@ -149,7 +161,6 @@ fn cli_board_unwired_json_parses_cleanly_with_serde_json_and_unknown_flag_fails_
 fn cli_board_live_json_exits_zero_on_pass_and_nonzero_on_failed_row() {
     let bin = env!("CARGO_BIN_EXE_up-tck-matrix");
 
-    // 1. Live --board --json exits 0 when evaluated rows pass and remaining rows are NOT_RUN.
     let ok = Command::new(bin)
         .args(["--board", "--json"])
         .output()
@@ -162,22 +173,26 @@ fn cli_board_live_json_exits_zero_on_pass_and_nonzero_on_failed_row() {
     let ok_stdout = String::from_utf8(ok.stdout).expect("valid UTF-8 json stdout");
     assert!(!ok_stdout.contains('!'));
     let ok_doc: Value = serde_json::from_str(&ok_stdout).expect("valid passing board JSON");
-    assert_eq!(ok_doc["summary"]["pass"], 1);
-    assert_eq!(ok_doc["summary"]["fail"], 0);
-    assert_eq!(ok_doc["summary"]["not_run"], 15);
-    assert_eq!(ok_doc["summary"]["total"], 16);
-    assert_eq!(ok_doc["summary"]["verification_complete"], 0);
-    assert_eq!(ok_doc["summary"]["verification_partial"], 1);
-    assert_eq!(ok_doc["summary"]["verification_not_run"], 15);
-    assert_eq!(ok_doc["rows"][2]["id"], "M03");
-    assert_eq!(ok_doc["rows"][2]["compatibility"], "PASS");
-    assert_eq!(ok_doc["rows"][2]["verification"], "PARTIAL");
-    assert_eq!(ok_doc["rows"][7]["id"], "M08");
-    assert_eq!(ok_doc["rows"][7]["compatibility"], "NOT_RUN");
-    assert_eq!(ok_doc["rows"][7]["verification"], "NOT_RUN");
+    assert_eq!(ok_doc["summary"]["compatibility"]["pass"], 1);
+    assert_eq!(ok_doc["summary"]["compatibility"]["fail"], 0);
+    assert_eq!(ok_doc["summary"]["compatibility"]["not_run"], 15);
+    assert_eq!(ok_doc["summary"]["capability_conformance"]["pass"], 3);
+    assert_eq!(ok_doc["summary"]["capability_conformance"]["fail"], 0);
+    assert_eq!(ok_doc["summary"]["capability_conformance"]["not_run"], 2);
+    assert_eq!(
+        ok_doc["summary"]["capability_conformance"]["not_implemented"],
+        3
+    );
+    assert_eq!(ok_doc["summary"]["verification"]["complete"], 0);
+    assert_eq!(ok_doc["summary"]["verification"]["partial"], 1);
+    assert_eq!(ok_doc["summary"]["verification"]["not_run"], 15);
+    assert_eq!(ok_doc["compatibility_rows"][2]["id"], "M03");
+    assert_eq!(ok_doc["compatibility_rows"][2]["compatibility"], "PASS");
+    assert_eq!(ok_doc["verification_rows"][2]["verification"], "PARTIAL");
+    assert_eq!(ok_doc["compatibility_rows"][7]["id"], "M08");
+    assert_eq!(ok_doc["compatibility_rows"][7]["compatibility"], "NOT_RUN");
+    assert_eq!(ok_doc["verification_rows"][7]["verification"], "NOT_RUN");
 
-    // 2. Planted live board failure (invalid worker executable override) prints the JSON board
-    //    with summary.fail == 1 and exits non-zero.
     let fail_json = Command::new(bin)
         .args(["--board", "--json"])
         .env("UP_TCK_MATRIX_BIN", "/nonexistent/up-tck-matrix-fail-probe")
@@ -191,18 +206,19 @@ fn cli_board_live_json_exits_zero_on_pass_and_nonzero_on_failed_row() {
     let fail_stdout = String::from_utf8(fail_json.stdout).expect("valid UTF-8 failing json");
     assert!(!fail_stdout.contains('!'));
     let fail_doc: Value = serde_json::from_str(&fail_stdout).expect("valid failing board JSON");
-    assert_eq!(fail_doc["summary"]["pass"], 0);
-    assert_eq!(fail_doc["summary"]["fail"], 1);
-    assert_eq!(fail_doc["summary"]["not_run"], 15);
-    assert_eq!(fail_doc["summary"]["total"], 16);
-    assert_eq!(fail_doc["rows"][2]["id"], "M03");
-    assert_eq!(fail_doc["rows"][2]["compatibility"], "FAIL");
-    assert_eq!(fail_doc["rows"][2]["verification"], "NOT_RUN");
-    assert_eq!(fail_doc["rows"][7]["id"], "M08");
-    assert_eq!(fail_doc["rows"][7]["compatibility"], "NOT_RUN");
-    assert_eq!(fail_doc["rows"][7]["verification"], "NOT_RUN");
+    assert_eq!(fail_doc["summary"]["compatibility"]["pass"], 0);
+    assert_eq!(fail_doc["summary"]["compatibility"]["fail"], 1);
+    assert_eq!(fail_doc["summary"]["compatibility"]["not_run"], 15);
+    assert_eq!(fail_doc["summary"]["capability_conformance"]["fail"], 3);
+    assert_eq!(fail_doc["compatibility_rows"][2]["id"], "M03");
+    assert_eq!(fail_doc["compatibility_rows"][2]["compatibility"], "FAIL");
+    assert_eq!(fail_doc["verification_rows"][2]["verification"], "NOT_RUN");
+    assert_eq!(fail_doc["compatibility_rows"][7]["id"], "M08");
+    assert_eq!(
+        fail_doc["compatibility_rows"][7]["compatibility"],
+        "NOT_RUN"
+    );
 
-    // 3. Same planted failure in Markdown mode also exits non-zero after printing the board.
     let fail_md = Command::new(bin)
         .arg("--board")
         .env("UP_TCK_MATRIX_BIN", "/nonexistent/up-tck-matrix-fail-probe")
@@ -218,7 +234,6 @@ fn cli_board_live_json_exits_zero_on_pass_and_nonzero_on_failed_row() {
     assert!(fail_md_stdout.contains("1 FAIL"));
     assert!(!fail_md_stdout.contains('!'));
 
-    // 4. --board --unwired spawns zero children and exits 0 regardless of UP_TCK_MATRIX_BIN.
     let unwired = Command::new(bin)
         .args(["--board", "--unwired", "--json"])
         .env("UP_TCK_MATRIX_BIN", "/nonexistent/up-tck-matrix-fail-probe")

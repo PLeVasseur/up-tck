@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Data model for the `M01..M16` compatibility matrix, per-subcase observed
-//! evidence and probe-declared per-hop copy counts, typed planted-fault hooks
-//! (including post-abort SHM slot readback), planned vs executed tool tracking,
-//! split `Compatibility` vs `Verification` statuses, and fail-closed scoring.
+//! Data model for the `M01..M16` compatibility matrix, shipping SDK capability
+//! conformance, per-subcase observed evidence and API-level / `GlobalAlloc`
+//! instrumentation, typed planted-fault hooks (including post-abort SHM slot
+//! readback and trait-path refusal), planned vs executed tool tracking, split
+//! `Compatibility` / `Capability Conformance` / `Verification` statuses, and
+//! fail-closed scoring.
 
 use std::fmt;
+
+use crate::instrumentation::PointerIdentityObservation;
 
 /// All five standing project disclosures, rendered verbatim on every board.
 pub const STANDING_DISCLOSURES: &str = "`PRODUCTION = NO-GO` · `SILICON_QUALIFICATION = NO-GO` · `ASIL-B = NO-GO` · `QEMU_EMULATED_ONLY` · `PRODUCT_QUALIFICATION_PASS = false`";
@@ -86,29 +90,42 @@ impl VerificationTool {
     }
 }
 
-/// Explicit per-hop probe-declared copy-count or negative-refusal budget enforced by the evaluator.
+/// Explicit per-hop API-level pass and allocator expectation enforced by the
+/// evaluator from real wrapper and `GlobalAlloc` instrumentation.
+///
+/// Measures API-level passes (`Tx::slot_mut`, `Rx::payload`,
+/// `Rx::copy_payload_into`), pointer identity on `Held` loans, and Rust
+/// `GlobalAlloc` calls — never hardware `memcpy` counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CopyExpectation {
-    /// Positive delivery row: strictly zero probe-declared copies permitted on every hop (`declared_copies == 0`).
-    ZeroCopy,
-    /// Positive delivery row: exact probe-declared copy count required per hop (e.g. `M06` 1 opaque copy on `iceoryx2 0.11`).
-    ExactCopies { expected_copies: u32 },
-    /// Positive delivery row: at most `max_copies` probe-declared copies permitted per hop.
-    MaxCopies { max_copies: u32 },
-    /// Negative refusal row: zero egress bytes, zero deliveries, and zero probe-declared copies permitted.
+pub enum ApiPassExpectation {
+    /// Positive delivery row: `Held` zero-copy read borrow (`rx_copy_payload_into_calls == 0`,
+    /// `rx_payload_borrow_calls >= 1`, verified `Held` pointer identity, `0` hot-window allocs).
+    ZeroCopyHeld,
+    /// Positive delivery row: single serialized write into bounded `Tx` slot (`tx_slot_mut_calls == 1`),
+    /// `Held` zero-copy read borrow (`rx_copy_payload_into_calls == 0`, `rx_payload_borrow_calls == 1`,
+    /// verified `Held` pointer identity, `0` hot-window allocs).
+    SingleWriteBoundedSlot,
+    /// Positive delivery row: exact `SourceAccess` API-level copy-out count per hop
+    /// (`rx_copy_payload_into_calls == expected_copy_out_calls`, `rx_payload_borrow_calls == 0`).
+    ExactCopyOut { expected_copy_out_calls: u32 },
+    /// Positive delivery row: at most `max_copy_out_calls` API-level copy-out passes per hop
+    /// (with verified pointer identity whenever `Rx::payload` is borrowed on a `Held` hop).
+    MaxCopyOut { max_copy_out_calls: u32 },
+    /// Negative refusal row: zero egress bytes, zero deliveries, and zero API-level copy-out passes.
     ZeroEgressBytes,
     /// Negative refusal row: zero deliveries permitted.
     ZeroDelivery,
 }
 
-impl CopyExpectation {
+impl ApiPassExpectation {
     /// Short rule label for structured output.
     #[must_use]
     pub const fn rule_kind(self) -> &'static str {
         match self {
-            Self::ZeroCopy => "zero_copy",
-            Self::ExactCopies { .. } => "exact_copies",
-            Self::MaxCopies { .. } => "max_copies",
+            Self::ZeroCopyHeld => "zero_copy_held_ptr_identity",
+            Self::SingleWriteBoundedSlot => "single_write_bounded_slot_held",
+            Self::ExactCopyOut { .. } => "exact_api_copy_out",
+            Self::MaxCopyOut { .. } => "max_api_copy_out",
             Self::ZeroEgressBytes => "zero_egress_bytes",
             Self::ZeroDelivery => "zero_delivery",
         }
@@ -119,7 +136,10 @@ impl CopyExpectation {
     pub const fn requires_positive_delivery(self) -> bool {
         matches!(
             self,
-            Self::ZeroCopy | Self::ExactCopies { .. } | Self::MaxCopies { .. }
+            Self::ZeroCopyHeld
+                | Self::SingleWriteBoundedSlot
+                | Self::ExactCopyOut { .. }
+                | Self::MaxCopyOut { .. }
         )
     }
 }
@@ -137,6 +157,8 @@ pub enum RefusalCause {
     WrongDataId,
     /// Codec abort after slot reservation with volatile scrub and sequence advance.
     CodecAbortScrubbed,
+    /// Shipping SDK trait path refused while inherent port methods remained callable.
+    TraitPathRefused,
     /// Missing required metadata on LoLa.
     MissingMetadata,
     /// Empty source hint on LoLa.
@@ -179,6 +201,7 @@ impl RefusalCause {
             Self::ReplayViolation => "replay_violation",
             Self::WrongDataId => "wrong_data_id",
             Self::CodecAbortScrubbed => "codec_abort_scrubbed",
+            Self::TraitPathRefused => "trait_path_refused",
             Self::MissingMetadata => "missing_metadata",
             Self::EmptySourceHint => "empty_source_hint",
             Self::NonzeroXcdr2Padding => "nonzero_xcdr2_padding",
@@ -198,7 +221,7 @@ impl RefusalCause {
     }
 }
 
-/// Typed planted-fault injection hooks required to prevent self-deception.
+/// Typed planted-fault injection hooks required by the matrix evaluator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FaultInjectionKind {
     /// Truncate native extent or mismatch ABI fingerprint/alignment.
@@ -209,6 +232,8 @@ pub enum FaultInjectionKind {
     Replay,
     /// Fail serializer after slot reservation to prove abort scrub and sequence advance.
     CodecAbortAfterReserve,
+    /// Refuse SDK trait data-plane call while inherent methods on the port still succeed.
+    TraitPathRefusal,
     /// Omit required metadata on LoLa.
     MissingMetadata,
     /// Supply empty source hint on LoLa.
@@ -256,6 +281,7 @@ impl FaultInjectionKind {
             Self::BitFlip => "bit_flip",
             Self::Replay => "replay",
             Self::CodecAbortAfterReserve => "codec_abort_after_reserve",
+            Self::TraitPathRefusal => "trait_path_refusal",
             Self::MissingMetadata => "missing_metadata",
             Self::EmptySourceHint => "empty_source_hint",
             Self::NonzeroXcdr2Padding => "nonzero_xcdr2_padding",
@@ -301,7 +327,7 @@ pub struct RequiredFaultSpec {
 /// Egress-byte requirement on a negative refusal subcase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusalEgressRule {
-    /// Refusal must emit strictly 0 egress bytes and 0 copies.
+    /// Refusal must emit strictly 0 egress bytes and 0 API copy-out passes.
     ZeroEgressBytes,
     /// Refusal must deliver 0 messages to receivers.
     ZeroDeliveryOnly,
@@ -320,15 +346,16 @@ pub enum ReplayWindowRule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubcaseKind {
     /// Positive delivery subcase requiring exact recipient count, byte-for-byte
-    /// payload equality against the transmitted reference bytes, exact per-hop
-    /// probe-declared copy coverage, and optional Black-Channel frame equality.
+    /// payload equality against the transmitted reference bytes, real per-hop
+    /// trait-path and API-level/allocator instrumentation, and optional
+    /// Black-Channel frame equality.
     PositiveDelivery {
         /// Number of distinct independent subscribers expected per sent frame.
         expected_recipients: u32,
-        /// Per-hop probe-declared copy budget enforced on this subcase.
-        copy_expectation: CopyExpectation,
-        /// Exact number of transport/SHM hops that must be declared in `declared_hop_copies`.
-        required_copy_hops: usize,
+        /// Per-hop API-level pass and pointer-identity expectation enforced on this subcase.
+        api_pass_expectation: ApiPassExpectation,
+        /// Exact number of transport/SHM hops that must be instrumented in `hop_instrumentation`.
+        required_hops: usize,
         /// Whether Black-Channel boundary frame equality (`first_shm_egress_bytes == last_shm_ingress_bytes`) is required.
         require_black_channel_frame_match: bool,
     },
@@ -337,7 +364,7 @@ pub enum SubcaseKind {
     NegativeRefusal {
         /// Expected refusal cause.
         expected_cause: RefusalCause,
-        /// Whether zero egress bytes and zero copies must be observed.
+        /// Whether zero egress bytes and zero API copy-out passes must be observed.
         egress_rule: RefusalEgressRule,
         /// Whether replay window state must be observed intact before/after.
         replay_rule: ReplayWindowRule,
@@ -366,10 +393,10 @@ pub struct MatrixRowSpec {
     pub path: &'static str,
     /// Wire format and safety/QM mode.
     pub wire_and_safety_mode: &'static str,
-    /// Primary copy or refusal budget rendered on the board.
-    pub copy_expectation: CopyExpectation,
-    /// Human-readable zero-copy or copy-count assertion for the matrix board.
-    pub copy_assertion_summary: &'static str,
+    /// Primary API-level pass or refusal budget rendered on the board.
+    pub api_pass_expectation: ApiPassExpectation,
+    /// Human-readable API-level pass / allocation assertion for the matrix board.
+    pub api_pass_summary: &'static str,
     /// Required distinct subcases that must ALL be observed before `Pass`.
     pub required_subcases: &'static [SubcaseSpec],
     /// Required planted-fault checks that must ALL be observed before `Pass`.
@@ -405,17 +432,48 @@ pub struct ReplayWindowSnapshot {
     pub after_bitmap: u64,
 }
 
-/// Probe-declared payload copy count for one named transport/SHM hop.
+/// Observed shipping SDK trait-path execution, Rust `GlobalAlloc` counts, and
+/// API-level pass counts recorded on one transport/SHM hop.
 ///
-/// Copy counts are declared by the probe per hop rather than measured via
-/// hardware memory instrumentation; payload equality, delivery conservation,
-/// abort readback, and Black-Channel frame equality remain directly observed.
+/// Replaces probe-declared copy counts with direct wrapper and allocator
+/// instrumentation. All counts reflect API-level trait calls and Rust global
+/// allocator invocations, never raw hardware `memcpy` measurements.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HopCopyCount {
-    /// Non-empty unique hop identifier within the subcase (e.g. `"shm-ingress"`, `"shm-egress"`).
+pub struct HopInstrumentation {
+    /// Non-empty unique hop identifier within the subcase.
     pub hop_id: String,
-    /// Probe-declared payload copy count for this hop.
-    pub declared_copies: u32,
+    /// Configured `TransportOrigin` of the sender port (must be non-zero).
+    pub sender_origin: u32,
+    /// Configured `TransportOrigin` of the receiver port (must be non-zero and distinct).
+    pub receiver_origin: u32,
+    /// Observed successful `up_core::Tx::prepare_tx` calls.
+    pub tx_prepare_calls: u32,
+    /// Observed successful `up_core::Tx::reserve` calls.
+    pub tx_reserve_calls: u32,
+    /// Observed successful `up_core::Tx::slot_mut` calls.
+    pub tx_slot_mut_calls: u32,
+    /// Observed successful `up_core::Tx::commit` calls.
+    pub tx_commit_calls: u32,
+    /// Observed successful `up_core::Rx::prepare_rx` calls.
+    pub rx_prepare_calls: u32,
+    /// Observed `up_core::Rx::poll` calls returning `Ok(Some(RxLease))`.
+    pub rx_poll_hits: u32,
+    /// Observed successful `up_core::Rx::payload` zero-copy borrow calls.
+    pub rx_payload_borrow_calls: u32,
+    /// Observed successful `up_core::Rx::copy_payload_into` API copy-out calls.
+    pub rx_copy_payload_into_calls: u32,
+    /// Observed successful `up_core::Rx::release` calls.
+    pub rx_release_calls: u32,
+    /// Rust `GlobalAlloc` calls observed strictly inside the connected `Tx` hot window.
+    pub tx_hot_alloc_calls: usize,
+    /// Rust `GlobalAlloc` calls observed strictly inside the connected `Rx` hot window.
+    pub rx_hot_alloc_calls: usize,
+    /// Cold connection-warmup `GlobalAlloc` calls on the sender (reported, not asserted).
+    pub tx_cold_alloc_calls: usize,
+    /// Cold connection-warmup `GlobalAlloc` calls on the receiver (reported, not asserted).
+    pub rx_cold_alloc_calls: usize,
+    /// Raw pointer-identity observation on `Held` loans (`Rx::payload` vs `Rx::lease_evidence`).
+    pub held_pointer_identity: Option<PointerIdentityObservation>,
 }
 
 /// Observed protected frame bytes and outer `UAttributes` metadata captured at
@@ -446,8 +504,20 @@ pub struct AbortScrubEvidence {
     pub sender_counter_after: u64,
 }
 
-/// Raw observed evidence and probe-declared per-hop copy counts for one named
-/// subcase (no self-reported pass boolean).
+/// Observed evidence for `FaultInjectionKind::TraitPathRefusal`, proving that
+/// inherent readiness probes on the live shipping transport succeeded while the
+/// SDK trait data-plane call refused with a non-OK status and zero deliveries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraitPathRefusalEvidence {
+    /// Count of successful inherent readiness checks (`update_connections` /
+    /// `has_samples`) confirming the live shipping port had a real frame ready (`>= 1`).
+    pub inherent_ready_probes: u32,
+    /// Non-OK raw `UStatusCode` returned by the refusing SDK trait call (`!= 0`).
+    pub refused_status_code: i32,
+}
+
+/// Raw observed evidence and API-level / `GlobalAlloc` instrumentation for one
+/// named subcase (no self-reported pass boolean).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubcaseObservation {
     /// Subcase identifier matching [`SubcaseSpec::id`].
@@ -458,8 +528,9 @@ pub struct SubcaseObservation {
     pub expected_payload_bytes: Vec<u8>,
     /// Concrete receiver-side deliveries observed.
     pub deliveries: Vec<DeliveryObservation>,
-    /// Probe-declared payload copy counts per transport/SHM hop.
-    pub declared_hop_copies: Vec<HopCopyCount>,
+    /// Observed trait-path, API-level pass, pointer-identity, and allocator
+    /// instrumentation per transport/SHM hop.
+    pub hop_instrumentation: Vec<HopInstrumentation>,
     /// Raw egress bytes observed on the protected leg (enforced `== 0` on zero-egress refusals).
     pub observed_egress_bytes: usize,
     /// Explicit refusal cause observed on negative refusal subcases.
@@ -474,7 +545,8 @@ pub struct SubcaseObservation {
 ///
 /// Contains zero self-reported pass/fail booleans; the evaluator derives
 /// acceptance or `FalseGreenDetected` directly from observed injection counts,
-/// delivery/egress counts, explicit refusal causes, and post-abort slot readback.
+/// delivery/egress counts, explicit refusal causes, post-abort slot readback,
+/// and trait-path refusal evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FaultCheckEvidence {
     /// Which fault hook was injected.
@@ -490,6 +562,9 @@ pub struct FaultCheckEvidence {
     /// Required for `FaultInjectionKind::CodecAbortAfterReserve`: post-abort
     /// slot byte readback and sender counter progression.
     pub abort_scrub: Option<AbortScrubEvidence>,
+    /// Required for `FaultInjectionKind::TraitPathRefusal`: proof that inherent
+    /// port readiness worked while the SDK trait call refused.
+    pub trait_path_refusal: Option<TraitPathRefusalEvidence>,
     /// Diagnostic detail captured during the break-test.
     pub detail: String,
 }
@@ -593,29 +668,53 @@ pub enum FailReason {
         fault: FaultInjectionKind,
         detail: String,
     },
-    /// Probe did not declare the exact number of transport/SHM copy hops required by the subcase.
-    HopCopyCountMismatch {
+    /// Probe did not instrument the exact number of transport/SHM hops required by the subcase.
+    HopInstrumentationCountMismatch {
         subcase_id: String,
         expected_hops: usize,
-        declared_hops: usize,
+        observed_hops: usize,
     },
-    /// Probe declared an empty or whitespace-only hop identifier.
+    /// Probe reported an empty or whitespace-only hop identifier.
     EmptyHopId { subcase_id: String },
-    /// Probe declared the same `hop_id` more than once within one subcase.
+    /// Probe reported the same `hop_id` more than once within one subcase.
     DuplicateHopId { subcase_id: String, hop_id: String },
-    /// Probe-declared copy count exceeded the subcase's per-hop copy/zero-copy budget.
-    CopyBudgetExceeded {
+    /// Sender and receiver `TransportOrigin` values were zero or not pairwise distinct.
+    DuplicateOrInvalidOrigin {
         subcase_id: String,
         hop_id: String,
-        max_allowed: u32,
-        declared: u32,
+        sender_origin: u32,
+        receiver_origin: u32,
     },
-    /// Probe-declared copy count did not match an exact-copy requirement (e.g. `M06` with 0 copies).
-    CopyCountMismatch {
+    /// Hop did not prove end-to-end execution through the shipping `up_core::{Tx, Rx}` trait path.
+    UnverifiedTraitPath {
         subcase_id: String,
         hop_id: String,
-        expected: u32,
-        declared: u32,
+        detail: String,
+    },
+    /// Connected steady-state `Tx` or `Rx` hot window performed one or more Rust `GlobalAlloc` calls.
+    HotWindowAllocationDetected {
+        subcase_id: String,
+        hop_id: String,
+        tx_hot_alloc_calls: usize,
+        rx_hot_alloc_calls: usize,
+    },
+    /// `Held` receive loan failed pointer-identity check against `LeaseEvidence.payload_base`.
+    HeldPointerIdentityMismatch {
+        subcase_id: String,
+        hop_id: String,
+        detail: String,
+    },
+    /// Measured API-level pass count exceeded the subcase's budget.
+    ApiPassBudgetExceeded {
+        subcase_id: String,
+        hop_id: String,
+        detail: String,
+    },
+    /// Measured API-level pass count did not match an exact requirement.
+    ApiPassCountMismatch {
+        subcase_id: String,
+        hop_id: String,
+        detail: String,
     },
     /// Cross-domain Black-Channel subcase omitted frame bytes, supplied empty bytes,
     /// or observed divergence between first SHM egress and last SHM ingress frames.
@@ -769,38 +868,69 @@ impl fmt::Display for FailReason {
                 "FalseGreenDetected: planted fault '{}' was not rejected ({detail})",
                 fault.as_str()
             ),
-            Self::HopCopyCountMismatch {
+            Self::HopInstrumentationCountMismatch {
                 subcase_id,
                 expected_hops,
-                declared_hops,
+                observed_hops,
             } => write!(
                 f,
-                "probe-declared hop count mismatch in '{subcase_id}': expected {expected_hops} hop(s), declared {declared_hops}"
+                "instrumented hop count mismatch in '{subcase_id}': expected {expected_hops} hop(s), observed {observed_hops}"
             ),
             Self::EmptyHopId { subcase_id } => {
                 write!(f, "subcase '{subcase_id}' reported an empty hop_id")
             }
-            Self::DuplicateHopId { subcase_id, hop_id } => write!(
-                f,
-                "duplicate probe-declared hop_id '{hop_id}' in '{subcase_id}'"
-            ),
-            Self::CopyBudgetExceeded {
+            Self::DuplicateHopId { subcase_id, hop_id } => {
+                write!(f, "duplicate hop_id '{hop_id}' in '{subcase_id}'")
+            }
+            Self::DuplicateOrInvalidOrigin {
                 subcase_id,
                 hop_id,
-                max_allowed,
-                declared,
+                sender_origin,
+                receiver_origin,
             } => write!(
                 f,
-                "probe-declared copy budget exceeded in '{subcase_id}' hop '{hop_id}': declared {declared} copies, max allowed {max_allowed}"
+                "invalid or duplicate TransportOrigin in '{subcase_id}' hop '{hop_id}': sender_origin={sender_origin}, receiver_origin={receiver_origin}"
             ),
-            Self::CopyCountMismatch {
+            Self::UnverifiedTraitPath {
                 subcase_id,
                 hop_id,
-                expected,
-                declared,
+                detail,
             } => write!(
                 f,
-                "probe-declared copy count mismatch in '{subcase_id}' hop '{hop_id}': declared {declared} copies, expected exactly {expected}"
+                "unverified shipping SDK trait path in '{subcase_id}' hop '{hop_id}': {detail}"
+            ),
+            Self::HotWindowAllocationDetected {
+                subcase_id,
+                hop_id,
+                tx_hot_alloc_calls,
+                rx_hot_alloc_calls,
+            } => write!(
+                f,
+                "hot-window Rust GlobalAlloc calls detected in '{subcase_id}' hop '{hop_id}': tx_hot_alloc_calls={tx_hot_alloc_calls}, rx_hot_alloc_calls={rx_hot_alloc_calls} (expected 0)"
+            ),
+            Self::HeldPointerIdentityMismatch {
+                subcase_id,
+                hop_id,
+                detail,
+            } => write!(
+                f,
+                "Held pointer identity check failed in '{subcase_id}' hop '{hop_id}': {detail}"
+            ),
+            Self::ApiPassBudgetExceeded {
+                subcase_id,
+                hop_id,
+                detail,
+            } => write!(
+                f,
+                "API-level pass budget exceeded in '{subcase_id}' hop '{hop_id}': {detail}"
+            ),
+            Self::ApiPassCountMismatch {
+                subcase_id,
+                hop_id,
+                detail,
+            } => write!(
+                f,
+                "API-level pass count mismatch in '{subcase_id}' hop '{hop_id}': {detail}"
             ),
             Self::BlackChannelFrameMissingOrMismatch { subcase_id, detail } => write!(
                 f,
@@ -834,7 +964,7 @@ impl fmt::Display for FailReason {
 
 /// Evaluator-derived verification coverage status computed strictly from
 /// `executed_tools` vs `spec.planned_tools` (separate from compatibility
-/// [`RowStatus`]).
+/// [`RowStatus`] and [`CapabilityConformanceStatus`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VerificationStatus {
     /// Every tool in `spec.planned_tools` is present in `executed_tools`.
@@ -858,24 +988,88 @@ impl VerificationStatus {
     }
 }
 
+/// Conformance status for one advertised SDK capability row, rendered
+/// separately from matrix compatibility and verification coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CapabilityConformanceStatus {
+    /// Shipping implementor compiles in the trait spine and passed live execution.
+    Pass,
+    /// Shipping implementor failed live execution.
+    Fail,
+    /// Shipping implementor compiles in the trait spine, but no live scenario ran.
+    NotRun,
+    /// Zero shipping middleware implementors exist for this capability.
+    NotImplemented,
+}
+
+impl CapabilityConformanceStatus {
+    /// Stable uppercase status badge.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::NotRun => "NOT_RUN",
+            Self::NotImplemented => "NOT_IMPLEMENTED",
+        }
+    }
+}
+
+/// One row in the separated Capability Conformance table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityConformanceRow {
+    /// Capability row identifier (`C01..C08`).
+    pub id: &'static str,
+    /// Human-readable capability name.
+    pub capability: &'static str,
+    /// Shipping SDK trait contract.
+    pub contract: &'static str,
+    /// Concrete shipping implementors bound in the trait spine (or `"none"`).
+    pub implementors: &'static str,
+    /// Conformance status (`PASS` / `FAIL` / `NOT_RUN` / `NOT_IMPLEMENTED`).
+    pub status: CapabilityConformanceStatus,
+    /// Honest plain-prose detail.
+    pub detail: String,
+}
+
+/// Aggregate capability conformance totals across all capability rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapabilitySummary {
+    /// Capabilities passing compile-time trait spine and live execution.
+    pub pass: usize,
+    /// Capabilities failing live execution.
+    pub fail: usize,
+    /// Capabilities with shipping implementors whose live scenario did not run.
+    pub not_run: usize,
+    /// Capabilities with zero shipping middleware implementors (`NOT_IMPLEMENTED`).
+    pub not_implemented: usize,
+    /// Total advertised capability rows.
+    pub total: usize,
+}
+
 /// Final scored compatibility status of a matrix row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowStatus {
     /// All required executed-tool guards, subcases, delivery/fan-out
     /// conservation, payload equality, refusal causes, replay invariants,
     /// Black-Channel frame checks, planted-fault break-tests (including
-    /// post-abort slot scrub readback), and per-hop probe-declared copy
-    /// budgets passed.
+    /// post-abort slot scrub readback and trait-path refusal), and real
+    /// per-hop API-level / `GlobalAlloc` / pointer-identity instrumentation passed.
     Pass {
         verified_subcases: usize,
-        max_declared_hop_copies: u32,
+        max_hot_alloc_calls: usize,
+        total_tx_slot_writes: u32,
+        total_rx_payload_borrows: u32,
+        total_rx_copy_out_calls: u32,
+        held_pointer_identities_verified: usize,
         total_observed_deliveries: u32,
         total_observed_bytes: usize,
         verified_fault_hooks: usize,
         executed_tools: Vec<VerificationTool>,
     },
     /// Probe failed or was automatically demoted due to `FalseGreenDetected`,
-    /// tool-list violation, or budget violation.
+    /// tool-list violation, unverified trait path, hot-window allocation,
+    /// pointer-identity mismatch, or API-pass budget violation.
     Fail {
         reason: FailReason,
         executed_tools: Vec<VerificationTool>,
@@ -919,7 +1113,7 @@ pub struct MatrixRowResult {
     pub unrun_planned_tools: Vec<VerificationTool>,
 }
 
-/// Aggregate compatibility and verification totals across all matrix rows.
+/// Aggregate compatibility, capability conformance, and verification totals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoardSummary {
     /// Rows with compatibility `RowStatus::Pass`.
@@ -930,6 +1124,8 @@ pub struct BoardSummary {
     pub not_run: usize,
     /// Total rows in the matrix (16 for `M01..M16`).
     pub total: usize,
+    /// Capability conformance summary totals.
+    pub capabilities: CapabilitySummary,
     /// Rows with `VerificationStatus::Complete`.
     pub verification_complete: usize,
     /// Rows with `VerificationStatus::Partial`.

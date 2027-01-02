@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Markdown and deterministic `serde_json` renderers for the capability board.
+//! Markdown and deterministic `serde_json` renderers for the separated
+//! **Compatibility**, **Capability Conformance**, and **Verification** board.
 //!
-//! All compatibility and verification totals are computed dynamically from
-//! evaluated row results, and `planned_tools` are rendered separately from
-//! `executed_tools` and `unrun_planned_tools`.
+//! All totals are computed dynamically from evaluated results. Owned,
+//! byte-loan, and typed QM capabilities render `NOT_IMPLEMENTED`. Pass and
+//! allocation metrics are explicitly labeled as API-level wrapper counts and
+//! Rust `GlobalAlloc` counts, never hardware `memcpy` counts.
 
 use std::fmt::Write as _;
 
@@ -12,61 +14,101 @@ use serde::Serialize;
 
 use crate::evaluator::CapabilityBoard;
 use crate::model::{
-    CopyExpectation, MatrixRowResult, RowStatus, STANDING_DISCLOSURE_ITEMS, STANDING_DISCLOSURES,
-    VerificationStatus,
+    ApiPassExpectation, CapabilityConformanceRow, MatrixRowResult, RowStatus,
+    STANDING_DISCLOSURE_ITEMS, STANDING_DISCLOSURES, VerificationStatus,
 };
 use crate::scenario::ScenarioConfig;
+
+const INSTRUMENTATION_SCOPE: &str = "api_level_passes_and_rust_global_alloc";
 
 /// Output format for the `up-tck-matrix` CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardFormat {
-    /// Human-readable GitHub-flavored Markdown table.
+    /// Human-readable GitHub-flavored Markdown tables.
     Markdown,
     /// Deterministic RFC 8259 JSON payload.
     Json,
 }
 
 #[derive(Serialize)]
-struct SummaryJson {
+struct CompatibilitySummaryJson {
     pass: usize,
     fail: usize,
     not_run: usize,
     total: usize,
-    verification_complete: usize,
-    verification_partial: usize,
-    verification_not_run: usize,
 }
 
 #[derive(Serialize)]
-struct RowJson<'a> {
+struct CapabilitySummaryJson {
+    pass: usize,
+    fail: usize,
+    not_run: usize,
+    not_implemented: usize,
+    total: usize,
+}
+
+#[derive(Serialize)]
+struct VerificationSummaryJson {
+    complete: usize,
+    partial: usize,
+    not_run: usize,
+    total: usize,
+}
+
+#[derive(Serialize)]
+struct BoardSummaryJson {
+    compatibility: CompatibilitySummaryJson,
+    capability_conformance: CapabilitySummaryJson,
+    verification: VerificationSummaryJson,
+}
+
+#[derive(Serialize)]
+struct CompatibilityRowJson<'a> {
     id: &'a str,
     category: &'a str,
     path: &'a str,
     wire_and_safety_mode: &'a str,
-    copy_rule: &'a str,
-    copy_count_source: &'static str,
+    api_pass_rule: &'a str,
+    instrumentation_scope: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    max_copies: Option<u32>,
+    max_copy_out_calls: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    expected_copies: Option<u32>,
-    copy_assertion: &'a str,
+    expected_copy_out_calls: Option<u32>,
+    api_pass_expectation: &'a str,
     required_subcases: Vec<&'a str>,
     required_faults: Vec<&'a str>,
     planted_fault_expectation: &'a str,
+    compatibility: &'a str,
+    detail: String,
+}
+
+#[derive(Serialize)]
+struct CapabilityConformanceRowJson<'a> {
+    id: &'a str,
+    capability: &'a str,
+    contract: &'a str,
+    implementors: &'a str,
+    status: &'a str,
+    detail: &'a str,
+}
+
+#[derive(Serialize)]
+struct VerificationRowJson<'a> {
+    id: &'a str,
     planned_tools: Vec<&'a str>,
     executed_tools: Vec<&'a str>,
     unrun_planned_tools: Vec<&'a str>,
-    compatibility: &'a str,
     verification: &'a str,
-    status: &'a str,
-    detail: String,
 }
 
 #[derive(Serialize)]
 struct BoardJson<'a> {
     standing_disclosures: &'static [&'static str; 5],
-    summary: SummaryJson,
-    rows: Vec<RowJson<'a>>,
+    instrumentation_scope: &'static str,
+    summary: BoardSummaryJson,
+    compatibility_rows: Vec<CompatibilityRowJson<'a>>,
+    capability_conformance: Vec<CapabilityConformanceRowJson<'a>>,
+    verification_rows: Vec<VerificationRowJson<'a>>,
 }
 
 #[derive(Serialize)]
@@ -81,8 +123,10 @@ struct ScenarioMetaJson<'a> {
 #[derive(Serialize)]
 struct ScenarioResultJson<'a> {
     standing_disclosures: &'static [&'static str; 5],
+    instrumentation_scope: &'static str,
     scenario: ScenarioMetaJson<'a>,
-    row: RowJson<'a>,
+    compatibility_row: CompatibilityRowJson<'a>,
+    verification_row: VerificationRowJson<'a>,
 }
 
 impl CapabilityBoard {
@@ -95,56 +139,117 @@ impl CapabilityBoard {
         }
     }
 
-    /// Renders a Markdown capability board including all five standing disclosures verbatim.
+    /// Renders a Markdown board separating Compatibility, Capability
+    /// Conformance, and Verification with all five standing disclosures verbatim.
     #[must_use]
     pub fn render_markdown(&self) -> String {
         let summary = self.summary();
         let mut out = String::new();
         let _ = writeln!(out, "> {STANDING_DISCLOSURES}");
         let _ = writeln!(out);
-        let _ = writeln!(out, "# up-tck 2x2x2 + Streamer Capability Board");
+        let _ = writeln!(out, "# up-tck 2x2x2 + Streamer Board");
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "Compatibility: **{}/{} PASS** ({} FAIL, {} NOT_RUN) · Verification: **{}/{} COMPLETE** ({} PARTIAL, {} NOT_RUN)",
-            summary.pass,
-            summary.total,
-            summary.fail,
-            summary.not_run,
+            "- **Compatibility:** **{}/{} PASS** ({} FAIL, {} NOT_RUN)",
+            summary.pass, summary.total, summary.fail, summary.not_run
+        );
+        let _ = writeln!(
+            out,
+            "- **Capability Conformance:** **{}/{} PASS** ({} FAIL, {} NOT_RUN, {} NOT_IMPLEMENTED)",
+            summary.capabilities.pass,
+            summary.capabilities.total,
+            summary.capabilities.fail,
+            summary.capabilities.not_run,
+            summary.capabilities.not_implemented,
+        );
+        let _ = writeln!(
+            out,
+            "- **Verification:** **{}/{} COMPLETE** ({} PARTIAL, {} NOT_RUN)",
             summary.verification_complete,
             summary.total,
             summary.verification_partial,
             summary.verification_not_run,
         );
+        let _ = writeln!(
+            out,
+            "- **Instrumentation Scope:** API-level wrapper pass counts (`Tx::slot_mut`, `Rx::payload`, `Rx::copy_payload_into`), `Held` pointer identity, and Rust `GlobalAlloc` counts (not raw hardware `memcpy` counts)."
+        );
+
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Compatibility (M01..M16)");
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Row | Path | Wire + Safety Mode | Copy Assertion (Probe-Declared) | Planted-Fault Break-Test | Planned Tools | Executed Tools | Compatibility | Verification | Detail |"
+            "| Row | Path | Wire + Safety Mode | Measured API-Level Passes & Alloc | Planted-Fault Break-Test | Compatibility | Detail |"
         );
-        let _ = writeln!(out, "|---|---|---|---|---|---|---|---|---|---|");
-
+        let _ = writeln!(out, "|---|---|---|---|---|---|---|");
         for row in &self.rows {
-            write_markdown_row(&mut out, row);
+            write_compatibility_markdown_row(&mut out, row);
         }
+
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Capability Conformance");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "| ID | Capability | SDK Contract | Shipping Implementors | Status | Detail |"
+        );
+        let _ = writeln!(out, "|---|---|---|---|---|---|");
+        for cap in &self.capabilities {
+            write_capability_markdown_row(&mut out, cap);
+        }
+
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Verification (M01..M16)");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "| Row | Planned Tools | Executed Tools | Verification |"
+        );
+        let _ = writeln!(out, "|---|---|---|---|");
+        for row in &self.rows {
+            write_verification_markdown_row(&mut out, row);
+        }
+
         out
     }
 
-    /// Renders a deterministic RFC 8259 JSON capability board via `serde_json`.
+    /// Renders a deterministic RFC 8259 JSON board via `serde_json`.
     #[must_use]
     pub fn render_json(&self) -> String {
         let summary = self.summary();
         let payload = BoardJson {
             standing_disclosures: &STANDING_DISCLOSURE_ITEMS,
-            summary: SummaryJson {
-                pass: summary.pass,
-                fail: summary.fail,
-                not_run: summary.not_run,
-                total: summary.total,
-                verification_complete: summary.verification_complete,
-                verification_partial: summary.verification_partial,
-                verification_not_run: summary.verification_not_run,
+            instrumentation_scope: INSTRUMENTATION_SCOPE,
+            summary: BoardSummaryJson {
+                compatibility: CompatibilitySummaryJson {
+                    pass: summary.pass,
+                    fail: summary.fail,
+                    not_run: summary.not_run,
+                    total: summary.total,
+                },
+                capability_conformance: CapabilitySummaryJson {
+                    pass: summary.capabilities.pass,
+                    fail: summary.capabilities.fail,
+                    not_run: summary.capabilities.not_run,
+                    not_implemented: summary.capabilities.not_implemented,
+                    total: summary.capabilities.total,
+                },
+                verification: VerificationSummaryJson {
+                    complete: summary.verification_complete,
+                    partial: summary.verification_partial,
+                    not_run: summary.verification_not_run,
+                    total: summary.total,
+                },
             },
-            rows: self.rows.iter().map(row_to_json).collect(),
+            compatibility_rows: self.rows.iter().map(compatibility_row_to_json).collect(),
+            capability_conformance: self
+                .capabilities
+                .iter()
+                .map(capability_row_to_json)
+                .collect(),
+            verification_rows: self.rows.iter().map(verification_row_to_json).collect(),
         };
         let mut rendered =
             serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned());
@@ -180,17 +285,29 @@ pub fn render_scenario_result(
                 scenario.verify_outer_metadata_equality,
             );
             let _ = writeln!(out);
+            let _ = writeln!(out, "## Compatibility");
+            let _ = writeln!(out);
             let _ = writeln!(
                 out,
-                "| Row | Path | Wire + Safety Mode | Copy Assertion (Probe-Declared) | Planted-Fault Break-Test | Planned Tools | Executed Tools | Compatibility | Verification | Detail |"
+                "| Row | Path | Wire + Safety Mode | Measured API-Level Passes & Alloc | Planted-Fault Break-Test | Compatibility | Detail |"
             );
-            let _ = writeln!(out, "|---|---|---|---|---|---|---|---|---|---|");
-            write_markdown_row(&mut out, row);
+            let _ = writeln!(out, "|---|---|---|---|---|---|---|");
+            write_compatibility_markdown_row(&mut out, row);
+            let _ = writeln!(out);
+            let _ = writeln!(out, "## Verification");
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "| Row | Planned Tools | Executed Tools | Verification |"
+            );
+            let _ = writeln!(out, "|---|---|---|---|");
+            write_verification_markdown_row(&mut out, row);
             out
         }
         BoardFormat::Json => {
             let payload = ScenarioResultJson {
                 standing_disclosures: &STANDING_DISCLOSURE_ITEMS,
+                instrumentation_scope: INSTRUMENTATION_SCOPE,
                 scenario: ScenarioMetaJson {
                     name: &scenario.name,
                     row_id: &scenario.row_id,
@@ -198,7 +315,8 @@ pub fn render_scenario_result(
                     wire: scenario.wire.as_str(),
                     verify_outer_metadata_equality: scenario.verify_outer_metadata_equality,
                 },
-                row: row_to_json(row),
+                compatibility_row: compatibility_row_to_json(row),
+                verification_row: verification_row_to_json(row),
             };
             let mut rendered =
                 serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned());
@@ -208,7 +326,35 @@ pub fn render_scenario_result(
     }
 }
 
-fn write_markdown_row(out: &mut String, row: &MatrixRowResult) {
+fn write_compatibility_markdown_row(out: &mut String, row: &MatrixRowResult) {
+    let detail = status_detail(&row.status);
+    let _ = writeln!(
+        out,
+        "| {} | {} | {} | {} | {} | {} | {} |",
+        row.spec.id,
+        escape_md_cell(row.spec.path),
+        escape_md_cell(row.spec.wire_and_safety_mode),
+        escape_md_cell(row.spec.api_pass_summary),
+        escape_md_cell(row.spec.planted_fault_summary),
+        row.status.label(),
+        escape_md_cell(&detail),
+    );
+}
+
+fn write_capability_markdown_row(out: &mut String, cap: &CapabilityConformanceRow) {
+    let _ = writeln!(
+        out,
+        "| {} | {} | {} | {} | {} | {} |",
+        cap.id,
+        escape_md_cell(cap.capability),
+        escape_md_cell(cap.contract),
+        escape_md_cell(cap.implementors),
+        cap.status.label(),
+        escape_md_cell(&cap.detail),
+    );
+}
+
+fn write_verification_markdown_row(out: &mut String, row: &MatrixRowResult) {
     let planned: Vec<&str> = row.spec.planned_tools.iter().map(|t| t.as_str()).collect();
     let executed: Vec<&str> = row
         .status
@@ -222,20 +368,13 @@ fn write_markdown_row(out: &mut String, row: &MatrixRowResult) {
         executed.join(", ")
     };
     let verification = verification_cell(row);
-    let detail = status_detail(&row.status);
     let _ = writeln!(
         out,
-        "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+        "| {} | {} | {} | {} |",
         row.spec.id,
-        escape_md_cell(row.spec.path),
-        escape_md_cell(row.spec.wire_and_safety_mode),
-        escape_md_cell(row.spec.copy_assertion_summary),
-        escape_md_cell(row.spec.planted_fault_summary),
         escape_md_cell(&planned.join(", ")),
         escape_md_cell(&executed_cell),
-        row.status.label(),
         escape_md_cell(&verification),
-        escape_md_cell(&detail),
     );
 }
 
@@ -272,23 +411,27 @@ fn verification_cell(row: &MatrixRowResult) -> String {
     }
 }
 
-fn row_to_json(row: &MatrixRowResult) -> RowJson<'_> {
-    let (max_copies, expected_copies) = match row.spec.copy_expectation {
-        CopyExpectation::MaxCopies { max_copies } => (Some(max_copies), None),
-        CopyExpectation::ExactCopies { expected_copies } => (None, Some(expected_copies)),
-        CopyExpectation::ZeroCopy | CopyExpectation::ZeroEgressBytes => (Some(0), None),
-        CopyExpectation::ZeroDelivery => (None, None),
+fn compatibility_row_to_json(row: &MatrixRowResult) -> CompatibilityRowJson<'_> {
+    let (max_copy_out_calls, expected_copy_out_calls) = match row.spec.api_pass_expectation {
+        ApiPassExpectation::MaxCopyOut { max_copy_out_calls } => (Some(max_copy_out_calls), None),
+        ApiPassExpectation::ExactCopyOut {
+            expected_copy_out_calls,
+        } => (None, Some(expected_copy_out_calls)),
+        ApiPassExpectation::ZeroCopyHeld
+        | ApiPassExpectation::SingleWriteBoundedSlot
+        | ApiPassExpectation::ZeroEgressBytes => (Some(0), None),
+        ApiPassExpectation::ZeroDelivery => (None, None),
     };
-    RowJson {
+    CompatibilityRowJson {
         id: row.spec.id,
         category: row.spec.category.as_str(),
         path: row.spec.path,
         wire_and_safety_mode: row.spec.wire_and_safety_mode,
-        copy_rule: row.spec.copy_expectation.rule_kind(),
-        copy_count_source: "probe_declared",
-        max_copies,
-        expected_copies,
-        copy_assertion: row.spec.copy_assertion_summary,
+        api_pass_rule: row.spec.api_pass_expectation.rule_kind(),
+        instrumentation_scope: INSTRUMENTATION_SCOPE,
+        max_copy_out_calls,
+        expected_copy_out_calls,
+        api_pass_expectation: row.spec.api_pass_summary,
         required_subcases: row.spec.required_subcases.iter().map(|s| s.id).collect(),
         required_faults: row
             .spec
@@ -297,6 +440,25 @@ fn row_to_json(row: &MatrixRowResult) -> RowJson<'_> {
             .map(|f| f.fault.as_str())
             .collect(),
         planted_fault_expectation: row.spec.planted_fault_summary,
+        compatibility: row.status.label(),
+        detail: status_detail(&row.status),
+    }
+}
+
+fn capability_row_to_json(cap: &CapabilityConformanceRow) -> CapabilityConformanceRowJson<'_> {
+    CapabilityConformanceRowJson {
+        id: cap.id,
+        capability: cap.capability,
+        contract: cap.contract,
+        implementors: cap.implementors,
+        status: cap.status.label(),
+        detail: &cap.detail,
+    }
+}
+
+fn verification_row_to_json(row: &MatrixRowResult) -> VerificationRowJson<'_> {
+    VerificationRowJson {
+        id: row.spec.id,
         planned_tools: row.spec.planned_tools.iter().map(|t| t.as_str()).collect(),
         executed_tools: row
             .status
@@ -305,10 +467,7 @@ fn row_to_json(row: &MatrixRowResult) -> RowJson<'_> {
             .map(|t| t.as_str())
             .collect(),
         unrun_planned_tools: row.unrun_planned_tools.iter().map(|t| t.as_str()).collect(),
-        compatibility: row.status.label(),
         verification: row.verification.label(),
-        status: row.status.label(),
-        detail: status_detail(&row.status),
     }
 }
 
@@ -316,13 +475,17 @@ fn status_detail(status: &RowStatus) -> String {
     match status {
         RowStatus::Pass {
             verified_subcases,
-            max_declared_hop_copies,
+            max_hot_alloc_calls,
+            total_tx_slot_writes,
+            total_rx_payload_borrows,
+            total_rx_copy_out_calls,
+            held_pointer_identities_verified,
             total_observed_deliveries,
             total_observed_bytes,
             verified_fault_hooks,
             ..
         } => format!(
-            "{verified_subcases} subcase(s) + {verified_fault_hooks} fault break-test(s) passed; observed_deliveries={total_observed_deliveries}, observed_bytes={total_observed_bytes}, max_probe_declared_copies_per_hop={max_declared_hop_copies}"
+            "{verified_subcases} subcase(s) + {verified_fault_hooks} fault break-test(s) passed; deliveries={total_observed_deliveries}, bytes={total_observed_bytes}, api_tx_slot_writes={total_tx_slot_writes}, api_rx_payload_borrows={total_rx_payload_borrows}, api_rx_copy_out_calls={total_rx_copy_out_calls}, held_ptr_identities={held_pointer_identities_verified}, max_hot_global_alloc_calls={max_hot_alloc_calls}"
         ),
         RowStatus::Fail { reason, .. } => reason.to_string(),
         RowStatus::NotRun { reason } => reason.clone(),
@@ -337,10 +500,11 @@ fn escape_md_cell(raw: &str) -> String {
 mod tests {
     use super::*;
     use crate::evaluator::{ProbeAdapter, UnwiredAdapter};
+    use crate::instrumentation::PointerIdentityObservation;
     use crate::model::{
         AbortScrubEvidence, DeliveryObservation, FaultCheckEvidence, FaultInjectionKind,
-        HopCopyCount, MatrixRowSpec, ProbeEvidence, ProbeOutcome, SubcaseKind, SubcaseObservation,
-        VerificationTool,
+        HopInstrumentation, MatrixRowSpec, ProbeEvidence, ProbeOutcome, SubcaseKind,
+        SubcaseObservation, TraitPathRefusalEvidence, VerificationTool,
     };
 
     struct SplitDemoAdapter;
@@ -348,7 +512,6 @@ mod tests {
     impl ProbeAdapter for SplitDemoAdapter {
         fn run_row(&self, spec: &MatrixRowSpec) -> ProbeOutcome {
             match spec.id {
-                // M01: PASS + COMPLETE (all planned tools executed)
                 "M01" => ProbeOutcome::Executed(ProbeEvidence {
                     subcases: vec![SubcaseObservation {
                         subcase_id: "iceoryx2_native_plain".to_owned(),
@@ -358,9 +521,29 @@ mod tests {
                             recipient_id: "sub-1".to_owned(),
                             observed_payload_bytes: b"m01-native".to_vec(),
                         }],
-                        declared_hop_copies: vec![HopCopyCount {
+                        hop_instrumentation: vec![HopInstrumentation {
                             hop_id: "shm-direct".to_owned(),
-                            declared_copies: 0,
+                            sender_origin: 1,
+                            receiver_origin: 2,
+                            tx_prepare_calls: 1,
+                            tx_reserve_calls: 1,
+                            tx_slot_mut_calls: 1,
+                            tx_commit_calls: 1,
+                            rx_prepare_calls: 1,
+                            rx_poll_hits: 1,
+                            rx_payload_borrow_calls: 1,
+                            rx_copy_payload_into_calls: 0,
+                            rx_release_calls: 1,
+                            tx_hot_alloc_calls: 0,
+                            rx_hot_alloc_calls: 0,
+                            tx_cold_alloc_calls: 41,
+                            rx_cold_alloc_calls: 8,
+                            held_pointer_identity: Some(PointerIdentityObservation {
+                                borrowed_ptr_addr: 0x1000,
+                                evidence_payload_base: 0x1000,
+                                observed_len: 10,
+                                evidence_initialized_len: 10,
+                            }),
                         }],
                         observed_egress_bytes: 10,
                         observed_refusal_cause: None,
@@ -377,26 +560,23 @@ mod tests {
                             observed_egress_bytes: 0,
                             observed_refusal_cause: Some(req.expected_refusal_cause),
                             abort_scrub: None,
+                            trait_path_refusal: None,
                             detail: "rejected".to_owned(),
                         })
                         .collect(),
                     executed_tools: spec.planned_tools.to_vec(),
                 }),
-                // M02: FAIL + NOT_RUN (empty executed_tools)
                 "M02" => ProbeOutcome::Executed(ProbeEvidence {
                     subcases: Vec::new(),
                     planted_fault_checks: Vec::new(),
                     executed_tools: Vec::new(),
                 }),
-                // M03: PASS + PARTIAL (only 2-Proc executed)
                 "M03" => ProbeOutcome::Executed(ProbeEvidence {
                     subcases: spec
                         .required_subcases
                         .iter()
                         .map(|sub| {
-                            let SubcaseKind::PositiveDelivery {
-                                required_copy_hops, ..
-                            } = sub.kind
+                            let SubcaseKind::PositiveDelivery { required_hops, .. } = sub.kind
                             else {
                                 unreachable!()
                             };
@@ -408,10 +588,30 @@ mod tests {
                                     recipient_id: "sub-1".to_owned(),
                                     observed_payload_bytes: b"m03-proto".to_vec(),
                                 }],
-                                declared_hop_copies: (1..=required_copy_hops)
-                                    .map(|i| HopCopyCount {
+                                hop_instrumentation: (1..=required_hops)
+                                    .map(|i| HopInstrumentation {
                                         hop_id: format!("shm-hop-{i}"),
-                                        declared_copies: 1,
+                                        sender_origin: 1,
+                                        receiver_origin: 2,
+                                        tx_prepare_calls: 1,
+                                        tx_reserve_calls: 1,
+                                        tx_slot_mut_calls: 1,
+                                        tx_commit_calls: 1,
+                                        rx_prepare_calls: 1,
+                                        rx_poll_hits: 1,
+                                        rx_payload_borrow_calls: 1,
+                                        rx_copy_payload_into_calls: 0,
+                                        rx_release_calls: 1,
+                                        tx_hot_alloc_calls: 0,
+                                        rx_hot_alloc_calls: 0,
+                                        tx_cold_alloc_calls: 41,
+                                        rx_cold_alloc_calls: 8,
+                                        held_pointer_identity: Some(PointerIdentityObservation {
+                                            borrowed_ptr_addr: 0x2000,
+                                            evidence_payload_base: 0x2000,
+                                            observed_len: 9,
+                                            evidence_initialized_len: 9,
+                                        }),
                                     })
                                     .collect(),
                                 observed_egress_bytes: 9,
@@ -436,7 +636,12 @@ mod tests {
                                     sender_counter_before: 10,
                                     sender_counter_after: 11,
                                 }),
-                            detail: "scrubbed".to_owned(),
+                            trait_path_refusal: (req.fault == FaultInjectionKind::TraitPathRefusal)
+                                .then_some(TraitPathRefusalEvidence {
+                                    inherent_ready_probes: 1,
+                                    refused_status_code: 14,
+                                }),
+                            detail: "rejected".to_owned(),
                         })
                         .collect(),
                     executed_tools: vec![VerificationTool::TwoProc],
@@ -449,20 +654,24 @@ mod tests {
     }
 
     #[test]
-    fn unwired_markdown_and_json_boards_separate_planned_from_executed_tools_and_drop_iceoryx2_qm()
-    {
+    fn unwired_board_separates_compatibility_capability_and_verification_with_not_implemented_qm_rows()
+     {
         let board = CapabilityBoard::evaluate(&UnwiredAdapter);
         let md = board.render_markdown();
         assert!(md.contains(STANDING_DISCLOSURES));
+        assert!(md.contains("- **Compatibility:** **0/16 PASS** (0 FAIL, 16 NOT_RUN)"));
         assert!(md.contains(
-            "Compatibility: **0/16 PASS** (0 FAIL, 16 NOT_RUN) · Verification: **0/16 COMPLETE** (0 PARTIAL, 16 NOT_RUN)"
+            "- **Capability Conformance:** **0/8 PASS** (0 FAIL, 5 NOT_RUN, 3 NOT_IMPLEMENTED)"
         ));
-        assert!(md.contains("| Copy Assertion (Probe-Declared) |"));
-        assert!(md.contains(
-            "| Planned Tools | Executed Tools | Compatibility | Verification | Detail |"
-        ));
-        assert!(md.contains("| M01 |"));
-        assert!(md.contains("| M16 |"));
+        assert!(md.contains("- **Verification:** **0/16 COMPLETE** (0 PARTIAL, 16 NOT_RUN)"));
+        assert!(md.contains("## Compatibility (M01..M16)"));
+        assert!(md.contains("## Capability Conformance"));
+        assert!(md.contains("## Verification (M01..M16)"));
+        assert!(md.contains("QM Owned Transport"));
+        assert!(md.contains("QM Byte-Loan Transport"));
+        assert!(md.contains("QM Typed Zero-Copy Transport"));
+        assert_eq!(md.matches("| NOT_IMPLEMENTED |").count(), 3);
+        assert!(!md.contains("probe_declared"));
         assert!(!md.contains("Oracle"));
         assert!(!md.contains("iceoryx2(QM)"));
         assert!(!md.contains('!'));
@@ -471,92 +680,48 @@ mod tests {
         assert!(!json_text.contains('!'));
         let parsed: serde_json::Value =
             serde_json::from_str(&json_text).expect("rendered JSON must parse cleanly");
-        assert_eq!(parsed["summary"]["pass"], 0);
-        assert_eq!(parsed["summary"]["fail"], 0);
-        assert_eq!(parsed["summary"]["not_run"], 16);
-        assert_eq!(parsed["summary"]["total"], 16);
-        assert_eq!(parsed["summary"]["verification_complete"], 0);
-        assert_eq!(parsed["summary"]["verification_partial"], 0);
-        assert_eq!(parsed["summary"]["verification_not_run"], 16);
+        assert_eq!(parsed["instrumentation_scope"], INSTRUMENTATION_SCOPE);
+        assert_eq!(parsed["summary"]["compatibility"]["pass"], 0);
+        assert_eq!(parsed["summary"]["compatibility"]["not_run"], 16);
+        assert_eq!(
+            parsed["summary"]["capability_conformance"]["not_implemented"],
+            3
+        );
+        assert_eq!(parsed["summary"]["verification"]["not_run"], 16);
 
-        let rows = parsed["rows"].as_array().expect("rows array");
-        assert_eq!(rows.len(), 16);
-        for row in rows {
-            assert_eq!(row["compatibility"], "NOT_RUN");
-            assert_eq!(row["verification"], "NOT_RUN");
-            assert_eq!(row["status"], "NOT_RUN");
-            assert_eq!(row["copy_count_source"], "probe_declared");
-            assert!(
-                row["executed_tools"]
-                    .as_array()
-                    .expect("executed_tools array")
-                    .is_empty(),
-                "unrun row must have empty executed_tools"
-            );
-            let planned = row["planned_tools"]
-                .as_array()
-                .expect("planned_tools array");
-            let unrun = row["unrun_planned_tools"]
-                .as_array()
-                .expect("unrun_planned_tools array");
-            assert!(!planned.is_empty());
-            assert_eq!(unrun, planned);
-            for tool in planned {
-                assert_ne!(tool, "Oracle");
-            }
-            assert!(
-                !row["path"]
-                    .as_str()
-                    .expect("path str")
-                    .contains("iceoryx2(QM)")
-            );
-        }
+        let caps = parsed["capability_conformance"].as_array().expect("caps");
+        assert_eq!(caps.len(), 8);
+        assert_eq!(caps[5]["status"], "NOT_IMPLEMENTED");
+        assert_eq!(caps[6]["status"], "NOT_IMPLEMENTED");
+        assert_eq!(caps[7]["status"], "NOT_IMPLEMENTED");
     }
 
     #[test]
-    fn split_status_renders_partial_vs_complete_verification_and_probe_declared_copy_detail() {
+    fn split_status_renders_all_three_sections_and_measured_api_pass_detail() {
         let board = CapabilityBoard::evaluate(&SplitDemoAdapter);
         let md = board.render_markdown();
         assert!(!md.contains('!'));
+        assert!(md.contains("- **Compatibility:** **2/16 PASS** (1 FAIL, 13 NOT_RUN)"));
         assert!(md.contains(
-            "Compatibility: **2/16 PASS** (1 FAIL, 13 NOT_RUN) · Verification: **1/16 COMPLETE** (1 PARTIAL, 14 NOT_RUN)"
+            "- **Capability Conformance:** **3/8 PASS** (0 FAIL, 2 NOT_RUN, 3 NOT_IMPLEMENTED)"
         ));
-        assert!(md.contains("| PASS | COMPLETE (6/6) |"));
-        assert!(md.contains(
-            "| PASS | PARTIAL (1/6: 2-Proc; not run: StaticVectors, Miri, Kani, Aeneas, ELF-QEMU) |"
-        ));
-        assert!(md.contains("max_probe_declared_copies_per_hop=1"));
-        assert!(md.contains("max_probe_declared_copies_per_hop=0"));
+        assert!(md.contains("- **Verification:** **1/16 COMPLETE** (1 PARTIAL, 14 NOT_RUN)"));
+        assert!(md.contains("max_hot_global_alloc_calls=0"));
+        assert!(md.contains("api_rx_copy_out_calls=0"));
+        assert!(md.contains("held_ptr_identities=2"));
 
         let json_text = board.render_json();
         assert!(!json_text.contains('!'));
         let doc: serde_json::Value =
             serde_json::from_str(&json_text).expect("rendered split JSON must parse");
-        assert_eq!(doc["summary"]["pass"], 2);
-        assert_eq!(doc["summary"]["fail"], 1);
-        assert_eq!(doc["summary"]["not_run"], 13);
-        assert_eq!(doc["summary"]["verification_complete"], 1);
-        assert_eq!(doc["summary"]["verification_partial"], 1);
-        assert_eq!(doc["summary"]["verification_not_run"], 14);
-
-        let m01 = &doc["rows"][0];
-        assert_eq!(m01["compatibility"], "PASS");
-        assert_eq!(m01["verification"], "COMPLETE");
-        assert_eq!(m01["status"], "PASS");
-        assert!(m01["unrun_planned_tools"].as_array().unwrap().is_empty());
-
-        let m02 = &doc["rows"][1];
-        assert_eq!(m02["compatibility"], "FAIL");
-        assert_eq!(m02["verification"], "NOT_RUN");
-        assert_eq!(m02["status"], "FAIL");
-
-        let m03 = &doc["rows"][2];
-        assert_eq!(m03["compatibility"], "PASS");
-        assert_eq!(m03["verification"], "PARTIAL");
-        assert_eq!(m03["status"], "PASS");
+        assert_eq!(doc["summary"]["compatibility"]["pass"], 2);
+        assert_eq!(doc["summary"]["compatibility"]["fail"], 1);
+        assert_eq!(doc["summary"]["capability_conformance"]["pass"], 3);
         assert_eq!(
-            m03["unrun_planned_tools"],
-            serde_json::json!(["StaticVectors", "Miri", "Kani", "Aeneas", "ELF-QEMU"])
+            doc["summary"]["capability_conformance"]["not_implemented"],
+            3
         );
+        assert_eq!(doc["summary"]["verification"]["complete"], 1);
+        assert_eq!(doc["summary"]["verification"]["partial"], 1);
     }
 }

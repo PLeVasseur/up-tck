@@ -1,0 +1,773 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Real runtime instrumentation for `up-tck-matrix`:
+//!
+//! - [`CountingSystemAlloc`]: narrow `GlobalAlloc` wrapper around
+//!   [`std::alloc::System`] measuring Rust global allocator calls strictly inside
+//!   armed connected steady-state (`hot`) and connection-warmup (`cold`) windows.
+//! - [`CountingTx`] and [`CountingRx`]: pure pass-through wrappers over
+//!   [`up_core::Tx`] and [`up_core::Rx`] recording API-level method calls and
+//!   byte counts without introducing inherent bypasses.
+//! - [`RefusingTx`] and [`RefusingRx`]: fault-injection wrappers whose SDK
+//!   trait data-plane calls refuse while the wrapped shipping transport's
+//!   inherent methods remain callable.
+//! - [`PointerIdentityObservation`]: raw observed pointer address and length
+//!   comparison between `Rx::payload` and `Rx::lease_evidence` on `Held` routes.
+//!
+//! Scope disclosure: counters measure Rust global allocator calls and API-level
+//! wrapper passes, never raw hardware `memcpy` instructions.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use serde::{Deserialize, Serialize};
+use up_core::frame::{
+    DrainMark, DrainProfile, FrameMetaRef, LeaseEvidence, RouteHandle, RouteSetup, RouteSpec,
+};
+use up_core::lease::{LeaseError, ReleaseOutcome, RxLease, TxReservation};
+use up_core::{Rx, Tx, UStatusCode};
+
+static WINDOW_LOCK: Mutex<()> = Mutex::new(());
+static ALLOCATOR_SEEN: AtomicBool = AtomicBool::new(false);
+static HOT_WINDOW_ARMED: AtomicBool = AtomicBool::new(false);
+static HOT_ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static HOT_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static COLD_WINDOW_ARMED: AtomicBool = AtomicBool::new(false);
+static COLD_ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static COLD_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Counting wrapper over [`std::alloc::System`] installed as `#[global_allocator]`
+/// in worker binaries to measure Rust allocator calls during armed windows.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CountingSystemAlloc;
+
+impl CountingSystemAlloc {
+    /// Creates a new counting allocator instance suitable for `static` placement.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    fn record_alloc(bytes: usize) {
+        ALLOCATOR_SEEN.store(true, Ordering::Relaxed);
+        if HOT_WINDOW_ARMED.load(Ordering::Acquire) {
+            HOT_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            HOT_ALLOC_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if COLD_WINDOW_ARMED.load(Ordering::Acquire) {
+            COLD_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            COLD_ALLOC_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+#[deny(unsafe_op_in_unsafe_fn)]
+unsafe impl GlobalAlloc for CountingSystemAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        Self::record_alloc(layout.size());
+        // SAFETY: Delegates directly to `std::alloc::System::alloc` with the
+        // caller-validated `layout`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Delegates directly to `std::alloc::System::dealloc` with the
+        // pointer and layout originally returned by `System`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        Self::record_alloc(layout.size());
+        // SAFETY: Delegates directly to `std::alloc::System::alloc_zeroed` with
+        // the caller-validated `layout`.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        Self::record_alloc(new_size);
+        // SAFETY: Delegates directly to `std::alloc::System::realloc` with the
+        // caller-validated pointer, layout, and new size.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+/// Rust `GlobalAlloc` call and byte counts measured during one armed window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllocWindowCounts {
+    /// Number of Rust `alloc`, `alloc_zeroed`, and `realloc` calls observed.
+    pub alloc_calls: usize,
+    /// Total requested allocation bytes observed across those calls.
+    pub alloc_bytes: usize,
+}
+
+struct HotWindowDisarmGuard;
+
+impl Drop for HotWindowDisarmGuard {
+    fn drop(&mut self) {
+        HOT_WINDOW_ARMED.store(false, Ordering::SeqCst);
+    }
+}
+
+struct ColdWindowDisarmGuard;
+
+impl Drop for ColdWindowDisarmGuard {
+    fn drop(&mut self) {
+        COLD_WINDOW_ARMED.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Verifies fail-closed that [`CountingSystemAlloc`] is actively installed as
+/// the current process's `#[global_allocator]` by performing a small probe
+/// allocation and confirming at least one call is observed.
+///
+/// # Errors
+///
+/// Returns an error if the process is not using [`CountingSystemAlloc`] as its
+/// global allocator.
+pub fn verify_counting_allocator_installed() -> Result<(), String> {
+    let (_probe, counts) = measure_hot_alloc_window(|| std::hint::black_box(vec![0xA5_u8; 32]));
+    if !ALLOCATOR_SEEN.load(Ordering::Acquire) || counts.alloc_calls == 0 || counts.alloc_bytes < 32
+    {
+        return Err(
+            "CountingSystemAlloc is not active as #[global_allocator] in this process".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Arms the connected steady-state allocator counter strictly around `f`,
+/// disarming on normal return or unwind, and returns `(result, counts)`.
+pub fn measure_hot_alloc_window<R, F: FnOnce() -> R>(f: F) -> (R, AllocWindowCounts) {
+    let _lock = WINDOW_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    HOT_ALLOC_CALLS.store(0, Ordering::SeqCst);
+    HOT_ALLOC_BYTES.store(0, Ordering::SeqCst);
+    HOT_WINDOW_ARMED.store(true, Ordering::SeqCst);
+    let disarm = HotWindowDisarmGuard;
+    let out = f();
+    drop(disarm);
+    let counts = AllocWindowCounts {
+        alloc_calls: HOT_ALLOC_CALLS.load(Ordering::SeqCst),
+        alloc_bytes: HOT_ALLOC_BYTES.load(Ordering::SeqCst),
+    };
+    (out, counts)
+}
+
+/// Arms the cold connection-warmup allocator counter around `f` and returns
+/// `(result, counts)` for visibility without asserting a fixed call count.
+pub fn measure_cold_alloc_window<R, F: FnOnce() -> R>(f: F) -> (R, AllocWindowCounts) {
+    let _lock = WINDOW_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    COLD_ALLOC_CALLS.store(0, Ordering::SeqCst);
+    COLD_ALLOC_BYTES.store(0, Ordering::SeqCst);
+    COLD_WINDOW_ARMED.store(true, Ordering::SeqCst);
+    let disarm = ColdWindowDisarmGuard;
+    let out = f();
+    drop(disarm);
+    let counts = AllocWindowCounts {
+        alloc_calls: COLD_ALLOC_CALLS.load(Ordering::SeqCst),
+        alloc_bytes: COLD_ALLOC_BYTES.load(Ordering::SeqCst),
+    };
+    (out, counts)
+}
+
+/// Observed pointer-identity check on a `Held` (`LoanAccessClass::Held`)
+/// receive loan comparing `Rx::payload(&lease).as_ptr().addr()` against
+/// `Rx::lease_evidence(&lease).payload_base`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PointerIdentityObservation {
+    /// Raw address of the borrowed `&[u8]` slice returned by `Rx::payload`.
+    pub borrowed_ptr_addr: usize,
+    /// Raw `payload_base` reported by `Rx::lease_evidence`.
+    pub evidence_payload_base: usize,
+    /// Length of the borrowed `&[u8]` slice returned by `Rx::payload`.
+    pub observed_len: usize,
+    /// Initialized payload length reported by `Rx::lease_evidence`.
+    pub evidence_initialized_len: u32,
+}
+
+impl PointerIdentityObservation {
+    /// Returns `true` when the borrowed payload pointer is non-null, matches
+    /// `LeaseEvidence.payload_base`, and matches `LeaseEvidence.initialized_len`.
+    #[must_use]
+    pub fn matches_held_loan(&self) -> bool {
+        self.borrowed_ptr_addr != 0
+            && self.borrowed_ptr_addr == self.evidence_payload_base
+            && usize::try_from(self.evidence_initialized_len).ok() == Some(self.observed_len)
+    }
+}
+
+/// API-level call and byte counters recorded by [`CountingTx`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TxApiCounters {
+    /// Number of successful `Tx::prepare_tx` calls.
+    pub prepare_tx_calls: u32,
+    /// Number of successful `Tx::retire_tx` calls.
+    pub retire_tx_calls: u32,
+    /// Number of successful `Tx::reserve` calls.
+    pub reserve_calls: u32,
+    /// Number of successful `Tx::slot_mut` calls.
+    pub slot_mut_calls: u32,
+    /// Number of successful `Tx::commit` calls.
+    pub commit_calls: u32,
+    /// Number of successful `Tx::abort` calls.
+    pub abort_calls: u32,
+    /// Total committed payload bytes passed to `Tx::commit`.
+    pub committed_payload_bytes: usize,
+}
+
+/// Pass-through wrapper implementing [`up_core::Tx`] that counts API-level
+/// trait calls and committed payload bytes while delegating strictly to `inner`.
+#[derive(Debug)]
+pub struct CountingTx<T> {
+    inner: T,
+    counters: TxApiCounters,
+}
+
+impl<T> CountingTx<T> {
+    /// Wraps `inner` with zeroed API counters.
+    #[must_use]
+    pub const fn new(inner: T) -> Self {
+        Self {
+            inner,
+            counters: TxApiCounters {
+                prepare_tx_calls: 0,
+                retire_tx_calls: 0,
+                reserve_calls: 0,
+                slot_mut_calls: 0,
+                commit_calls: 0,
+                abort_calls: 0,
+                committed_payload_bytes: 0,
+            },
+        }
+    }
+
+    /// Borrows the wrapped transport for setup/connection warmup or read-only
+    /// metadata queries (never for data-plane bypass).
+    #[must_use]
+    pub const fn inner(&self) -> &T {
+        &self.inner
+    }
+
+    /// Returns a snapshot of observed API-level `Tx` counters.
+    #[must_use]
+    pub const fn counters(&self) -> TxApiCounters {
+        self.counters
+    }
+
+    /// Consumes this wrapper and returns the inner transport.
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.inner
+    }
+}
+
+impl<T: Tx> Tx for CountingTx<T> {
+    fn prepare_tx(
+        &mut self,
+        spec: RouteSpec<'_>,
+        setup: RouteSetup,
+    ) -> Result<RouteHandle, UStatusCode> {
+        let handle = self.inner.prepare_tx(spec, setup)?;
+        self.counters.prepare_tx_calls = self.counters.prepare_tx_calls.saturating_add(1);
+        Ok(handle)
+    }
+
+    fn retire_tx(&mut self, route: RouteHandle) -> Result<(), UStatusCode> {
+        self.inner.retire_tx(route)?;
+        self.counters.retire_tx_calls = self.counters.retire_tx_calls.saturating_add(1);
+        Ok(())
+    }
+
+    fn reserve(
+        &mut self,
+        route: RouteHandle,
+        meta: &FrameMetaRef<'_>,
+        encoded_meta: Option<&[u8]>,
+    ) -> Result<TxReservation, UStatusCode> {
+        let token = self.inner.reserve(route, meta, encoded_meta)?;
+        self.counters.reserve_calls = self.counters.reserve_calls.saturating_add(1);
+        Ok(token)
+    }
+
+    fn slot_mut(&mut self, reservation: &TxReservation) -> Result<&mut [u8], UStatusCode> {
+        let slot = self.inner.slot_mut(reservation)?;
+        self.counters.slot_mut_calls = self.counters.slot_mut_calls.saturating_add(1);
+        Ok(slot)
+    }
+
+    fn commit(
+        &mut self,
+        reservation: TxReservation,
+        written: Option<u32>,
+    ) -> Result<(), LeaseError<TxReservation>> {
+        self.inner.commit(reservation, written)?;
+        self.counters.commit_calls = self.counters.commit_calls.saturating_add(1);
+        if let Some(len) = written {
+            self.counters.committed_payload_bytes = self
+                .counters
+                .committed_payload_bytes
+                .saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+        }
+        Ok(())
+    }
+
+    fn abort(&mut self, reservation: TxReservation) -> Result<(), LeaseError<TxReservation>> {
+        self.inner.abort(reservation)?;
+        self.counters.abort_calls = self.counters.abort_calls.saturating_add(1);
+        Ok(())
+    }
+}
+
+/// API-level call and byte counters recorded by [`CountingRx`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RxApiCounters {
+    /// Number of successful `Rx::prepare_rx` calls.
+    pub prepare_rx_calls: u32,
+    /// Number of successful `Rx::retire_rx` calls.
+    pub retire_rx_calls: u32,
+    /// Number of successful `Rx::drain_profile` calls.
+    pub drain_profile_calls: u32,
+    /// Number of `Rx::drain_mark` calls.
+    pub drain_mark_calls: u32,
+    /// Total `Rx::poll` calls attempted.
+    pub poll_calls: u32,
+    /// Number of `Rx::poll` calls that returned `Ok(Some(RxLease))`.
+    pub poll_hits: u32,
+    /// Number of successful `Rx::meta` calls.
+    pub meta_calls: u32,
+    /// Number of successful `Rx::metadata_bytes` calls.
+    pub metadata_bytes_calls: u32,
+    /// Number of successful `Rx::lease_evidence` calls.
+    pub lease_evidence_calls: u32,
+    /// Number of successful `Rx::payload` zero-copy borrow calls.
+    pub payload_borrow_calls: u32,
+    /// Number of successful `Rx::copy_payload_into` API-level copy-out calls.
+    pub copy_payload_into_calls: u32,
+    /// Total payload bytes copied out via `Rx::copy_payload_into`.
+    pub copied_payload_bytes: usize,
+    /// Number of successful `Rx::release` calls.
+    pub release_calls: u32,
+}
+
+/// Pass-through wrapper implementing [`up_core::Rx`] with `Cell`-backed counters
+/// covering both `&mut self` and `&self` trait methods cleanly.
+#[derive(Debug)]
+pub struct CountingRx<R> {
+    inner: R,
+    prepare_rx_calls: std::cell::Cell<u32>,
+    retire_rx_calls: std::cell::Cell<u32>,
+    drain_profile_calls: std::cell::Cell<u32>,
+    drain_mark_calls: std::cell::Cell<u32>,
+    poll_calls: std::cell::Cell<u32>,
+    poll_hits: std::cell::Cell<u32>,
+    meta_calls: std::cell::Cell<u32>,
+    metadata_bytes_calls: std::cell::Cell<u32>,
+    lease_evidence_calls: std::cell::Cell<u32>,
+    payload_borrow_calls: std::cell::Cell<u32>,
+    copy_payload_into_calls: std::cell::Cell<u32>,
+    copied_payload_bytes: std::cell::Cell<usize>,
+    release_calls: std::cell::Cell<u32>,
+}
+
+impl<R> CountingRx<R> {
+    /// Wraps `inner` with zeroed API counters covering all `Rx` trait methods.
+    #[must_use]
+    pub const fn new(inner: R) -> Self {
+        Self {
+            inner,
+            prepare_rx_calls: std::cell::Cell::new(0),
+            retire_rx_calls: std::cell::Cell::new(0),
+            drain_profile_calls: std::cell::Cell::new(0),
+            drain_mark_calls: std::cell::Cell::new(0),
+            poll_calls: std::cell::Cell::new(0),
+            poll_hits: std::cell::Cell::new(0),
+            meta_calls: std::cell::Cell::new(0),
+            metadata_bytes_calls: std::cell::Cell::new(0),
+            lease_evidence_calls: std::cell::Cell::new(0),
+            payload_borrow_calls: std::cell::Cell::new(0),
+            copy_payload_into_calls: std::cell::Cell::new(0),
+            copied_payload_bytes: std::cell::Cell::new(0),
+            release_calls: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Borrows the wrapped transport for setup/connection warmup or read-only
+    /// readiness checks (never for data-plane bypass).
+    #[must_use]
+    pub const fn inner(&self) -> &R {
+        &self.inner
+    }
+
+    /// Returns a snapshot of all observed API-level `Rx` counters.
+    #[must_use]
+    pub fn counters(&self) -> RxApiCounters {
+        RxApiCounters {
+            prepare_rx_calls: self.prepare_rx_calls.get(),
+            retire_rx_calls: self.retire_rx_calls.get(),
+            drain_profile_calls: self.drain_profile_calls.get(),
+            drain_mark_calls: self.drain_mark_calls.get(),
+            poll_calls: self.poll_calls.get(),
+            poll_hits: self.poll_hits.get(),
+            meta_calls: self.meta_calls.get(),
+            metadata_bytes_calls: self.metadata_bytes_calls.get(),
+            lease_evidence_calls: self.lease_evidence_calls.get(),
+            payload_borrow_calls: self.payload_borrow_calls.get(),
+            copy_payload_into_calls: self.copy_payload_into_calls.get(),
+            copied_payload_bytes: self.copied_payload_bytes.get(),
+            release_calls: self.release_calls.get(),
+        }
+    }
+}
+
+fn inc_u32(cell: &std::cell::Cell<u32>) {
+    cell.set(cell.get().saturating_add(1));
+}
+
+impl<R: Rx> Rx for CountingRx<R> {
+    fn prepare_rx(
+        &mut self,
+        spec: RouteSpec<'_>,
+        setup: RouteSetup,
+    ) -> Result<RouteHandle, UStatusCode> {
+        let handle = self.inner.prepare_rx(spec, setup)?;
+        inc_u32(&self.prepare_rx_calls);
+        Ok(handle)
+    }
+
+    fn retire_rx(&mut self, route: RouteHandle) -> Result<(), UStatusCode> {
+        self.inner.retire_rx(route)?;
+        inc_u32(&self.retire_rx_calls);
+        Ok(())
+    }
+
+    fn drain_profile(&self, route: RouteHandle) -> Result<DrainProfile, UStatusCode> {
+        let profile = self.inner.drain_profile(route)?;
+        inc_u32(&self.drain_profile_calls);
+        Ok(profile)
+    }
+
+    fn drain_mark(&self) -> DrainMark {
+        inc_u32(&self.drain_mark_calls);
+        self.inner.drain_mark()
+    }
+
+    fn poll(
+        &mut self,
+        route: RouteHandle,
+        mark: DrainMark,
+    ) -> Result<Option<RxLease>, UStatusCode> {
+        inc_u32(&self.poll_calls);
+        let maybe_lease = self.inner.poll(route, mark)?;
+        if maybe_lease.is_some() {
+            inc_u32(&self.poll_hits);
+        }
+        Ok(maybe_lease)
+    }
+
+    fn meta(&self, lease: &RxLease) -> Result<FrameMetaRef<'_>, UStatusCode> {
+        let meta = self.inner.meta(lease)?;
+        inc_u32(&self.meta_calls);
+        Ok(meta)
+    }
+
+    fn metadata_bytes(&self, lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+        let bytes = self.inner.metadata_bytes(lease)?;
+        inc_u32(&self.metadata_bytes_calls);
+        Ok(bytes)
+    }
+
+    fn lease_evidence(&self, lease: &RxLease) -> Result<LeaseEvidence, UStatusCode> {
+        let evidence = self.inner.lease_evidence(lease)?;
+        inc_u32(&self.lease_evidence_calls);
+        Ok(evidence)
+    }
+
+    fn payload(&self, lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+        let slice = self.inner.payload(lease)?;
+        inc_u32(&self.payload_borrow_calls);
+        Ok(slice)
+    }
+
+    fn copy_payload_into(
+        &self,
+        lease: &RxLease,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>, UStatusCode> {
+        let copied = self.inner.copy_payload_into(lease, dst)?;
+        inc_u32(&self.copy_payload_into_calls);
+        if let Some(len) = copied {
+            self.copied_payload_bytes
+                .set(self.copied_payload_bytes.get().saturating_add(len));
+        }
+        Ok(copied)
+    }
+
+    fn release(&mut self, lease: RxLease) -> Result<ReleaseOutcome, LeaseError<RxLease>> {
+        let outcome = self.inner.release(lease)?;
+        inc_u32(&self.release_calls);
+        Ok(outcome)
+    }
+}
+
+const fn normalize_refusal(code: UStatusCode) -> UStatusCode {
+    if code.is_ok() {
+        UStatusCode::UNAVAILABLE
+    } else {
+        code
+    }
+}
+
+/// Fault-injection wrapper implementing [`up_core::Tx`] whose data-plane
+/// `reserve` and `commit` calls refuse with `refusal` even while the wrapped
+/// transport's inherent methods remain callable.
+#[derive(Debug)]
+pub struct RefusingTx<T> {
+    inner: T,
+    refusal: UStatusCode,
+}
+
+impl<T> RefusingTx<T> {
+    /// Wraps `inner` so `Tx::reserve` and `Tx::commit` fail with `refusal`
+    /// (normalizing `OK` fail-closed to `UNAVAILABLE`).
+    #[must_use]
+    pub const fn new(inner: T, refusal: UStatusCode) -> Self {
+        Self {
+            inner,
+            refusal: normalize_refusal(refusal),
+        }
+    }
+
+    /// Borrows the wrapped transport to verify inherent methods still work.
+    #[must_use]
+    pub const fn inner(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T: Tx> Tx for RefusingTx<T> {
+    fn prepare_tx(
+        &mut self,
+        spec: RouteSpec<'_>,
+        setup: RouteSetup,
+    ) -> Result<RouteHandle, UStatusCode> {
+        self.inner.prepare_tx(spec, setup)
+    }
+
+    fn retire_tx(&mut self, route: RouteHandle) -> Result<(), UStatusCode> {
+        self.inner.retire_tx(route)
+    }
+
+    fn reserve(
+        &mut self,
+        _route: RouteHandle,
+        _meta: &FrameMetaRef<'_>,
+        _encoded_meta: Option<&[u8]>,
+    ) -> Result<TxReservation, UStatusCode> {
+        Err(self.refusal)
+    }
+
+    fn slot_mut(&mut self, _reservation: &TxReservation) -> Result<&mut [u8], UStatusCode> {
+        Err(self.refusal)
+    }
+
+    fn commit(
+        &mut self,
+        reservation: TxReservation,
+        _written: Option<u32>,
+    ) -> Result<(), LeaseError<TxReservation>> {
+        Err(LeaseError::returned(self.refusal, reservation))
+    }
+
+    fn abort(&mut self, reservation: TxReservation) -> Result<(), LeaseError<TxReservation>> {
+        self.inner.abort(reservation)
+    }
+}
+
+/// Fault-injection wrapper implementing [`up_core::Rx`] whose `poll` call
+/// refuses with `refusal` even while the wrapped transport's inherent methods
+/// (such as `update_connections` and `has_samples`) remain callable.
+#[derive(Debug)]
+pub struct RefusingRx<R> {
+    inner: R,
+    refusal: UStatusCode,
+}
+
+impl<R> RefusingRx<R> {
+    /// Wraps `inner` so `Rx::poll` fails with `refusal` (normalizing `OK`
+    /// fail-closed to `UNAVAILABLE`).
+    #[must_use]
+    pub const fn new(inner: R, refusal: UStatusCode) -> Self {
+        Self {
+            inner,
+            refusal: normalize_refusal(refusal),
+        }
+    }
+
+    /// Borrows the wrapped transport to verify inherent methods still work.
+    #[must_use]
+    pub const fn inner(&self) -> &R {
+        &self.inner
+    }
+}
+
+impl<R: Rx> Rx for RefusingRx<R> {
+    fn prepare_rx(
+        &mut self,
+        spec: RouteSpec<'_>,
+        setup: RouteSetup,
+    ) -> Result<RouteHandle, UStatusCode> {
+        self.inner.prepare_rx(spec, setup)
+    }
+
+    fn retire_rx(&mut self, route: RouteHandle) -> Result<(), UStatusCode> {
+        self.inner.retire_rx(route)
+    }
+
+    fn drain_profile(&self, route: RouteHandle) -> Result<DrainProfile, UStatusCode> {
+        self.inner.drain_profile(route)
+    }
+
+    fn drain_mark(&self) -> DrainMark {
+        self.inner.drain_mark()
+    }
+
+    fn poll(
+        &mut self,
+        _route: RouteHandle,
+        _mark: DrainMark,
+    ) -> Result<Option<RxLease>, UStatusCode> {
+        Err(self.refusal)
+    }
+
+    fn meta(&self, _lease: &RxLease) -> Result<FrameMetaRef<'_>, UStatusCode> {
+        Err(self.refusal)
+    }
+
+    fn metadata_bytes(&self, _lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+        Err(self.refusal)
+    }
+
+    fn lease_evidence(&self, _lease: &RxLease) -> Result<LeaseEvidence, UStatusCode> {
+        Err(self.refusal)
+    }
+
+    fn payload(&self, _lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+        Err(self.refusal)
+    }
+
+    fn copy_payload_into(
+        &self,
+        _lease: &RxLease,
+        _dst: &mut [u8],
+    ) -> Result<Option<usize>, UStatusCode> {
+        Err(self.refusal)
+    }
+
+    fn release(&mut self, lease: RxLease) -> Result<ReleaseOutcome, LeaseError<RxLease>> {
+        self.inner.release(lease)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use up_core::frame::{AdmissionPath, RouteDirection, TransportOrigin};
+    use up_core::loopback::Loopback;
+    use up_core::{
+        AuthorityName, EncodingId, EntityId, TopicAddress, UMessage, UUID, UUri, WireFormatId,
+    };
+
+    fn test_topic() -> UUri {
+        UUri::new(
+            AuthorityName::from_utf8_bytes(b"veh.tck").expect("auth"),
+            EntityId::from_parts(0x10AB, 1),
+            1,
+            0x8001,
+        )
+        .expect("topic")
+    }
+
+    #[test]
+    fn counting_wrappers_track_api_passes_and_refusing_wrappers_fail_closed() {
+        let topic = test_topic();
+        let format = WireFormatId(2);
+        let setup = RouteSetup::new(
+            AdmissionPath::DirectTrustedSealed,
+            RouteDirection::Bidirectional,
+            1,
+            64,
+        )
+        .expect("setup");
+        let id = UUID::from_words(0x0190_e4c3_1a2b_7000, 0x8000_0000_0000_0001);
+        let msg = UMessage::publish(id, TopicAddress::new(&topic).expect("topic addr"))
+            .expect("publish msg")
+            .with_payload(EncodingId(2), b"hello-trait");
+
+        // 1. CountingTx + CountingRx over Loopback record exact API-level pass counts.
+        let mut tx = CountingTx::new(Loopback::<2, 64, 0, 0>::new(TransportOrigin(10)));
+        let route = tx
+            .prepare_tx(RouteSpec::new(&topic, None, format), setup)
+            .expect("prepare_tx");
+        tx.send(route, &msg, format).expect("Tx::send");
+        let tx_counts = tx.counters();
+        assert_eq!(tx_counts.prepare_tx_calls, 1);
+        assert_eq!(tx_counts.reserve_calls, 1);
+        assert_eq!(tx_counts.slot_mut_calls, 1);
+        assert_eq!(tx_counts.commit_calls, 1);
+        assert_eq!(tx_counts.committed_payload_bytes, b"hello-trait".len());
+
+        let mut rx = CountingRx::new(tx.inner);
+        let mark = rx.drain_mark();
+        let lease = rx.poll(route, mark).expect("poll").expect("lease");
+        let ev = rx.lease_evidence(&lease).expect("lease_evidence");
+        let bytes = rx.payload(&lease).expect("payload").expect("some payload");
+        let ptr_obs = PointerIdentityObservation {
+            borrowed_ptr_addr: bytes.as_ptr().addr(),
+            evidence_payload_base: ev.payload_base,
+            observed_len: bytes.len(),
+            evidence_initialized_len: ev.initialized_len,
+        };
+        assert!(ptr_obs.matches_held_loan());
+        assert_eq!(bytes, b"hello-trait");
+        let _ = rx.release(lease).expect("release");
+        let rx_counts = rx.counters();
+        assert_eq!(rx_counts.poll_hits, 1);
+        assert_eq!(rx_counts.payload_borrow_calls, 1);
+        assert_eq!(rx_counts.copy_payload_into_calls, 0);
+        assert_eq!(rx_counts.release_calls, 1);
+
+        // 2. Planted pointer-identity mismatch fails `matches_held_loan()`.
+        let mut broken_ptr = ptr_obs;
+        broken_ptr.borrowed_ptr_addr = broken_ptr.borrowed_ptr_addr.wrapping_add(8);
+        assert!(!broken_ptr.matches_held_loan());
+
+        // 3. RefusingTx and RefusingRx refuse trait data-plane calls fail-closed.
+        let mut refusing_tx = RefusingTx::new(
+            Loopback::<2, 64, 0, 0>::new(TransportOrigin(11)),
+            UStatusCode::UNAVAILABLE,
+        );
+        let r_tx = refusing_tx
+            .prepare_tx(RouteSpec::new(&topic, None, format), setup)
+            .expect("prepare_tx");
+        assert!(refusing_tx.send(r_tx, &msg, format).is_err());
+
+        let mut refusing_rx = RefusingRx::new(
+            Loopback::<2, 64, 0, 0>::new(TransportOrigin(12)),
+            UStatusCode::UNAVAILABLE,
+        );
+        let r_rx = refusing_rx
+            .prepare_rx(RouteSpec::new(&topic, None, format), setup)
+            .expect("prepare_rx");
+        let m = refusing_rx.drain_mark();
+        assert_eq!(refusing_rx.poll(r_rx, m), Err(UStatusCode::UNAVAILABLE));
+    }
+}

@@ -1,22 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Safety-domain endpoint role executors (`safety-sender`, `safety-receiver`)
-//! supporting plain Protobuf, E2E Profile 1 protected frames, 1-bit corruption
-//! fault injection, and 1-slot SHM codec-abort scrub verification.
+//! wired strictly through generic `up_core::Tx` and `up_core::Rx` traits,
+//! instrumented with `CountingSystemAlloc`, pass-through `CountingTx` /
+//! `CountingRx` API counters, `Held` pointer-identity checks, 1-slot SHM
+//! codec-abort scrub verification, and `TraitPathRefusal` fault injection.
 
 use std::path::Path;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use up_core::{EncodingId, UMessageType, UStatusCode, UUID};
-use up_transport_iceoryx2::{Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber};
+use up_core::frame::TransportOrigin;
+use up_core::{EncodingId, FrameMeta, Rx, Tx, UMessageType, UStatusCode, UUID};
+use up_wire_protobuf_core::PROTOBUF_WIRE_FORMAT_ID;
 
+use crate::instrumentation::{
+    CountingRx, CountingTx, PointerIdentityObservation, RefusingRx, RxApiCounters, TxApiCounters,
+    measure_cold_alloc_window, verify_counting_allocator_installed,
+};
 use crate::process_harness::{encode_hex, wait_for_ready_file, write_ready_file_atomic};
 use crate::roles::emit_worker_report;
 use crate::transports::iceoryx2::{
-    default_shm_config, drain_unexpected_samples, publish_loaned_frame,
-    read_aborted_slot_after_canary_drop, receive_calibration_publisher_id, receive_shm_frame,
-    single_slot_shm_config,
+    AbortSlotRequest, abort_canary_payload_len, default_shm_config, drain_unexpected_over_rx,
+    open_m03_publisher, open_m03_subscriber, prepare_publish_rx_route, prepare_publish_tx_route,
+    publish_over_tx_hot, read_aborted_slot_over_tx, receive_over_rx_hot, single_slot_shm_config,
 };
 use crate::wires::e2e::{
     ProtectedAdmissionError, ProtectedRouteConfig, SealStatusRequest,
@@ -33,19 +41,16 @@ use crate::wires::protobuf::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SenderMode {
-    /// Unprotected plain Protobuf frame exchange.
+    /// Unprotected plain Protobuf frame exchange over `up_core::Tx`.
     Plain { uuid_msb: u64, uuid_lsb: u64 },
-    /// E2E Profile 1 protected Protobuf frame exchange, with optional 1-bit flip.
+    /// E2E Profile 1 protected Protobuf frame exchange over `up_core::Tx`, with optional 1-bit flip.
     E2e {
         uuid_msb: u64,
         uuid_lsb: u64,
         inject_bitflip: bool,
     },
-    /// Single-slot SHM codec-abort scrub calibration and drop verification.
-    Abort {
-        wait_cal_done: String,
-        abort_done_file: String,
-    },
+    /// Single-slot SHM codec-abort scrub verification over `up_core::Tx::abort`.
+    Abort { abort_done_file: String },
 }
 
 /// Typed invocation spec for `--internal-scenario-worker safety-sender`.
@@ -54,12 +59,20 @@ pub enum SenderMode {
 pub struct SafetySenderSpec {
     /// Mode-specific sender parameters.
     pub mode: SenderMode,
+    /// Distinct non-zero `TransportOrigin` for the sender port.
+    pub origin: u32,
     /// Isolated `iceoryx2` SHM root directory path.
     pub root: String,
     /// Target SHM service name.
     pub service: String,
-    /// Ready file waited on before publishing.
+    /// Receiver ready file waited on before opening publisher and warming connections.
     pub wait_ready: String,
+    /// Sender ready file written after publisher connection warmup.
+    pub sender_ready_file: String,
+    /// Connected file waited on before entering the steady-state hot window.
+    pub wait_connected: String,
+    /// Sent marker file written after committing the frame in the hot window.
+    pub sent_file: String,
     /// Done file waited on before releasing the publisher.
     pub wait_done: String,
     /// Per-run 64-bit nonce.
@@ -82,8 +95,10 @@ pub struct SafetySenderSpec {
 pub struct SafetySenderReport {
     /// Child OS process ID.
     pub pid: u32,
-    /// Subscribers notified by SHM send (`plain`/`e2e`).
-    pub delivered: usize,
+    /// Configured `TransportOrigin` raw value.
+    pub origin: u32,
+    /// Frames committed via `up_core::Tx` (`1` on success).
+    pub committed: u32,
     /// Wire encoding ID sent.
     pub encoding: u16,
     /// Derived E2E `DataId` when in `e2e` mode.
@@ -92,6 +107,12 @@ pub struct SafetySenderReport {
     pub meta_hex: String,
     /// Hex-encoded SHM payload bytes sent.
     pub egress_hex: String,
+    /// API-level `up_core::Tx` wrapper counters.
+    pub tx_counters: TxApiCounters,
+    /// Rust `GlobalAlloc` calls measured inside the connected `Tx` hot window.
+    pub hot_alloc_calls: usize,
+    /// Rust `GlobalAlloc` calls measured during cold connection warmup.
+    pub cold_alloc_calls: usize,
     /// Sender counter before codec abort (`abort` mode).
     pub counter_before: Option<u64>,
     /// Sender counter after codec abort (`abort` mode).
@@ -104,14 +125,14 @@ pub struct SafetySenderReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReceiverMode {
-    /// Unprotected plain Protobuf frame reception.
+    /// Unprotected plain Protobuf frame reception over `up_core::Rx`.
     Plain {
         uuid_msb: u64,
         uuid_lsb: u64,
         declared: TopicFields,
         expected_encoding: u16,
     },
-    /// E2E Profile 1 protected frame admission bound to an independent route.
+    /// E2E Profile 1 protected frame admission bound to an independent route over `up_core::Rx`.
     E2e {
         nonce: u64,
         uuid_msb: u64,
@@ -121,11 +142,15 @@ pub enum ReceiverMode {
         declared_data_id: Option<u32>,
         expect_bitflip: bool,
     },
-    /// Single-slot SHM codec-abort calibration and zero-delivery check.
+    /// Single-slot SHM codec-abort zero-delivery verification over `up_core::Rx`.
     Abort {
-        cal_done_file: String,
+        declared: TopicFields,
         abort_done_file: String,
     },
+    /// `TraitPathRefusal` break-test: wraps the live `Iceoryx2ShmSubscriber` in
+    /// `RefusingRx` after confirming inherent readiness (`update_connections`
+    /// and `has_samples == true`), then invokes the generic `Rx` receive path.
+    TraitRefusal { declared: TopicFields },
 }
 
 /// Typed invocation spec for `--internal-scenario-worker safety-receiver`.
@@ -134,12 +159,20 @@ pub enum ReceiverMode {
 pub struct SafetyReceiverSpec {
     /// Mode-specific receiver parameters.
     pub mode: ReceiverMode,
+    /// Distinct non-zero `TransportOrigin` for the receiver port.
+    pub origin: u32,
     /// Isolated `iceoryx2` SHM root directory path.
     pub root: String,
     /// Target SHM service name.
     pub service: String,
     /// Ready file published once the SHM subscriber is open.
     pub ready_file: String,
+    /// Sender ready file waited on before calling subscriber `update_connections`.
+    pub wait_sender_ready: String,
+    /// Connected file published after subscriber connection warmup completes.
+    pub connected_file: String,
+    /// Sent marker file waited on before entering the connected `Rx` hot window.
+    pub wait_sent: String,
     /// Done file published on completion or error.
     pub done_file: String,
     /// Worker timeout in milliseconds.
@@ -152,9 +185,11 @@ pub struct SafetyReceiverSpec {
 pub struct SafetyReceiverReport {
     /// Child OS process ID.
     pub pid: u32,
+    /// Configured `TransportOrigin` raw value.
+    pub origin: u32,
     /// Accepted delivery count (`1` on success, `0` on refusal).
     pub delivered: u32,
-    /// Refusal tag (`"none"`, `"invalid_e2e_integrity"`, etc.).
+    /// Refusal tag (`"none"`, `"invalid_e2e_integrity"`, `"trait_path_refused"`, etc.).
     pub refusal: String,
     /// Admitted encoding ID, if accepted.
     pub encoding: Option<u16>,
@@ -166,10 +201,22 @@ pub struct SafetyReceiverReport {
     pub ingress_hex: String,
     /// Hex-encoded inner Protobuf payload bytes observed.
     pub inner_hex: String,
+    /// API-level `up_core::Rx` wrapper counters.
+    pub rx_counters: RxApiCounters,
+    /// Rust `GlobalAlloc` calls measured inside the connected `Rx` hot window.
+    pub hot_alloc_calls: usize,
+    /// Rust `GlobalAlloc` calls measured during cold connection warmup.
+    pub cold_alloc_calls: usize,
+    /// Observed `Held` pointer identity (`Rx::payload` vs `Rx::lease_evidence`).
+    pub held_pointer_identity: Option<PointerIdentityObservation>,
     /// Unexpected post-abort delivery count (`abort` mode).
     pub unexpected_deliveries: u32,
     /// Unexpected post-abort egress bytes (`abort` mode).
     pub unexpected_egress_bytes: usize,
+    /// Count of successful inherent readiness checks (`trait_refusal` mode).
+    pub inherent_ready_probes: u32,
+    /// Raw non-OK `UStatusCode` returned by the refusing trait call (`trait_refusal` mode).
+    pub refused_status_code: i32,
 }
 
 struct DoneFileGuard<'a> {
@@ -202,8 +249,12 @@ impl Drop for DoneFileGuard<'_> {
 }
 
 pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
+    verify_counting_allocator_installed()?;
     let spec: SafetySenderSpec =
         serde_json::from_str(spec_json).map_err(|err| format!("invalid sender spec: {err}"))?;
+    if spec.origin == 0 {
+        return Err("safety-sender requires non-zero TransportOrigin".to_owned());
+    }
     let timeout = Duration::from_millis(spec.timeout_ms);
     let _ = wait_for_ready_file(Path::new(&spec.wait_ready), timeout)?;
     let pid = std::process::id();
@@ -220,7 +271,22 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
             )?;
             let meta = encode_attributes_wire(&attrs)?;
             let payload = encode_plain_status_wire(&spec.status_prefix, spec.nonce)?;
-            publish_and_report_sender(&spec, pid, &meta, &payload, None, timeout)
+            let frame_meta = FrameMeta::<0, 0>::describe(
+                &attrs.as_attributes_ref(),
+                Some(&payload),
+                PROTOBUF_WIRE_FORMAT_ID,
+            )
+            .map_err(|code| format!("FrameMeta::describe(plain) failed: {code:?}"))?;
+            publish_and_report_sender(
+                &spec,
+                pid,
+                &topic,
+                &frame_meta,
+                &meta,
+                &payload,
+                None,
+                timeout,
+            )
         }
         SenderMode::E2e {
             uuid_msb,
@@ -245,97 +311,155 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                     .ok_or("bitflip offset out of bounds")?;
                 *target ^= 0x01;
             }
+            let attrs = build_publish_attributes(
+                UUID::from_words(uuid_msb, uuid_lsb),
+                &topic,
+                encoding,
+                spec.ttl_ms,
+            )?;
+            let frame_meta = FrameMeta::<0, 0>::describe(
+                &attrs.as_attributes_ref(),
+                Some(&sealed.framed_payload),
+                PROTOBUF_WIRE_FORMAT_ID,
+            )
+            .map_err(|code| format!("FrameMeta::describe(e2e) failed: {code:?}"))?;
             publish_and_report_sender(
                 &spec,
                 pid,
+                &topic,
+                &frame_meta,
                 &sealed.meta_bytes,
                 &sealed.framed_payload,
                 Some(sealed.data_id.raw),
                 timeout,
             )
         }
-        SenderMode::Abort {
-            wait_cal_done,
-            abort_done_file,
-        } => {
+        SenderMode::Abort { abort_done_file } => {
             let cfg = single_slot_shm_config(&spec.service, &spec.root);
-            let mut publisher = Iceoryx2ShmPublisher::open_or_create(&cfg)
-                .map_err(|err| format!("safety-sender-abort open: {err}"))?;
-            publisher
-                .update_connections()
-                .map_err(|err| format!("safety-sender-abort update_connections: {err}"))?;
-            let cal_attrs = build_publish_attributes(
+            let mut tx = CountingTx::new(open_m03_publisher::<1>(
+                &cfg,
+                TransportOrigin(spec.origin),
+                "safety-sender-abort",
+            )?);
+            let route = prepare_publish_tx_route(&mut tx, &topic, "safety-sender-abort")?;
+            let (warm_res, cold_alloc) =
+                measure_cold_alloc_window(|| tx.inner().update_connections());
+            warm_res.map_err(|err| format!("safety-sender-abort update_connections: {err}"))?;
+            write_ready_file_atomic(Path::new(&spec.sender_ready_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_file(Path::new(&spec.wait_connected), timeout)?;
+
+            let abort_attrs = build_publish_attributes(
                 fresh_uuid_v7(spec.nonce ^ 0xCAFE),
                 &topic,
                 encoding,
                 spec.ttl_ms,
             )?;
-            let cal = publisher
-                .publish(
-                    &encode_attributes_wire(&cal_attrs)?,
-                    &encode_plain_status_wire(&spec.status_prefix, spec.nonce)?,
-                )
-                .map_err(|err| format!("safety-sender-abort calibration publish: {err}"))?;
-            if cal.delivered_subscribers != 1 {
-                return Err("safety-sender-abort calibration did not deliver to 1 sub".to_owned());
-            }
-            let pub_id: u128 = wait_for_ready_file(Path::new(&wait_cal_done), timeout)?
-                .lines()
-                .find_map(|l| l.strip_prefix("pub_id="))
-                .ok_or("cal.done missing pub_id=")?
-                .trim()
-                .parse()
-                .map_err(|err| format!("invalid pub_id: {err}"))?;
-            let scrub = read_aborted_slot_after_canary_drop(
-                &mut publisher,
-                pub_id,
-                spec.nonce,
-                timeout,
-                || trigger_undersized_attributes_codec_error(&cal_attrs),
+            let encoded_meta = encode_attributes_wire(&abort_attrs)?;
+            let frame_meta = FrameMeta::<0, 0>::for_len(
+                &abort_attrs.as_attributes_ref(),
+                Some(abort_canary_payload_len()),
+                PROTOBUF_WIRE_FORMAT_ID,
+            )
+            .map_err(|code| format!("FrameMeta::for_len(abort) failed: {code:?}"))?;
+            let frame_meta_ref = frame_meta.as_frame_ref();
+
+            let scrub = read_aborted_slot_over_tx(
+                &mut tx,
+                &AbortSlotRequest {
+                    route,
+                    meta_ref: &frame_meta_ref,
+                    encoded_meta: &encoded_meta,
+                    nonce: spec.nonce,
+                    timeout,
+                },
+                |port| port.inner().next_frame_seq(),
+                || trigger_undersized_attributes_codec_error(&abort_attrs),
             )?;
+            tx.retire_tx(route)
+                .map_err(|code| format!("safety-sender-abort Tx::retire_tx failed: {code:?}"))?;
+
             write_ready_file_atomic(Path::new(&abort_done_file), &format!("pid={pid}\n"))?;
             let _ = wait_for_ready_file(Path::new(&spec.wait_done), timeout)?;
             emit_worker_report(&SafetySenderReport {
                 pid,
+                origin: tx.inner().origin().0,
                 encoding: spec.encoding_id,
+                tx_counters: tx.counters(),
+                cold_alloc_calls: cold_alloc.alloc_calls,
                 counter_before: Some(scrub.sender_counter_before),
                 counter_after: Some(scrub.sender_counter_after),
                 readback_hex: Some(encode_hex(&scrub.slot_bytes_readback)),
                 ..Default::default()
             })?;
-            drop(publisher);
+            drop(tx);
             Ok(())
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish_and_report_sender(
     spec: &SafetySenderSpec,
     pid: u32,
+    topic: &up_core::UUri,
+    frame_meta: &FrameMeta<0, 0>,
     meta: &[u8],
     payload: &[u8],
     data_id: Option<u32>,
     timeout: Duration,
 ) -> Result<(), String> {
     let cfg = default_shm_config(&spec.service, &spec.root);
-    let (publisher, delivered, _) = publish_loaned_frame(&cfg, meta, payload, "safety-sender")?;
+    let mut tx = CountingTx::new(open_m03_publisher::<4>(
+        &cfg,
+        TransportOrigin(spec.origin),
+        "safety-sender",
+    )?);
+    let route = prepare_publish_tx_route(&mut tx, topic, "safety-sender")?;
+    let (warm_res, cold_alloc) = measure_cold_alloc_window(|| tx.inner().update_connections());
+    warm_res.map_err(|err| format!("safety-sender update_connections: {err}"))?;
+
+    write_ready_file_atomic(Path::new(&spec.sender_ready_file), &format!("pid={pid}\n"))?;
+    let _ = wait_for_ready_file(Path::new(&spec.wait_connected), timeout)?;
+
+    let frame_meta_ref = frame_meta.as_frame_ref();
+    let hot_alloc = publish_over_tx_hot(
+        &mut tx,
+        route,
+        &frame_meta_ref,
+        Some(meta),
+        payload,
+        "safety-sender",
+    )?;
+    write_ready_file_atomic(Path::new(&spec.sent_file), &format!("pid={pid}\n"))?;
+
+    let _ = wait_for_ready_file(Path::new(&spec.wait_done), timeout)?;
+    tx.retire_tx(route)
+        .map_err(|code| format!("safety-sender Tx::retire_tx failed: {code:?}"))?;
+
     emit_worker_report(&SafetySenderReport {
         pid,
-        delivered,
+        origin: tx.inner().origin().0,
+        committed: 1,
         encoding: spec.encoding_id,
         data_id,
         meta_hex: encode_hex(meta),
         egress_hex: encode_hex(payload),
+        tx_counters: tx.counters(),
+        hot_alloc_calls: hot_alloc.alloc_calls,
+        cold_alloc_calls: cold_alloc.alloc_calls,
         ..Default::default()
     })?;
-    let _ = wait_for_ready_file(Path::new(&spec.wait_done), timeout)?;
-    drop(publisher);
+    drop(tx);
     Ok(())
 }
 
 pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
+    verify_counting_allocator_installed()?;
     let spec: SafetyReceiverSpec =
         serde_json::from_str(spec_json).map_err(|err| format!("invalid receiver spec: {err}"))?;
+    if spec.origin == 0 {
+        return Err("safety-receiver requires non-zero TransportOrigin".to_owned());
+    }
     let timeout = Duration::from_millis(spec.timeout_ms);
     let pid = std::process::id();
     let done_guard = DoneFileGuard::new(Path::new(&spec.done_file), pid);
@@ -349,15 +473,30 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
         } => {
             let expected_topic = declared.to_uri()?;
             let expected_enc = EncodingId(expected_encoding);
-            let sub = Iceoryx2ShmSubscriber::open_or_create(&default_shm_config(
-                &spec.service,
-                &spec.root,
-            ))
-            .map_err(|err| format!("safety-receiver-plain open: {err}"))?;
+            let mut rx = CountingRx::new(open_m03_subscriber::<4>(
+                &default_shm_config(&spec.service, &spec.root),
+                TransportOrigin(spec.origin),
+                "safety-receiver-plain",
+            )?);
+            let route =
+                prepare_publish_rx_route(&mut rx, &expected_topic, "safety-receiver-plain")?;
             write_ready_file_atomic(Path::new(&spec.ready_file), &format!("pid={pid}\n"))?;
 
-            let frame = receive_shm_frame(&sub, timeout, "safety-receiver-plain")?;
-            let decoded = decode_attributes_wire(&frame.metadata, "safety-receiver-plain")?;
+            let _ = wait_for_ready_file(Path::new(&spec.wait_sender_ready), timeout)?;
+            let (warm_res, cold_alloc) =
+                measure_cold_alloc_window(|| rx.inner().update_connections());
+            warm_res.map_err(|err| format!("safety-receiver-plain update_connections: {err}"))?;
+            write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_file(Path::new(&spec.wait_sent), timeout)?;
+
+            let (frame, hot_alloc) = receive_over_rx_hot(&mut rx, route)
+                .map_err(|(step, code)| format!("safety-receiver-plain {step} failed: {code:?}"))?;
+            rx.retire_rx(route)
+                .map_err(|code| format!("safety-receiver-plain Rx::retire_rx failed: {code:?}"))?;
+
+            let meta_slice = &frame.metadata[..frame.metadata_len];
+            let payload_slice = &frame.payload[..frame.payload_len];
+            let decoded = decode_attributes_wire(meta_slice, "safety-receiver-plain")?;
             let attrs = decoded.as_attributes_ref();
             attrs
                 .validate(true)
@@ -369,17 +508,22 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
             {
                 return Err("safety-receiver-plain decoded UAttributes mismatch".to_owned());
             }
-            decode_and_verify_plain_status(&frame.payload, "safety-receiver-plain")?;
+            decode_and_verify_plain_status(payload_slice, "safety-receiver-plain")?;
 
-            let payload_hex = encode_hex(&frame.payload);
+            let payload_hex = encode_hex(payload_slice);
             emit_worker_report(&SafetyReceiverReport {
                 pid,
+                origin: rx.inner().origin().0,
                 delivered: 1,
                 refusal: "none".to_owned(),
                 encoding: Some(expected_encoding),
-                meta_hex: encode_hex(&frame.metadata),
+                meta_hex: encode_hex(meta_slice),
                 ingress_hex: payload_hex.clone(),
                 inner_hex: payload_hex,
+                rx_counters: rx.counters(),
+                hot_alloc_calls: hot_alloc.alloc_calls,
+                cold_alloc_calls: cold_alloc.alloc_calls,
+                held_pointer_identity: Some(frame.pointer_identity),
                 ..Default::default()
             })?;
             done_guard.finish()
@@ -393,36 +537,52 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
             declared_data_id,
             expect_bitflip,
         } => {
-            // Bind route identity strictly from independently configured setup
-            // parameters before opening or receiving any untrusted SHM sample.
-            let route = ProtectedRouteConfig::for_publish_topic(
+            let route_cfg = ProtectedRouteConfig::for_publish_topic(
                 declared.to_uri()?,
                 EncodingId(expected_encoding),
             )?;
             if let Some(expected_id) = declared_data_id
-                && route.declared_data_id.raw != expected_id
+                && route_cfg.declared_data_id.raw != expected_id
             {
                 return Err(format!(
                     "configured declared_data_id 0x{expected_id:08x} disagrees with derived 0x{:08x}",
-                    route.declared_data_id.raw
+                    route_cfg.declared_data_id.raw
                 ));
             }
-            let sub = Iceoryx2ShmSubscriber::open_or_create(&default_shm_config(
-                &spec.service,
-                &spec.root,
-            ))
-            .map_err(|err| format!("safety-receiver-e2e open: {err}"))?;
+            let mut rx = CountingRx::new(open_m03_subscriber::<4>(
+                &default_shm_config(&spec.service, &spec.root),
+                TransportOrigin(spec.origin),
+                "safety-receiver-e2e",
+            )?);
+            let route = prepare_publish_rx_route(
+                &mut rx,
+                &route_cfg.declared_source,
+                "safety-receiver-e2e",
+            )?;
             write_ready_file_atomic(Path::new(&spec.ready_file), &format!("pid={pid}\n"))?;
 
-            let frame = receive_shm_frame(&sub, timeout, "safety-receiver-e2e")?;
-            let meta_hex = encode_hex(&frame.metadata);
-            let ingress_hex = encode_hex(&frame.payload);
+            let _ = wait_for_ready_file(Path::new(&spec.wait_sender_ready), timeout)?;
+            let (warm_res, cold_alloc) =
+                measure_cold_alloc_window(|| rx.inner().update_connections());
+            warm_res.map_err(|err| format!("safety-receiver-e2e update_connections: {err}"))?;
+            write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_file(Path::new(&spec.wait_sent), timeout)?;
+
+            let (frame, hot_alloc) = receive_over_rx_hot(&mut rx, route)
+                .map_err(|(step, code)| format!("safety-receiver-e2e {step} failed: {code:?}"))?;
+            rx.retire_rx(route)
+                .map_err(|code| format!("safety-receiver-e2e Rx::retire_rx failed: {code:?}"))?;
+
+            let meta_slice = &frame.metadata[..frame.metadata_len];
+            let payload_slice = &frame.payload[..frame.payload_len];
+            let meta_hex = encode_hex(meta_slice);
+            let ingress_hex = encode_hex(payload_slice);
             let admission = admit_protected_publish_frame(
-                &route,
+                &route_cfg,
                 UUID::from_words(uuid_msb, uuid_lsb),
                 e2e_stamp_for_nonce(nonce)?,
-                &frame.metadata,
-                &frame.payload,
+                meta_slice,
+                payload_slice,
             );
             if expect_bitflip {
                 let (delivered, refusal) = match admission {
@@ -439,10 +599,15 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 };
                 emit_worker_report(&SafetyReceiverReport {
                     pid,
+                    origin: rx.inner().origin().0,
                     delivered,
                     refusal,
                     meta_hex,
                     ingress_hex,
+                    rx_counters: rx.counters(),
+                    hot_alloc_calls: hot_alloc.alloc_calls,
+                    cold_alloc_calls: cold_alloc.alloc_calls,
+                    held_pointer_identity: Some(frame.pointer_identity),
                     ..Default::default()
                 })?;
                 return done_guard.finish();
@@ -453,6 +618,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
             })?;
             emit_worker_report(&SafetyReceiverReport {
                 pid,
+                origin: rx.inner().origin().0,
                 delivered: 1,
                 refusal: "none".to_owned(),
                 encoding: Some(admitted.encoding.0),
@@ -460,30 +626,114 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 meta_hex,
                 ingress_hex,
                 inner_hex: encode_hex(&admitted.inner_bytes),
+                rx_counters: rx.counters(),
+                hot_alloc_calls: hot_alloc.alloc_calls,
+                cold_alloc_calls: cold_alloc.alloc_calls,
+                held_pointer_identity: Some(frame.pointer_identity),
                 ..Default::default()
             })?;
             done_guard.finish()
         }
         ReceiverMode::Abort {
-            cal_done_file,
+            declared,
             abort_done_file,
         } => {
-            let sub = Iceoryx2ShmSubscriber::open_or_create(&single_slot_shm_config(
-                &spec.service,
-                &spec.root,
-            ))
-            .map_err(|err| format!("safety-receiver-abort open: {err}"))?;
+            let expected_topic = declared.to_uri()?;
+            let mut rx = CountingRx::new(open_m03_subscriber::<1>(
+                &single_slot_shm_config(&spec.service, &spec.root),
+                TransportOrigin(spec.origin),
+                "safety-receiver-abort",
+            )?);
+            let route =
+                prepare_publish_rx_route(&mut rx, &expected_topic, "safety-receiver-abort")?;
             write_ready_file_atomic(Path::new(&spec.ready_file), &format!("pid={pid}\n"))?;
-            let pub_id = receive_calibration_publisher_id(&sub, timeout, "safety-receiver-abort")?;
-            write_ready_file_atomic(Path::new(&cal_done_file), &format!("pub_id={pub_id}\n"))?;
+
+            let _ = wait_for_ready_file(Path::new(&spec.wait_sender_ready), timeout)?;
+            let (warm_res, cold_alloc) =
+                measure_cold_alloc_window(|| rx.inner().update_connections());
+            warm_res.map_err(|err| format!("safety-receiver-abort update_connections: {err}"))?;
+            write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
+
             let _ = wait_for_ready_file(Path::new(&abort_done_file), timeout)?;
             let (unexpected_deliveries, unexpected_egress_bytes) =
-                drain_unexpected_samples(&sub, "safety-receiver-abort")?;
+                drain_unexpected_over_rx(&mut rx, route, "safety-receiver-abort")?;
+            rx.retire_rx(route)
+                .map_err(|code| format!("safety-receiver-abort Rx::retire_rx failed: {code:?}"))?;
             emit_worker_report(&SafetyReceiverReport {
                 pid,
+                origin: rx.inner().origin().0,
                 refusal: "none".to_owned(),
+                rx_counters: rx.counters(),
+                cold_alloc_calls: cold_alloc.alloc_calls,
                 unexpected_deliveries,
                 unexpected_egress_bytes,
+                ..Default::default()
+            })?;
+            done_guard.finish()
+        }
+        ReceiverMode::TraitRefusal { declared } => {
+            let expected_topic = declared.to_uri()?;
+            let subscriber = open_m03_subscriber::<4>(
+                &default_shm_config(&spec.service, &spec.root),
+                TransportOrigin(spec.origin),
+                "safety-receiver-trait-refusal",
+            )?;
+            let mut refusing_rx = RefusingRx::new(subscriber, UStatusCode::UNAVAILABLE);
+            let route = prepare_publish_rx_route(
+                &mut refusing_rx,
+                &expected_topic,
+                "safety-receiver-trait-refusal",
+            )?;
+            write_ready_file_atomic(Path::new(&spec.ready_file), &format!("pid={pid}\n"))?;
+
+            let _ = wait_for_ready_file(Path::new(&spec.wait_sender_ready), timeout)?;
+            let (warm_res, cold_alloc) =
+                measure_cold_alloc_window(|| refusing_rx.inner().update_connections());
+            warm_res.map_err(|err| format!("trait-refusal update_connections: {err}"))?;
+            write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_file(Path::new(&spec.wait_sent), timeout)?;
+
+            // Verify the shipping port's inherent readiness methods still work
+            // and observe the live transmitted SHM frame waiting in the buffer.
+            let deadline = Instant::now() + timeout;
+            let mut inherent_ready_probes = 0_u32;
+            while Instant::now() < deadline {
+                let _ = refusing_rx.inner().update_connections();
+                if refusing_rx
+                    .inner()
+                    .has_samples()
+                    .map_err(|err| format!("trait-refusal has_samples failed: {err}"))?
+                {
+                    inherent_ready_probes = inherent_ready_probes.saturating_add(1);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            if inherent_ready_probes == 0 {
+                return Err(
+                    "trait-refusal expected inherent has_samples() == true before invoking refusing Rx"
+                        .to_owned(),
+                );
+            }
+
+            // Invoke the exact same generic `receive_over_rx_hot<R: Rx>` path;
+            // because no inherent bypass exists, the refusing trait call must
+            // yield 0 deliveries and a non-OK refusal status code.
+            let (delivered, refusal, refused_status_code) =
+                match receive_over_rx_hot(&mut refusing_rx, route) {
+                    Ok(_) => (1_u32, "none".to_owned(), 0_i32),
+                    Err((_step, code)) => (0_u32, "trait_path_refused".to_owned(), code.raw_code()),
+                };
+            let _ = refusing_rx.retire_rx(route);
+
+            emit_worker_report(&SafetyReceiverReport {
+                pid,
+                origin: refusing_rx.inner().origin().0,
+                delivered,
+                refusal,
+                cold_alloc_calls: cold_alloc.alloc_calls,
+                inherent_ready_probes,
+                refused_status_code,
                 ..Default::default()
             })?;
             done_guard.finish()
