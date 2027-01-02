@@ -12,7 +12,7 @@ targets = [
 version = 2
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2026-0041", reason = "2027-01-01: upstream zenoh-transport 1.10.2 declares lz4_flex 0.10.0 without optional = true; up-transport-zenoh disables transport_compression so decompress_into is compiled out; remove once eclipse-zenoh/zenoh publishes a fix" },
+    { id = "RUSTSEC-2026-0041", reason = "Owner: @PLeVasseur; reviewed 2027-01-01. Scoped strictly to upstream zenoh-transport 1.10.2 declaring lz4_flex 0.10.0 without optional = true; up-transport-zenoh disables transport_compression so decompress_into is compiled out. Review/removal criteria: re-check on every Zenoh release bump and remove once eclipse-zenoh/zenoh makes lz4_flex optional or updates to a patched release." },
 ]
 
 [licenses]
@@ -39,7 +39,7 @@ wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
 skip-tree = [
-    { crate = "zenoh@1.10.2", reason = "Pinned Eclipse Zenoh 1.10.2 transitive dependency tree contains upstream duplicate versions" },
+    { crate = "zenoh@1.10.2", reason = "Owner: @PLeVasseur; reviewed 2027-01-01. Pinned Eclipse Zenoh 1.10.2 transitive dependency tree contains upstream duplicate crate versions outside this repository's direct dependencies. Review/removal criteria: re-audit on every Zenoh version bump and narrow or remove once upstream deduplicates its transitive dependency graph." },
 ]
 
 [bans.build]
@@ -47,8 +47,13 @@ executables = "deny"
 interpreted = "allow"
 include-dependencies = true
 include-archives = true
-# Upstream libloading 0.8.9 (build-dep of bindgen 0.72.1 in iceoryx2-pal-posix 0.11.0)
-# ships two Windows PE test fixtures under tests/ that are never executed on Linux.
+# Owner: @PLeVasseur; reviewed 2027-01-01.
+# Scope: upstream libloading 0.8.9 (build-dep of bindgen 0.72.1 in
+# iceoryx2-pal-posix 0.11.0) ships two Windows PE test fixtures under tests/
+# that are never executed on Linux.
+# Review/removal criteria: re-check on every iceoryx2 or bindgen bump and
+# remove once libloading excludes tests/*.dll from its published crate tarball
+# or iceoryx2-pal-posix drops bindgen/libloading.
 bypass = [
     { crate = "libloading@0.8.9", allow = [
         { path = "tests/nagisa32.dll", checksum = "5c69b2bd9c8a6ad04165c221075fc9fade1dd66ca697399ace528a5a62328e36" },
