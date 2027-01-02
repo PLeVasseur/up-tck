@@ -31,6 +31,7 @@ pub(crate) fn emit_worker_report<T: Serialize>(report: &T) -> Result<(), String>
 /// Returns a plain-text error description on unknown role, malformed JSON spec,
 /// transport failure, codec/E2E failure, or timeout.
 pub fn run_internal_scenario_worker(role: &str, args: &[String]) -> Result<(), String> {
+    crate::process_harness::install_worker_stdin_shutdown_watcher();
     let spec_json = args
         .first()
         .map(String::as_str)

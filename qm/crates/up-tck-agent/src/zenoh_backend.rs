@@ -14,10 +14,10 @@
 //! - Pass-through of `MessageFilter::new` validation (`INVALID_ARGUMENT` for
 //!   concrete-topic source with authority-only sink).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::future::Future;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
@@ -29,8 +29,8 @@ use up_core::{
     UPriority, UStatusCode, UUID, UUri,
 };
 use up_rust::{
-    AttributesCodec, AuthToken, BoxFuture, CommitError, Exposure, ListenerGuard, UAttributes,
-    UListener, UMessage, UStatus, UTransport,
+    AttributesCodec, AuthToken, BoxFuture, CommitError, Exposure, ListenerGuard, LocalAuthority,
+    MessageFilter, SendFuture, UAttributes, UListener, UMessage, UStatus, UTransport,
 };
 use up_transport_zenoh::{ZenohTransport, ZenohTransportConfig};
 use up_wire_protobuf::ProtobufAttributesCodec;
@@ -79,6 +79,41 @@ fn block_on_timeout<F: Future>(future: F, timeout: Duration) -> Result<F::Output
                             timeout.as_millis()
                         ),
                     ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::park_timeout(remaining.min(Duration::from_millis(20)));
+            }
+        }
+    }
+}
+
+fn block_on_send_timeout(mut send_fut: SendFuture<'_>, timeout: Duration) -> Status {
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let deadline = Instant::now() + timeout;
+    loop {
+        match Pin::new(&mut send_fut).poll(&mut cx) {
+            Poll::Ready(Ok(())) => return Status::ok(),
+            Poll::Ready(Err(err)) => return map_commit_error(&err),
+            Poll::Pending => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return match send_fut.cancel() {
+                        Exposure::NotExposed => Status::error(
+                            UCode::DeadlineExceeded,
+                            format!(
+                                "transport send timed out before exposure after {} ms",
+                                timeout.as_millis()
+                            ),
+                        ),
+                        Exposure::Uncertain => Status::error(
+                            UCode::Unknown,
+                            format!(
+                                "transport send timed out with uncertain exposure after {} ms",
+                                timeout.as_millis()
+                            ),
+                        ),
+                    };
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 thread::park_timeout(remaining.min(Duration::from_millis(20)));
@@ -351,14 +386,17 @@ fn parse_message_type(val: &JsonValue) -> Result<UMessageType, Status> {
         };
     }
     if let Some(n) = val.as_i64() {
-        return match n {
-            1 => Ok(UMessageType::Publish),
-            2 => Ok(UMessageType::Notification),
-            3 => Ok(UMessageType::Request),
-            4 => Ok(UMessageType::Response),
-            other => Err(Status::error(
+        let raw = i32::try_from(n).map_err(|_| {
+            Status::error(
                 UCode::InvalidArgument,
-                format!("unsupported message type integer {other}"),
+                format!("unsupported message type integer {n}"),
+            )
+        })?;
+        return match UMessageType::from_i32(raw) {
+            Ok(Some(kind)) => Ok(kind),
+            Ok(None) | Err(_) => Err(Status::error(
+                UCode::InvalidArgument,
+                format!("unsupported message type integer {n}"),
             )),
         };
     }
@@ -932,6 +970,16 @@ fn umessage_to_onreceive_json(msg: &UMessage) -> JsonValue {
     if attrs.ttl() != 0 {
         attrs_map.insert("ttl".to_owned(), JsonValue::from(attrs.ttl()));
     }
+    if let Some(perm) = attrs.permission_level() {
+        attrs_map.insert("permission_level".to_owned(), JsonValue::from(perm));
+    }
+    if let Some(trace) = attrs.traceparent() {
+        let trace_str = match std::str::from_utf8(trace) {
+            Ok(text) => text.to_owned(),
+            Err(_) => format!("HEX:{}", encode_hex_bytes(trace)),
+        };
+        attrs_map.insert("traceparent".to_owned(), JsonValue::from(trace_str));
+    }
     if let Some(enc) = attrs.encoding() {
         attrs_map.insert("encoding".to_owned(), JsonValue::from(enc.0));
     }
@@ -956,10 +1004,87 @@ fn umessage_to_onreceive_json(msg: &UMessage) -> JsonValue {
     JsonValue::Object(data_map)
 }
 
+type NormalizedUriKey = (String, u16, u16, u8, u16);
+type NormalizedFilterKey = (NormalizedUriKey, Option<NormalizedUriKey>);
+
+fn resolve_uri_for_authority(uri: &UUri, local: &LocalAuthority) -> UUri {
+    if uri.has_unnamed_authority() {
+        UUri::from_packed_fields(
+            local.as_authority().clone(),
+            uri.entity_id(),
+            uri.uentity_major_version(),
+            uri.resource_id(),
+        )
+    } else {
+        uri.clone()
+    }
+}
+
+fn uri_tuple(uri: &UUri) -> NormalizedUriKey {
+    (
+        uri.authority().as_str().to_owned(),
+        uri.uentity_type_id(),
+        uri.uentity_instance_id(),
+        uri.uentity_major_version(),
+        uri.resource_id(),
+    )
+}
+
+fn format_canonical_uri(uri: &UUri) -> String {
+    format!(
+        "//{}/{:X}/{:X}/{:X}/{:X}",
+        uri.authority().as_str(),
+        uri.uentity_type_id(),
+        uri.uentity_instance_id(),
+        uri.uentity_major_version(),
+        uri.resource_id()
+    )
+}
+
+struct NormalizedFilter {
+    source: UUri,
+    sink: Option<UUri>,
+    key: NormalizedFilterKey,
+    display_key: String,
+}
+
+fn normalize_resolved_filter(
+    data: &JsonValue,
+    local: &LocalAuthority,
+) -> Result<NormalizedFilter, Status> {
+    let (source, sink) = parse_listener_filter(data)?;
+    let _validated = MessageFilter::new(&source, sink.as_ref()).map_err(|err| {
+        Status::error(
+            UCode::InvalidArgument,
+            format!("invalid listener filter: {err}"),
+        )
+    })?;
+    let resolved_source = resolve_uri_for_authority(&source, local);
+    let resolved_sink = sink.as_ref().map(|s| resolve_uri_for_authority(s, local));
+    let key = (
+        uri_tuple(&resolved_source),
+        resolved_sink.as_ref().map(uri_tuple),
+    );
+    let display_key = match &resolved_sink {
+        Some(snk) => format!(
+            "source={},sink={}",
+            format_canonical_uri(&resolved_source),
+            format_canonical_uri(snk)
+        ),
+        None => format!("source={}", format_canonical_uri(&resolved_source)),
+    };
+    Ok(NormalizedFilter {
+        source,
+        sink,
+        key,
+        display_key,
+    })
+}
+
 /// Snapshot of one inbound message received through a live Zenoh `UListener`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceivedMessage {
-    /// Canonical registration filter key that received the message.
+    /// Canonical normalized registration filter key that received the message.
     pub filter_key: String,
     /// Decoded uProtocol attributes.
     pub attributes: UAttributes,
@@ -969,9 +1094,17 @@ pub struct ReceivedMessage {
     pub onreceive_data: JsonValue,
 }
 
+#[derive(Debug)]
+struct InboundEntry {
+    registration_id: u64,
+    message: ReceivedMessage,
+}
+
 #[derive(Debug, Default)]
 struct InboundQueueState {
-    messages: VecDeque<ReceivedMessage>,
+    active_generation: u64,
+    active_registrations: BTreeSet<u64>,
+    messages: VecDeque<InboundEntry>,
     dropped_full: u64,
 }
 
@@ -989,12 +1122,45 @@ impl InboundMailbox {
         }
     }
 
-    fn push(&self, item: ReceivedMessage) {
+    fn advance_generation(&self, new_generation: u64) {
         if let Ok(mut guard) = self.state.lock() {
+            guard.active_generation = new_generation;
+            guard.active_registrations.clear();
+            guard.messages.clear();
+        }
+    }
+
+    fn activate_registration(&self, generation: u64, registration_id: u64) {
+        if let Ok(mut guard) = self.state.lock()
+            && guard.active_generation == generation
+        {
+            guard.active_registrations.insert(registration_id);
+        }
+    }
+
+    fn retire_registration(&self, registration_id: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_registrations.remove(&registration_id);
+            guard
+                .messages
+                .retain(|entry| entry.registration_id != registration_id);
+        }
+    }
+
+    fn push(&self, generation: u64, registration_id: u64, item: ReceivedMessage) {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.active_generation != generation
+                || !guard.active_registrations.contains(&registration_id)
+            {
+                return;
+            }
             if guard.messages.len() >= MAX_INBOUND_QUEUE {
                 guard.dropped_full = guard.dropped_full.saturating_add(1);
             } else {
-                guard.messages.push_back(item);
+                guard.messages.push_back(InboundEntry {
+                    registration_id,
+                    message: item,
+                });
                 self.ready.notify_all();
             }
         }
@@ -1002,15 +1168,15 @@ impl InboundMailbox {
 
     fn try_pop(&self) -> Option<ReceivedMessage> {
         let mut guard = self.state.lock().ok()?;
-        guard.messages.pop_front()
+        guard.messages.pop_front().map(|entry| entry.message)
     }
 
     fn pop_timeout(&self, timeout: Duration) -> Option<ReceivedMessage> {
         let deadline = Instant::now() + timeout;
         let mut guard = self.state.lock().ok()?;
         loop {
-            if let Some(msg) = guard.messages.pop_front() {
-                return Some(msg);
+            if let Some(entry) = guard.messages.pop_front() {
+                return Some(entry.message);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -1032,6 +1198,8 @@ impl InboundMailbox {
 }
 
 struct QueueingListener {
+    generation: u64,
+    registration_id: u64,
     filter_key: String,
     mailbox: Arc<InboundMailbox>,
 }
@@ -1041,12 +1209,16 @@ impl QueueingListener {
         let attributes = message.attributes().clone();
         let payload = message.try_payload().ok().flatten().map(<[u8]>::to_vec);
         let onreceive_data = umessage_to_onreceive_json(&message);
-        self.mailbox.push(ReceivedMessage {
-            filter_key: self.filter_key.clone(),
-            attributes,
-            payload,
-            onreceive_data,
-        });
+        self.mailbox.push(
+            self.generation,
+            self.registration_id,
+            ReceivedMessage {
+                filter_key: self.filter_key.clone(),
+                attributes,
+                payload,
+                onreceive_data,
+            },
+        );
     }
 }
 
@@ -1063,7 +1235,7 @@ impl UListener for QueueingListener {
 }
 
 struct ActiveRegistration {
-    filter_key: String,
+    handle: ListenerHandle,
     guards: Vec<ListenerGuard>,
 }
 
@@ -1071,16 +1243,16 @@ struct LiveZenohHandle {
     /// Trait-object handle used for all `UTransport` operations (`send`, `register_listener`).
     transport: Arc<dyn UTransport>,
     /// Concrete handle retained strictly for deterministic locator discovery, readiness
-    /// checks, and explicit session close on teardown.
+    /// checks, local authority normalization, and explicit session close on teardown.
     concrete: Arc<ZenohTransport>,
 }
 
 /// Live Zenoh `Arc<dyn UTransport>` backend for `up-tck-agent`.
 pub struct ZenohBackend {
     live: Option<LiveZenohHandle>,
+    generation: u64,
     next_handle: u64,
-    registrations: BTreeMap<u64, ActiveRegistration>,
-    handles_by_filter: BTreeMap<String, Vec<u64>>,
+    registrations: BTreeMap<NormalizedFilterKey, ActiveRegistration>,
     mailbox: Arc<InboundMailbox>,
     op_timeout: Duration,
 }
@@ -1089,6 +1261,7 @@ impl fmt::Debug for ZenohBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ZenohBackend")
             .field("initialized", &self.live.is_some())
+            .field("generation", &self.generation)
             .field("active_registrations", &self.registrations.len())
             .field("active_guards", &self.active_guard_count())
             .field("op_timeout", &self.op_timeout)
@@ -1109,9 +1282,9 @@ impl ZenohBackend {
     pub fn new() -> Self {
         Self {
             live: None,
+            generation: 0,
             next_handle: 1,
             registrations: BTreeMap::new(),
-            handles_by_filter: BTreeMap::new(),
             mailbox: Arc::new(InboundMailbox::new()),
             op_timeout: DEFAULT_OP_TIMEOUT,
         }
@@ -1179,47 +1352,6 @@ impl ZenohBackend {
         self.mailbox.pop_timeout(timeout)
     }
 
-    /// Registers an additional `ListenerGuard` onto an existing registration handle
-    /// using the same `Arc<dyn UTransport>::register_listener` call, allowing tests
-    /// to verify that `unregister_listener` drops **all** refcounted guards held for
-    /// that registration/listener.
-    ///
-    /// # Errors
-    ///
-    /// Returns `FAILED_PRECONDITION` if uninitialized, `NOT_FOUND` if `handle` does not
-    /// exist, or the transport/filter validation error.
-    pub fn attach_additional_guard(
-        &mut self,
-        handle: ListenerHandle,
-        data: &JsonValue,
-    ) -> Result<(), Status> {
-        let Some(live) = &self.live else {
-            return Err(Status::error(
-                UCode::FailedPrecondition,
-                "Zenoh transport is not initialized",
-            ));
-        };
-        let Some(reg) = self.registrations.get_mut(&handle.0) else {
-            return Err(Status::error(
-                UCode::NotFound,
-                format!("no active listener registration for handle {}", handle.0),
-            ));
-        };
-        let (source, sink) = parse_listener_filter(data)?;
-        let listener: Arc<dyn UListener> = Arc::new(QueueingListener {
-            filter_key: reg.filter_key.clone(),
-            mailbox: Arc::clone(&self.mailbox),
-        });
-        let guard = block_on_timeout(
-            live.transport
-                .register_listener(&source, sink.as_ref(), listener),
-            self.op_timeout,
-        )?
-        .map_err(|err| map_ustatus(&err))?;
-        reg.guards.push(guard);
-        Ok(())
-    }
-
     fn teardown_guards(guards: Vec<ListenerGuard>, timeout: Duration) -> Status {
         let mut first_error: Option<Status> = None;
         for guard in guards {
@@ -1247,7 +1379,6 @@ impl ZenohBackend {
             .into_values()
             .flat_map(|reg| reg.guards)
             .collect();
-        self.handles_by_filter.clear();
         let _ = Self::teardown_guards(all_guards, self.op_timeout);
         if let Some(live) = self.live.take() {
             drop(live.transport);
@@ -1260,6 +1391,9 @@ impl ZenohBackend {
 
 impl Drop for ZenohBackend {
     fn drop(&mut self) {
+        let retired = self.generation.saturating_add(1);
+        self.generation = retired;
+        self.mailbox.advance_generation(retired);
         self.close_live();
     }
 }
@@ -1287,7 +1421,15 @@ impl TransportBackend for ZenohBackend {
         let locators = concrete.listening_locators().unwrap_or_default();
         let transport: Arc<dyn UTransport> = Arc::clone(&concrete) as Arc<dyn UTransport>;
 
+        // Atomically retire the previous transport generation: advance the
+        // mailbox generation (blocking racing callbacks and discarding all
+        // stale queued events), drop all prior guards, clear the listener
+        // table, close the old session, and perform a final mailbox sweep.
+        let next_gen = self.generation.saturating_add(1);
+        self.generation = next_gen;
+        self.mailbox.advance_generation(next_gen);
         self.close_live();
+        self.mailbox.advance_generation(next_gen);
         self.live = Some(LiveZenohHandle {
             transport,
             concrete,
@@ -1314,87 +1456,96 @@ impl TransportBackend for ZenohBackend {
             Ok(msg) => msg,
             Err(status) => return status,
         };
-        match block_on_timeout(live.transport.send(message), self.op_timeout) {
-            Ok(Ok(())) => Status::ok(),
-            Ok(Err(err)) => map_commit_error(&err),
-            Err(timeout_status) => timeout_status,
-        }
+        block_on_send_timeout(live.transport.send(message), self.op_timeout)
     }
 
-    fn register_listener(
-        &mut self,
-        filter_key: &str,
-        data: &JsonValue,
-    ) -> Result<ListenerHandle, Status> {
+    fn register_listener(&mut self, data: &JsonValue) -> Result<ListenerHandle, Status> {
         let Some(live) = &self.live else {
             return Err(Status::error(
                 UCode::FailedPrecondition,
                 "Zenoh transport is not initialized; call initialize_transport first",
             ));
         };
-        let (source, sink) = parse_listener_filter(data)?;
-        let listener: Arc<dyn UListener> = Arc::new(QueueingListener {
-            filter_key: filter_key.to_owned(),
-            mailbox: Arc::clone(&self.mailbox),
-        });
-        let guard = block_on_timeout(
-            live.transport
-                .register_listener(&source, sink.as_ref(), listener),
-            self.op_timeout,
-        )?
-        .map_err(|err| map_ustatus(&err))?;
+        let normalized = normalize_resolved_filter(data, live.concrete.local_authority_name())?;
+        if self.registrations.contains_key(&normalized.key) {
+            return Err(Status::error(
+                UCode::AlreadyExists,
+                format!("listener already registered for {}", normalized.display_key),
+            ));
+        }
 
         let handle_id = self.next_handle;
         self.next_handle = self.next_handle.saturating_add(1);
+        self.mailbox
+            .activate_registration(self.generation, handle_id);
+
+        let listener: Arc<dyn UListener> = Arc::new(QueueingListener {
+            generation: self.generation,
+            registration_id: handle_id,
+            filter_key: normalized.display_key.clone(),
+            mailbox: Arc::clone(&self.mailbox),
+        });
+        let reg_res = block_on_timeout(
+            live.transport.register_listener(
+                &normalized.source,
+                normalized.sink.as_ref(),
+                listener,
+            ),
+            self.op_timeout,
+        );
+        let guard = match reg_res {
+            Ok(Ok(guard)) => guard,
+            Ok(Err(err)) => {
+                self.mailbox.retire_registration(handle_id);
+                return Err(map_ustatus(&err));
+            }
+            Err(timeout_status) => {
+                self.mailbox.retire_registration(handle_id);
+                return Err(timeout_status);
+            }
+        };
+
+        let handle = ListenerHandle(handle_id);
         self.registrations.insert(
-            handle_id,
+            normalized.key,
             ActiveRegistration {
-                filter_key: filter_key.to_owned(),
+                handle,
                 guards: vec![guard],
             },
         );
-        self.handles_by_filter
-            .entry(filter_key.to_owned())
-            .or_default()
-            .push(handle_id);
-        Ok(ListenerHandle(handle_id))
+        Ok(handle)
     }
 
-    fn unregister_listener(&mut self, filter_key: &str, handle: ListenerHandle) -> Status {
-        if self.live.is_none() {
+    fn unregister_listener(&mut self, data: &JsonValue) -> Status {
+        let Some(live) = &self.live else {
             return Status::error(
                 UCode::FailedPrecondition,
                 "Zenoh transport is not initialized; call initialize_transport first",
             );
-        }
-        let matches_filter = self
-            .registrations
-            .get(&handle.0)
-            .is_some_and(|reg| reg.filter_key == filter_key);
-        if !matches_filter {
+        };
+        // Validate and normalize the resolved filter strictly BEFORE lookup so
+        // invalid URIs always return `INVALID_ARGUMENT` rather than `NOT_FOUND`.
+        let normalized = match normalize_resolved_filter(data, live.concrete.local_authority_name())
+        {
+            Ok(n) => n,
+            Err(status) => return status,
+        };
+        // Remove from the local table BEFORE teardown so even a failing backend
+        // teardown never leaves a desynchronized stale entry behind.
+        let Some(reg) = self.registrations.remove(&normalized.key) else {
             return Status::error(
                 UCode::NotFound,
-                format!(
-                    "no active Zenoh listener guard for handle {} and filter {filter_key}",
-                    handle.0
-                ),
+                format!("no active listener found for {}", normalized.display_key),
             );
-        }
+        };
+        self.mailbox.retire_registration(reg.handle.0);
+        let status = Self::teardown_guards(reg.guards, self.op_timeout);
+        self.mailbox.retire_registration(reg.handle.0);
+        status
+    }
 
-        // Collect and remove ALL registrations/guards associated with `filter_key`
-        // (including `handle`) so refcounted RAII subscriptions drop completely.
-        let mut guards_to_drop = Vec::new();
-        if let Some(reg) = self.registrations.remove(&handle.0) {
-            guards_to_drop.extend(reg.guards);
-        }
-        if let Some(extra_handles) = self.handles_by_filter.remove(filter_key) {
-            for extra_id in extra_handles {
-                if let Some(reg) = self.registrations.remove(&extra_id) {
-                    guards_to_drop.extend(reg.guards);
-                }
-            }
-        }
-        Self::teardown_guards(guards_to_drop, self.op_timeout)
+    fn active_listener_count(&self) -> usize {
+        self.registrations.len()
     }
 
     fn try_recv_onreceive(&mut self) -> Option<JsonValue> {
@@ -1452,21 +1603,24 @@ impl TransportBackend for AgentBackend {
         }
     }
 
-    fn register_listener(
-        &mut self,
-        filter_key: &str,
-        data: &JsonValue,
-    ) -> Result<ListenerHandle, Status> {
+    fn register_listener(&mut self, data: &JsonValue) -> Result<ListenerHandle, Status> {
         match self {
-            Self::Zenoh(b) => b.register_listener(filter_key, data),
-            Self::Unwired(b) => b.register_listener(filter_key, data),
+            Self::Zenoh(b) => b.register_listener(data),
+            Self::Unwired(b) => b.register_listener(data),
         }
     }
 
-    fn unregister_listener(&mut self, filter_key: &str, handle: ListenerHandle) -> Status {
+    fn unregister_listener(&mut self, data: &JsonValue) -> Status {
         match self {
-            Self::Zenoh(b) => b.unregister_listener(filter_key, handle),
-            Self::Unwired(b) => b.unregister_listener(filter_key, handle),
+            Self::Zenoh(b) => b.unregister_listener(data),
+            Self::Unwired(b) => b.unregister_listener(data),
+        }
+    }
+
+    fn active_listener_count(&self) -> usize {
+        match self {
+            Self::Zenoh(b) => b.active_listener_count(),
+            Self::Unwired(b) => b.active_listener_count(),
         }
     }
 
@@ -1482,5 +1636,246 @@ impl TransportBackend for AgentBackend {
             Self::Zenoh(b) => b.has_live_listeners(),
             Self::Unwired(b) => b.has_live_listeners(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn shared_arc_listener_refcount_delivers_once_survives_first_guard_and_silences_after_last_guard()
+     {
+        let codec: Arc<dyn AttributesCodec> = Arc::new(ProtobufAttributesCodec::CURRENT);
+        let rx_concrete = Arc::new(
+            ZenohTransport::open_with_codec(
+                ZenohTransportConfig::tcp_listener("tck.refcount.rx", "tcp/127.0.0.1:0"),
+                Arc::clone(&codec),
+            )
+            .expect("open rx transport"),
+        );
+        let locator = rx_concrete
+            .listening_locators()
+            .expect("rx locators")
+            .into_iter()
+            .next()
+            .expect("ephemeral locator");
+        let tx_concrete = Arc::new(
+            ZenohTransport::open_with_codec(
+                ZenohTransportConfig::tcp_connector("tck.refcount.tx", locator),
+                codec,
+            )
+            .expect("open tx transport"),
+        );
+
+        let rx_transport: Arc<dyn UTransport> = Arc::clone(&rx_concrete) as Arc<dyn UTransport>;
+        let tx_transport: Arc<dyn UTransport> = Arc::clone(&tx_concrete) as Arc<dyn UTransport>;
+
+        let mailbox = Arc::new(InboundMailbox::new());
+        mailbox.advance_generation(1);
+        mailbox.activate_registration(1, 1);
+
+        // Register the EXACT SAME `Arc<dyn UListener>` allocation twice with an
+        // equivalent resolved filter.
+        let shared_listener: Arc<dyn UListener> = Arc::new(QueueingListener {
+            generation: 1,
+            registration_id: 1,
+            filter_key: "source=//tck.refcount.tx/2/1/1/8002".to_owned(),
+            mailbox: Arc::clone(&mailbox),
+        });
+        let filter_a = UUri::parse(b"//tck.refcount.tx/2/1/1/8002").expect("filter_a");
+        let filter_b = UUri::parse(b"up://tck.refcount.tx/2/1/1/8002").expect("filter_b");
+
+        let guard1 = block_on_timeout(
+            rx_transport.register_listener(&filter_a, None, Arc::clone(&shared_listener)),
+            DEFAULT_OP_TIMEOUT,
+        )
+        .expect("reg1 timeout")
+        .expect("reg1 ok");
+        let guard2 = block_on_timeout(
+            rx_transport.register_listener(&filter_b, None, Arc::clone(&shared_listener)),
+            DEFAULT_OP_TIMEOUT,
+        )
+        .expect("reg2 timeout")
+        .expect("reg2 ok");
+
+        // Equivalent filter + identical Arc allocation must share one ListenerId.
+        assert_eq!(guard1.id(), guard2.id());
+
+        assert!(
+            tx_concrete
+                .wait_for_matching_subscriber(
+                    UMessageType::Publish,
+                    &filter_a,
+                    None,
+                    Duration::from_secs(5),
+                )
+                .expect("wait match")
+        );
+
+        let make_msg = |body: &[u8]| {
+            let attrs = UAttributes::publish(fresh_uuid_v7().expect("uuid"), filter_a.clone())
+                .expect("attrs")
+                .with_priority(UPriority::CS1)
+                .with_encoding(EncodingId(6));
+            UMessage::from_parts(attrs, Some(body.to_vec())).expect("umessage")
+        };
+
+        // 1. Single publish while both guards are live must deliver EXACTLY ONCE (never twice).
+        assert!(
+            block_on_send_timeout(tx_transport.send(make_msg(b"one")), DEFAULT_OP_TIMEOUT).is_ok()
+        );
+        let first = mailbox
+            .pop_timeout(Duration::from_secs(3))
+            .expect("first delivery");
+        assert_eq!(first.payload.as_deref(), Some(b"one".as_slice()));
+        assert!(
+            mailbox.pop_timeout(Duration::from_millis(250)).is_none(),
+            "shared Arc refcounted registration must deliver exactly 1 callback, not 2"
+        );
+
+        // 2. Dropping guard 1 leaves refcount == 1 -> delivery MUST continue.
+        drop(guard1);
+        assert!(
+            block_on_send_timeout(tx_transport.send(make_msg(b"two")), DEFAULT_OP_TIMEOUT).is_ok()
+        );
+        let second = mailbox
+            .pop_timeout(Duration::from_secs(3))
+            .expect("second delivery after dropping guard 1");
+        assert_eq!(second.payload.as_deref(), Some(b"two".as_slice()));
+
+        // 3. Unregistering and dropping guard 2 drops refcount to 0 -> complete silence.
+        block_on_timeout(guard2.unregister(), DEFAULT_OP_TIMEOUT)
+            .expect("unreg2 timeout")
+            .expect("unreg2 ok");
+        drop(guard2);
+
+        assert!(
+            block_on_send_timeout(tx_transport.send(make_msg(b"three")), DEFAULT_OP_TIMEOUT)
+                .is_ok()
+        );
+        assert!(
+            mailbox.pop_timeout(Duration::from_millis(300)).is_none(),
+            "no delivery permitted after final refcounted guard drops"
+        );
+
+        drop(tx_transport);
+        drop(rx_transport);
+        if let Ok(t) = Arc::try_unwrap(tx_concrete) {
+            let _ = t.close();
+        }
+        if let Ok(r) = Arc::try_unwrap(rx_concrete) {
+            let _ = r.close();
+        }
+    }
+
+    #[test]
+    fn send_timeout_samples_post_cancel_exposure_witness() {
+        // 1. Pre-exposure timeout (`Exposure::NotExposed`) returns `DEADLINE_EXCEEDED`.
+        let pre_fut = SendFuture::not_exposed(Box::pin(std::future::pending()));
+        let pre_status = block_on_send_timeout(pre_fut, Duration::ZERO);
+        assert_eq!(pre_status.code, UCode::DeadlineExceeded, "{pre_status:?}");
+
+        // 2. Uncertain post-exposure timeout (`Exposure::Uncertain`) returns `UNKNOWN`.
+        let post_fut = SendFuture::new(
+            Box::pin(std::future::pending()),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let post_status = block_on_send_timeout(post_fut, Duration::ZERO);
+        assert_eq!(post_status.code, UCode::Unknown, "{post_status:?}");
+
+        // 3. Live Zenoh send hitting a zero-duration deadline after handoff MUST report
+        //    `UNKNOWN` (never `DEADLINE_EXCEEDED`) when exposure settled `Uncertain`.
+        let mut rx = ZenohBackend::new();
+        let mut tx = ZenohBackend::new();
+        assert!(
+            rx.initialize_transport(&json!({
+                "authority_name": "tck.to.rx",
+                "listen_endpoints": ["tcp/127.0.0.1:0"]
+            }))
+            .is_ok()
+        );
+        let locator = rx.listening_locators().expect("locators")[0].clone();
+        assert!(
+            tx.initialize_transport(&json!({
+                "authority_name": "tck.to.tx",
+                "connect_endpoints": [locator]
+            }))
+            .is_ok()
+        );
+        let topic = "//tck.to.tx/2/1/1/8009";
+        let topic_uri = UUri::parse(topic.as_bytes()).expect("topic");
+        assert!(rx.register_listener(&json!({"source": topic})).is_ok());
+        assert!(
+            tx.wait_for_matching_subscriber(
+                UMessageType::Publish,
+                &topic_uri,
+                None,
+                Duration::from_secs(5),
+            )
+            .expect("wait match")
+        );
+
+        tx.op_timeout = Duration::ZERO;
+        let status = tx.send(
+            &json!({
+                "attributes": {
+                    "type": "PUBLISH",
+                    "source": topic
+                }
+            }),
+            Some(&json!("HEX:1234")),
+        );
+        if rx.recv_message_timeout(Duration::from_secs(2)).is_some() {
+            assert_ne!(
+                status.code,
+                UCode::DeadlineExceeded,
+                "exposed send hitting deadline must NEVER report DEADLINE_EXCEEDED: {status:?}"
+            );
+            assert!(
+                matches!(status.code, UCode::Ok | UCode::Unknown),
+                "exposed send must return OK or UNKNOWN, got: {status:?}"
+            );
+        } else {
+            assert_eq!(status.code, UCode::DeadlineExceeded, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn unregister_reconciles_local_table_even_when_teardown_times_out() {
+        let mut rx = ZenohBackend::new();
+        assert!(
+            rx.initialize_transport(&json!({
+                "authority_name": "tck.teardown.rx",
+                "listen_endpoints": ["tcp/127.0.0.1:0"]
+            }))
+            .is_ok()
+        );
+        let filter = json!({"source": "//tck.teardown.tx/2/1/1/8010"});
+        assert!(rx.register_listener(&filter).is_ok());
+        assert_eq!(rx.active_listener_count(), 1);
+
+        // Force zero op_timeout during unregister so teardown may return DEADLINE_EXCEEDED;
+        // regardless of whether unregister returns OK or DEADLINE_EXCEEDED, the local table
+        // MUST be reconciled immediately so retry returns NOT_FOUND and re-register returns OK.
+        rx.op_timeout = Duration::ZERO;
+        let first_unreg = rx.unregister_listener(&filter);
+        assert!(
+            matches!(first_unreg.code, UCode::Ok | UCode::DeadlineExceeded),
+            "{first_unreg:?}"
+        );
+        assert_eq!(rx.active_listener_count(), 0);
+        assert_eq!(rx.active_guard_count(), 0);
+
+        rx.op_timeout = DEFAULT_OP_TIMEOUT;
+        let retry_unreg = rx.unregister_listener(&filter);
+        assert_eq!(retry_unreg.code, UCode::NotFound, "{retry_unreg:?}");
+        let rereg = rx.register_listener(&filter);
+        assert!(
+            rereg.is_ok(),
+            "re-register after reconciled teardown must succeed: {rereg:?}"
+        );
     }
 }

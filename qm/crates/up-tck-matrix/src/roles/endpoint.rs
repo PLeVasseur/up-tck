@@ -21,7 +21,9 @@ use crate::instrumentation::{
     measure_cold_alloc_window, verify_counting_allocator_installed,
 };
 use crate::model::{ReplayWindowSnapshot, TraitOp, TraitRefusalOutcome};
-use crate::process_harness::{encode_hex, wait_for_ready_or_cancel, write_ready_file_atomic};
+use crate::process_harness::{
+    encode_hex, is_worker_cancelled, wait_for_ready_or_cancel, write_ready_file_atomic,
+};
 use crate::roles::emit_worker_report;
 use crate::transports::iceoryx2::{
     AbortSlotRequest, abort_canary_payload_len, aligned_shm_config, default_shm_config,
@@ -329,6 +331,9 @@ pub struct SafetyReceiverReport {
     /// Before/after replay-window snapshot on `Replay` fault checks (`M02`).
     #[serde(default)]
     pub replay_window: Option<ReplayWindowSnapshot>,
+    /// Observed count of frame 1 deliveries on two-frame cancel-recovery checks (`M08`).
+    #[serde(default)]
+    pub first_frame_observations: u32,
 }
 
 struct DoneFileGuard<'a> {
@@ -1220,7 +1225,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
 
             let deadline = Instant::now() + timeout;
             while second_seen == 0 && Instant::now() < deadline {
-                if cancel.is_some_and(Path::exists) {
+                if is_worker_cancelled(cancel) {
                     return Err("e2e-seq receiver cancelled".to_owned());
                 }
                 match receive_over_rx_hot(&mut rx, route) {
@@ -1305,6 +1310,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 held_pointer_identity: last_ptr,
                 unexpected_deliveries,
                 unexpected_egress_bytes: extra_bytes,
+                first_frame_observations: first_seen,
                 ..Default::default()
             })?;
             done_guard.finish()
@@ -1609,7 +1615,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
             let deadline = Instant::now() + timeout;
             let mut inherent_ready_probes = 0_u32;
             while Instant::now() < deadline {
-                if cancel.is_some_and(Path::exists) {
+                if is_worker_cancelled(cancel) {
                     return Err("native-refusal cancelled waiting for sample".to_owned());
                 }
                 let _ = refusing_rx.inner().inner().update_connections();

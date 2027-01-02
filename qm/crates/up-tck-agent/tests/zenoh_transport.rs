@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use up_core::{UMessageType, UUri};
 use up_tck_agent::json::{JsonValue, parse_json, to_json_string};
-use up_tck_agent::protocol::{AgentSession, ListenerHandle, TransportBackend, UCode};
+use up_tck_agent::protocol::{AgentSession, UCode};
 use up_tck_agent::zenoh_backend::ZenohBackend;
 
 fn resp_code(resp: &JsonValue) -> i64 {
@@ -217,74 +217,418 @@ fn two_endpoint_zenoh_register_send_receive_unregister_stops_delivery() {
 }
 
 #[test]
-fn unregister_drops_all_refcounted_guards_held_for_same_registration() {
-    let mut rx_backend = ZenohBackend::new();
-    let mut tx_backend = ZenohBackend::new();
+fn numeric_message_types_and_permission_level_traceparent_roundtrip() {
+    let mut rx = AgentSession::new("rust_rx_attrs", ZenohBackend::new());
+    let mut tx = AgentSession::new("rust_tx_attrs", ZenohBackend::new());
 
-    let init_rx = rx_backend.initialize_transport(&json!({
-        "authority_name": "tck.multi.rx",
-        "listen_endpoints": ["tcp/127.0.0.1:0"]
+    let init_rx = rx.handle_message(&json!({
+        "action": "initialize_transport",
+        "data": {
+            "authority_name": "tck.attrs.rx",
+            "listen_endpoints": ["tcp/127.0.0.1:0"]
+        },
+        "test_id": "attrs-rx-init"
     }));
-    assert!(init_rx.is_ok(), "{init_rx:?}");
-    let locator = rx_backend.listening_locators().expect("locators")[0].clone();
+    assert_eq!(resp_code(&init_rx), UCode::Ok.number(), "{init_rx}");
+    let locator = rx.backend().listening_locators().expect("locators")[0].clone();
 
-    let init_tx = tx_backend.initialize_transport(&json!({
-        "authority_name": "tck.multi.tx",
-        "connect_endpoints": [locator]
+    let init_tx = tx.handle_message(&json!({
+        "action": "initialize_transport",
+        "data": {
+            "authority_name": "tck.attrs.tx",
+            "connect_endpoints": [locator]
+        },
+        "test_id": "attrs-tx-init"
     }));
-    assert!(init_tx.is_ok(), "{init_tx:?}");
+    assert_eq!(resp_code(&init_tx), UCode::Ok.number(), "{init_tx}");
 
-    let filter = json!({
-        "source": "//tck.multi.tx/2/1/1/8002"
+    // Register listeners for Publish (1), Request (2), Response (3), and Notification (4).
+    let pub_topic = "//tck.attrs.tx/2/1/1/8001";
+    let req_src = "//tck.attrs.tx/2/1/1/0";
+    let req_sink = "//tck.attrs.rx/2/1/1/1";
+    let resp_src = "//tck.attrs.tx/2/1/1/1";
+    let resp_sink = "//tck.attrs.rx/2/1/1/0";
+    let notif_src = "//tck.attrs.tx/2/1/1/8002";
+    let notif_sink = "//tck.attrs.rx/2/1/1/0";
+
+    for (label, data) in [
+        ("reg-pub", json!({"source": pub_topic})),
+        ("reg-req", json!({"source": req_src, "sink": req_sink})),
+        ("reg-res", json!({"source": resp_src, "sink": resp_sink})),
+        ("reg-not", json!({"source": notif_src, "sink": notif_sink})),
+    ] {
+        let resp = rx.handle_message(&json!({
+            "action": "registerlistener",
+            "data": data,
+            "test_id": label
+        }));
+        assert_eq!(resp_code(&resp), UCode::Ok.number(), "{label}: {resp}");
+    }
+
+    let pub_uri = UUri::parse(pub_topic.as_bytes()).expect("pub uri");
+    let req_src_uri = UUri::parse(req_src.as_bytes()).expect("req src");
+    let req_sink_uri = UUri::parse(req_sink.as_bytes()).expect("req sink");
+    let resp_src_uri = UUri::parse(resp_src.as_bytes()).expect("resp src");
+    let resp_sink_uri = UUri::parse(resp_sink.as_bytes()).expect("resp sink");
+    let notif_src_uri = UUri::parse(notif_src.as_bytes()).expect("notif src");
+    let notif_sink_uri = UUri::parse(notif_sink.as_bytes()).expect("notif sink");
+
+    for (kind, src, sink) in [
+        (UMessageType::Publish, &pub_uri, None),
+        (UMessageType::Request, &req_src_uri, Some(&req_sink_uri)),
+        (UMessageType::Response, &resp_src_uri, Some(&resp_sink_uri)),
+        (
+            UMessageType::Notification,
+            &notif_src_uri,
+            Some(&notif_sink_uri),
+        ),
+    ] {
+        assert!(
+            tx.backend()
+                .wait_for_matching_subscriber(kind, src, sink, Duration::from_secs(5))
+                .expect("wait match"),
+            "missing subscriber match for {kind:?}"
+        );
+    }
+
+    let trace = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+    // 1. Numeric Publish (1) with traceparent preserved in onreceive JSON.
+    let send_pub = tx.handle_message(&json!({
+        "action": "send",
+        "data": {
+            "attributes": {
+                "type": 1,
+                "source": pub_topic,
+                "priority": "UPRIORITY_CS1",
+                "traceparent": trace,
+                "encoding": 6
+            },
+            "payload": "HEX:0102"
+        },
+        "test_id": "num-pub"
+    }));
+    assert_eq!(resp_code(&send_pub), UCode::Ok.number(), "{send_pub}");
+    let got_pub = rx
+        .backend()
+        .recv_message_timeout(Duration::from_secs(3))
+        .expect("receive numeric publish");
+    assert_eq!(got_pub.attributes.kind(), UMessageType::Publish);
+    assert_eq!(got_pub.attributes.traceparent(), Some(trace.as_bytes()));
+    assert_eq!(
+        got_pub.onreceive_data["attributes"]["type"],
+        json!("UMESSAGE_TYPE_PUBLISH")
+    );
+    assert_eq!(
+        got_pub.onreceive_data["attributes"]["traceparent"],
+        json!(trace)
+    );
+
+    // 2. Numeric Request (2) with permission_level=7 and traceparent preserved in onreceive JSON.
+    let send_req = tx.handle_message(&json!({
+        "action": "send",
+        "data": {
+            "attributes": {
+                "type": 2,
+                "source": req_src,
+                "sink": req_sink,
+                "priority": 5,
+                "ttl": 5000,
+                "permission_level": 7,
+                "traceparent": trace,
+                "encoding": 6
+            },
+            "payload": "HEX:0a"
+        },
+        "test_id": "num-req"
+    }));
+    assert_eq!(resp_code(&send_req), UCode::Ok.number(), "{send_req}");
+    let got_req = rx
+        .backend()
+        .recv_message_timeout(Duration::from_secs(3))
+        .expect("receive numeric request");
+    assert_eq!(got_req.attributes.kind(), UMessageType::Request);
+    assert_eq!(got_req.attributes.permission_level(), Some(7));
+    assert_eq!(got_req.attributes.traceparent(), Some(trace.as_bytes()));
+    assert_eq!(
+        got_req.onreceive_data["attributes"]["type"],
+        json!("UMESSAGE_TYPE_REQUEST")
+    );
+    assert_eq!(
+        got_req.onreceive_data["attributes"]["permission_level"],
+        json!(7)
+    );
+    assert_eq!(
+        got_req.onreceive_data["attributes"]["traceparent"],
+        json!(trace)
+    );
+
+    // 3. Numeric Response (3) with reqid + traceparent.
+    let send_res = tx.handle_message(&json!({
+        "action": "send",
+        "data": {
+            "attributes": {
+                "type": 3,
+                "source": resp_src,
+                "sink": resp_sink,
+                "priority": 5,
+                "ttl": 5000,
+                "reqid": {"msb": "112930000000020480", "lsb": "9223372036854775809"},
+                "traceparent": trace,
+                "encoding": 6
+            },
+            "payload": "HEX:0b"
+        },
+        "test_id": "num-res"
+    }));
+    assert_eq!(resp_code(&send_res), UCode::Ok.number(), "{send_res}");
+    let got_res = rx
+        .backend()
+        .recv_message_timeout(Duration::from_secs(3))
+        .expect("receive numeric response");
+    assert_eq!(got_res.attributes.kind(), UMessageType::Response);
+    assert_eq!(
+        got_res.onreceive_data["attributes"]["type"],
+        json!("UMESSAGE_TYPE_RESPONSE")
+    );
+    assert_eq!(
+        got_res.onreceive_data["attributes"]["traceparent"],
+        json!(trace)
+    );
+
+    // 4. Numeric Notification (4) with traceparent.
+    let send_not = tx.handle_message(&json!({
+        "action": "send",
+        "data": {
+            "attributes": {
+                "type": 4,
+                "source": notif_src,
+                "sink": notif_sink,
+                "priority": 5,
+                "ttl": 5000,
+                "traceparent": trace,
+                "encoding": 6
+            },
+            "payload": "HEX:0c"
+        },
+        "test_id": "num-not"
+    }));
+    assert_eq!(resp_code(&send_not), UCode::Ok.number(), "{send_not}");
+    let got_not = rx
+        .backend()
+        .recv_message_timeout(Duration::from_secs(3))
+        .expect("receive numeric notification");
+    assert_eq!(got_not.attributes.kind(), UMessageType::Notification);
+    assert_eq!(
+        got_not.onreceive_data["attributes"]["type"],
+        json!("UMESSAGE_TYPE_NOTIFICATION")
+    );
+    assert_eq!(
+        got_not.onreceive_data["attributes"]["traceparent"],
+        json!(trace)
+    );
+}
+
+#[test]
+fn listener_aliases_reinit_and_mailbox_purge_stay_synchronized() {
+    let mut rx = AgentSession::new("rust_rx_sync", ZenohBackend::new());
+    let mut tx = AgentSession::new("rust_tx_sync", ZenohBackend::new());
+
+    let init_rx = rx.handle_message(&json!({
+        "action": "initialize_transport",
+        "data": {
+            "authority_name": "tck.sync.rx",
+            "listen_endpoints": ["tcp/127.0.0.1:0"]
+        },
+        "test_id": "sync-rx-init"
+    }));
+    assert_eq!(resp_code(&init_rx), UCode::Ok.number(), "{init_rx}");
+    let locator = rx.backend().listening_locators().expect("locators")[0].clone();
+
+    let init_tx = tx.handle_message(&json!({
+        "action": "initialize_transport",
+        "data": {
+            "authority_name": "tck.sync.tx",
+            "connect_endpoints": [locator]
+        },
+        "test_id": "sync-tx-init"
+    }));
+    assert_eq!(resp_code(&init_tx), UCode::Ok.number(), "{init_tx}");
+
+    let filter_str = json!({"source": "//tck.sync.tx/2/1/1/8001"});
+    let filter_obj = json!({
+        "authority_name": "tck.sync.tx",
+        "ue_id": 65538,
+        "ue_version_major": 1,
+        "resource_id": 32769
     });
-    let filter_key = to_json_string(&filter).expect("filter key");
-    let handle = rx_backend
-        .register_listener(&filter_key, &filter)
-        .expect("register first guard");
-    // Attach a second guard on the same registration to exercise refcounted teardown.
-    rx_backend
-        .attach_additional_guard(handle, &filter)
-        .expect("attach second refcounted guard");
-    assert_eq!(rx_backend.active_guard_count(), 2);
 
-    let topic_uri = UUri::parse(b"//tck.multi.tx/2/1/1/8002").expect("topic");
+    // 1. Register string-form filter; object-form alias MUST return ALREADY_EXISTS (no duplicate).
+    assert_eq!(
+        resp_code(&rx.handle_message(&json!({
+            "action": "registerlistener", "data": filter_str, "test_id": "a1"
+        }))),
+        UCode::Ok.number()
+    );
+    assert_eq!(
+        resp_code(&rx.handle_message(&json!({
+            "action": "registerlistener", "data": filter_obj, "test_id": "a2"
+        }))),
+        UCode::AlreadyExists.number()
+    );
+
+    // 2. Invalid URI unregister MUST return INVALID_ARGUMENT (NOT NOT_FOUND).
+    assert_eq!(
+        resp_code(&rx.handle_message(&json!({
+            "action": "unregisterlistener",
+            "data": {"source": "invalid"},
+            "test_id": "a-invalid"
+        }))),
+        UCode::InvalidArgument.number()
+    );
+
+    // 3. Unregistering via object-form alias MUST remove the string-form registration cleanly.
+    assert_eq!(
+        resp_code(&rx.handle_message(&json!({
+            "action": "unregisterlistener", "data": filter_obj, "test_id": "a-unreg-obj"
+        }))),
+        UCode::Ok.number()
+    );
+    assert_eq!(rx.active_listener_count(), 0);
+    assert_eq!(rx.backend().active_guard_count(), 0);
+
+    // 4. Re-register via object-form, send 1 publish -> EXACTLY ONE onreceive, zero duplicates.
+    assert_eq!(
+        resp_code(&rx.handle_message(&json!({
+            "action": "registerlistener", "data": filter_obj, "test_id": "a-reg-obj"
+        }))),
+        UCode::Ok.number()
+    );
+    let topic_uri = UUri::parse(b"//tck.sync.tx/2/1/1/8001").expect("topic");
     assert!(
-        tx_backend
+        tx.backend()
             .wait_for_matching_subscriber(
                 UMessageType::Publish,
                 &topic_uri,
                 None,
-                Duration::from_secs(5)
+                Duration::from_secs(5),
             )
             .expect("wait match")
     );
-
-    // Unregistering once must unregister and drop ALL guards held for this registration.
-    let unreg = rx_backend.unregister_listener(&filter_key, handle);
-    assert!(unreg.is_ok(), "{unreg:?}");
-    assert_eq!(rx_backend.active_guard_count(), 0);
-
-    // Unknown handle must fail closed with NOT_FOUND.
-    let bad_unreg = rx_backend.unregister_listener(&filter_key, ListenerHandle(999));
-    assert_eq!(bad_unreg.code, UCode::NotFound);
-
-    let send_status = tx_backend.send(
-        &json!({
-            "attributes": {
-                "type": "UMESSAGE_TYPE_PUBLISH",
-                "source": "//tck.multi.tx/2/1/1/8002",
-                "priority": "UPRIORITY_CS1",
-                "encoding": 6
-            }
-        }),
-        Some(&json!("HEX:deadbeef")),
+    assert_eq!(
+        resp_code(&tx.handle_message(&json!({
+            "action": "send",
+            "data": {
+                "attributes": {"type": "PUBLISH", "source": "//tck.sync.tx/2/1/1/8001"},
+                "payload": "HEX:1234"
+            },
+            "test_id": "a-pub-1"
+        }))),
+        UCode::Ok.number()
     );
-    assert!(send_status.is_ok(), "{send_status:?}");
-
-    let unexpected = rx_backend.recv_message_timeout(Duration::from_millis(300));
+    let got_one = rx
+        .backend()
+        .recv_message_timeout(Duration::from_secs(3))
+        .expect("single delivery");
+    assert_eq!(got_one.payload.as_deref(), Some([0x12_u8, 0x34].as_slice()));
     assert!(
-        unexpected.is_none(),
-        "no refcounted guard may survive unregister_listener: {unexpected:?}"
+        rx.backend()
+            .recv_message_timeout(Duration::from_millis(250))
+            .is_none(),
+        "alias sequence must never deliver duplicate events"
+    );
+
+    // 5. Queue an unread message, then call unregisterlistener -> queued event MUST be purged.
+    assert_eq!(
+        resp_code(&tx.handle_message(&json!({
+            "action": "send",
+            "data": {
+                "attributes": {"type": "PUBLISH", "source": "//tck.sync.tx/2/1/1/8001"},
+                "payload": "HEX:5678"
+            },
+            "test_id": "a-pub-queued-unreg"
+        }))),
+        UCode::Ok.number()
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        resp_code(&rx.handle_message(&json!({
+            "action": "unregisterlistener", "data": filter_str, "test_id": "a-unreg-purge"
+        }))),
+        UCode::Ok.number()
+    );
+    assert_eq!(
+        rx.try_pop_onreceive(),
+        None,
+        "unregister must purge pending mailbox events"
+    );
+
+    // 6. Re-register, queue an unread message, then call initialize_transport while live ->
+    //    old generation retired atomically, stale mailbox purged, re-register & unregister work cleanly.
+    assert_eq!(
+        resp_code(&rx.handle_message(&json!({
+            "action": "registerlistener", "data": filter_obj, "test_id": "r-reg-1"
+        }))),
+        UCode::Ok.number()
+    );
+    assert!(
+        tx.backend()
+            .wait_for_matching_subscriber(
+                UMessageType::Publish,
+                &topic_uri,
+                None,
+                Duration::from_secs(5),
+            )
+            .expect("wait match 2")
+    );
+    assert_eq!(
+        resp_code(&tx.handle_message(&json!({
+            "action": "send",
+            "data": {
+                "attributes": {"type": "PUBLISH", "source": "//tck.sync.tx/2/1/1/8001"},
+                "payload": "HEX:9abc"
+            },
+            "test_id": "r-pub-stale"
+        }))),
+        UCode::Ok.number()
+    );
+    std::thread::sleep(Duration::from_millis(150));
+
+    let reinit = rx.handle_message(&json!({
+        "action": "initialize_transport",
+        "data": {
+            "authority_name": "tck.sync.rx.gen2",
+            "listen_endpoints": ["tcp/127.0.0.1:0"]
+        },
+        "test_id": "r-reinit"
+    }));
+    assert_eq!(resp_code(&reinit), UCode::Ok.number(), "{reinit}");
+    assert_eq!(rx.active_listener_count(), 0);
+    assert_eq!(rx.backend().active_guard_count(), 0);
+    assert_eq!(
+        rx.try_pop_onreceive(),
+        None,
+        "stale mailbox event from retired generation must not escape after reinit"
+    );
+
+    // Post-reinit register -> unregister -> re-register must all return OK (zero 6/5/6 desync).
+    assert_eq!(
+        resp_code(&rx.handle_message(&json!({
+            "action": "registerlistener", "data": filter_obj, "test_id": "r-reg-2"
+        }))),
+        UCode::Ok.number()
+    );
+    assert_eq!(
+        resp_code(&rx.handle_message(&json!({
+            "action": "unregisterlistener", "data": filter_obj, "test_id": "r-unreg-2"
+        }))),
+        UCode::Ok.number()
+    );
+    assert_eq!(
+        resp_code(&rx.handle_message(&json!({
+            "action": "registerlistener", "data": filter_obj, "test_id": "r-reg-3"
+        }))),
+        UCode::Ok.number()
     );
 }
 

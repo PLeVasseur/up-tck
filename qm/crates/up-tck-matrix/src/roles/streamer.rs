@@ -31,7 +31,9 @@ use crate::instrumentation::{
     measure_cold_alloc_window, measure_hot_alloc_window, verify_counting_allocator_installed,
 };
 use crate::model::{TraitOp, TraitRefusalOutcome};
-use crate::process_harness::{wait_for_ready_or_cancel, write_ready_file_atomic};
+use crate::process_harness::{
+    is_worker_cancelled, wait_for_ready_or_cancel, write_ready_file_atomic,
+};
 use crate::roles::emit_worker_report;
 use crate::transports::iceoryx2::{
     SHM_MAX_PAYLOAD, aligned_shm_config, open_m03_publisher, open_m03_subscriber,
@@ -687,7 +689,7 @@ pub(crate) fn run_safety_streamer(spec_json: &str) -> Result<(), String> {
             let deadline = Instant::now() + timeout;
             let mut inherent_ready_probes = 0_u32;
             while Instant::now() < deadline {
-                if cancel.exists() {
+                if is_worker_cancelled(Some(cancel)) {
                     return Err("streamer cancelled waiting for inherent readiness".to_owned());
                 }
                 let _ = ingress_rx.inner().inner().update_connections();

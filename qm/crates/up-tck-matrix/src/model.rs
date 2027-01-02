@@ -696,21 +696,63 @@ pub struct TraitPathRefusalEvidence {
     pub requested_ingress_access_class: Option<LoanAccessClass>,
 }
 
+/// Observed Zenoh key-vs-attributes discrepancy evidence for
+/// `FaultInjectionKind::KeyMutation` (`M08`), proving the metadata bytes decode
+/// cleanly and match all non-key fields (including priority) while differing
+/// strictly in the Zenoh key expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyMutationEvidence {
+    /// Zenoh key expression actually published on the wire.
+    pub published_key_expr: String,
+    /// Canonical Zenoh key expression derived from the decoded `UAttributes`.
+    pub expected_key_expr: String,
+    /// Priority published on the outer Zenoh frame.
+    pub published_priority: i32,
+    /// Serialized `UAttributes` metadata bytes observed on the wire.
+    pub published_metadata_bytes: Vec<u8>,
+    /// Count of malformed samples dropped by the receiving Zenoh transport (`>= 1`).
+    pub malformed_dropped: u64,
+}
+
+/// Observed before/after wire frame evidence for `FaultInjectionKind::BitFlip`
+/// across a transit hop, proving identical byte length, exact 1-bit XOR at the
+/// intended payload offset, and unchanged outer metadata bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitFlipEvidence {
+    /// Source wire frame bytes committed before transit corruption.
+    pub source_frame_bytes: Vec<u8>,
+    /// Corrupted wire frame bytes observed after transit corruption.
+    pub corrupted_frame_bytes: Vec<u8>,
+    /// Expected byte offset of the single flipped bit.
+    pub expected_flip_offset: usize,
+    /// Source outer `UAttributes` metadata bytes before transit.
+    pub source_outer_metadata_bytes: Vec<u8>,
+    /// Outer `UAttributes` metadata bytes observed after transit.
+    pub observed_outer_metadata_bytes: Vec<u8>,
+}
+
 /// Observed settlement and slot-recovery evidence for `CancelBeforeExposure`
 /// and `CancelAfterExposure` fault checks (`M08`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CancelRecoveryEvidence {
-    /// Whether exposure was uncertain (`false` = `NotExposed`/`Cancelled`;
-    /// `true` = `Uncertain`/`AckLost`/`Unknown`).
+    /// Observed post-cancel `SendFuture` exposure witness (`false` =
+    /// `Exposure::NotExposed`, `true` = `Exposure::Uncertain`).
     pub uncertain_exposure: bool,
     /// Number of Classic send attempts executed for the cancelled frame (`1`, zero retry).
     pub cancelled_frame_attempts: u32,
-    /// Kernel loss count recorded for the expected settlement cause (`1`).
-    pub expected_loss_count: u64,
+    /// Number of inner transport handoffs executed for the cancelled frame
+    /// (`0` for `CancelBeforeExposure`, `1` for `CancelAfterExposure`).
+    pub cancelled_frame_handoffs: u32,
+    /// Number of cancelled-frame observations on the final safety receiver
+    /// (`0` for `CancelBeforeExposure`, `1` for `CancelAfterExposure`).
+    pub first_frame_receiver_observations: u32,
+    /// Honest aggregate kernel `ForwardError::Failed` loss count (`1`).
+    /// (`UStreamerKernel::losses` groups all `Failed { .. }` statuses into one bucket.)
+    pub aggregate_failed_loss_count: u64,
     /// Whether kernel slots (`occupied`, `awaiting_release`, `has_internal_fault`)
-    /// were all cleanly zero after cancellation.
+    /// were all cleanly zero after cancellation and follow-up delivery.
     pub kernel_slots_clean: bool,
-    /// Number of subsequent follow-up frames delivered cleanly end-to-end (`>= 1`).
+    /// Number of subsequent follow-up frames delivered cleanly end-to-end (`1`).
     pub followup_deliveries: u32,
 }
 
@@ -775,6 +817,12 @@ pub struct FaultCheckEvidence {
     /// Required for `FaultInjectionKind::CancelBeforeExposure` and
     /// `FaultInjectionKind::CancelAfterExposure`: settlement and slot-recovery evidence.
     pub cancel_recovery: Option<CancelRecoveryEvidence>,
+    /// Required for `FaultInjectionKind::KeyMutation`: exact published vs expected
+    /// Zenoh key expression and decodable consistent metadata evidence.
+    pub key_mutation: Option<KeyMutationEvidence>,
+    /// Required for Black-Channel `FaultInjectionKind::BitFlip`: exact before/after
+    /// wire frame length, 1-bit XOR offset, and unchanged outer metadata evidence.
+    pub bit_flip: Option<BitFlipEvidence>,
     /// Diagnostic detail captured during the break-test.
     pub detail: String,
 }

@@ -586,6 +586,8 @@ mod tests {
                                 }),
                             replay_window: None,
                             cancel_recovery: None,
+                            key_mutation: None,
+                            bit_flip: None,
                             detail: "rejected".to_owned(),
                         })
                         .collect(),
@@ -697,6 +699,8 @@ mod tests {
                                 }),
                             replay_window: None,
                             cancel_recovery: None,
+                            key_mutation: None,
+                            bit_flip: None,
                             detail: "rejected".to_owned(),
                         })
                         .collect(),

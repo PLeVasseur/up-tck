@@ -3,6 +3,7 @@
 //! Real loopback `TcpListener` integration tests and planted-bug break-tests for `up-tck-agent`,
 //! aligned with upstream Behave field names (`authority_name`, nested `data.payload`).
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::process::Command;
@@ -11,7 +12,9 @@ use std::time::Duration;
 
 use up_tck_agent::cli::TransportKind;
 use up_tck_agent::json::{FrameError, JsonError, JsonValue, parse_json};
-use up_tck_agent::protocol::{AgentSession, ListenerHandle, Status, TransportBackend, UCode};
+use up_tck_agent::protocol::{
+    AgentSession, ListenerHandle, Status, TransportBackend, UCode, canonical_filter_key,
+};
 use up_tck_agent::runner::{RunConfig, RunnerError, connect_and_run};
 
 #[derive(Debug)]
@@ -20,6 +23,7 @@ struct RecordingBackend {
     next_handle: u64,
     initialized_count: usize,
     sent_payloads: Vec<Option<JsonValue>>,
+    active_listeners: BTreeMap<String, ListenerHandle>,
     registered_filters: Vec<(String, ListenerHandle)>,
     unregistered_filters: Vec<(String, ListenerHandle)>,
 }
@@ -31,6 +35,7 @@ impl RecordingBackend {
             next_handle: 1,
             initialized_count: 0,
             sent_payloads: Vec::new(),
+            active_listeners: BTreeMap::new(),
             registered_filters: Vec::new(),
             unregistered_filters: Vec::new(),
         }
@@ -44,6 +49,7 @@ impl TransportBackend for RecordingBackend {
 
     fn initialize_transport(&mut self, _data: &JsonValue) -> Status {
         self.initialized_count += 1;
+        self.active_listeners.clear();
         Status::ok()
     }
 
@@ -52,22 +58,38 @@ impl TransportBackend for RecordingBackend {
         Status::ok()
     }
 
-    fn register_listener(
-        &mut self,
-        filter_key: &str,
-        _data: &JsonValue,
-    ) -> Result<ListenerHandle, Status> {
+    fn register_listener(&mut self, data: &JsonValue) -> Result<ListenerHandle, Status> {
+        let filter_key = canonical_filter_key(data)?;
+        if self.active_listeners.contains_key(&filter_key) {
+            return Err(Status::error(
+                UCode::AlreadyExists,
+                format!("listener already registered for filter {filter_key}"),
+            ));
+        }
         let handle = ListenerHandle(self.next_handle);
         self.next_handle += 1;
-        self.registered_filters
-            .push((filter_key.to_owned(), handle));
+        self.active_listeners.insert(filter_key.clone(), handle);
+        self.registered_filters.push((filter_key, handle));
         Ok(handle)
     }
 
-    fn unregister_listener(&mut self, filter_key: &str, handle: ListenerHandle) -> Status {
-        self.unregistered_filters
-            .push((filter_key.to_owned(), handle));
+    fn unregister_listener(&mut self, data: &JsonValue) -> Status {
+        let filter_key = match canonical_filter_key(data) {
+            Ok(k) => k,
+            Err(status) => return status,
+        };
+        let Some(handle) = self.active_listeners.remove(&filter_key) else {
+            return Status::error(
+                UCode::NotFound,
+                format!("no active listener guard found for filter {filter_key}"),
+            );
+        };
+        self.unregistered_filters.push((filter_key, handle));
         Status::ok()
+    }
+
+    fn active_listener_count(&self) -> usize {
+        self.active_listeners.len()
     }
 }
 

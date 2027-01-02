@@ -10,17 +10,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use up_core::EncodingId;
 use up_core::attributes::EncodingClass;
 use up_core::frame::LoanAccessClass;
+use up_core::wire::WireCodec;
+use up_core::{EncodingId, UAttributes};
+use up_transport_zenoh::build_publish_key_expr;
+use up_wire_protobuf_core::ProtobufAttributesCodec;
 
 use crate::capability::{evaluate_capability_conformance, summarize_capabilities};
 use crate::catalog::matrix_catalog;
 use crate::model::{
     ApiPassExpectation, BoardSummary, CapabilityConformanceRow, FailReason, FaultEgressRule,
     FaultInjectionKind, HopInstrumentation, MatrixRowResult, MatrixRowSpec, ProbeEvidence,
-    ProbeOutcome, RefusalEgressRule, ReplayWindowRule, RequiredFaultSpec, RowStatus, SubcaseKind,
-    SubcaseObservation, SubcaseProtection, SubcaseSpec, TraitOp, TraitRefusalOutcome,
+    ProbeOutcome, RefusalEgressRule, ReplayWindowRule, RequiredFaultSpec, RowCategory, RowStatus,
+    SubcaseKind, SubcaseObservation, SubcaseProtection, SubcaseSpec, TraitOp, TraitRefusalOutcome,
     VerificationStatus, VerificationTool,
 };
 
@@ -322,7 +325,8 @@ fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
 
     for check in &ev.planted_fault_checks {
         let req = expected_faults[&check.fault];
-        if let Err(reason) = score_fault_check(spec.api_pass_expectation, req, check) {
+        if let Err(reason) = score_fault_check(spec.category, spec.api_pass_expectation, req, check)
+        {
             return fail(reason);
         }
     }
@@ -342,6 +346,7 @@ fn score_evidence(spec: &MatrixRowSpec, ev: &ProbeEvidence) -> RowStatus {
 }
 
 fn score_fault_check(
+    row_category: RowCategory,
     row_expectation: ApiPassExpectation,
     req: RequiredFaultSpec,
     check: &crate::model::FaultCheckEvidence,
@@ -538,22 +543,208 @@ fn score_fault_check(
             });
         };
         let expect_uncertain = req.fault == FaultInjectionKind::CancelAfterExposure;
+        let expected_handoffs = u32::from(expect_uncertain);
+        let expected_first_rx = u32::from(expect_uncertain);
         if rec.uncertain_exposure != expect_uncertain
             || rec.cancelled_frame_attempts != 1
-            || rec.expected_loss_count != 1
+            || rec.cancelled_frame_handoffs != expected_handoffs
+            || rec.first_frame_receiver_observations != expected_first_rx
+            || rec.aggregate_failed_loss_count != 1
             || !rec.kernel_slots_clean
-            || rec.followup_deliveries == 0
+            || rec.followup_deliveries != 1
         {
             return Err(FailReason::FalseGreenDetected {
                 fault: check.fault,
                 detail: format!(
-                    "cancel_recovery contract violated: uncertain={} (expected {}), attempts={} (expected 1), loss_count={} (expected 1), slots_clean={}, followup_deliveries={} ({})",
+                    "cancel_recovery contract violated: uncertain={} (expected {}), attempts={} (expected 1), handoffs={} (expected {}), first_rx={} (expected {}), aggregate_loss={} (expected 1), slots_clean={}, followup_deliveries={} (expected 1) ({})",
                     rec.uncertain_exposure,
                     expect_uncertain,
                     rec.cancelled_frame_attempts,
-                    rec.expected_loss_count,
+                    rec.cancelled_frame_handoffs,
+                    expected_handoffs,
+                    rec.first_frame_receiver_observations,
+                    expected_first_rx,
+                    rec.aggregate_failed_loss_count,
                     rec.kernel_slots_clean,
                     rec.followup_deliveries,
+                    check.detail
+                ),
+            });
+        }
+    }
+
+    if req.fault == FaultInjectionKind::KeyMutation {
+        let Some(km) = check.key_mutation.as_ref() else {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "missing key_mutation evidence proving decodable metadata and exact keyexpr discrepancy ({})",
+                    check.detail
+                ),
+            });
+        };
+        if km.malformed_dropped == 0
+            || km.published_key_expr.is_empty()
+            || km.expected_key_expr.is_empty()
+            || km.published_key_expr == km.expected_key_expr
+            || km.published_metadata_bytes.is_empty()
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "key_mutation evidence invalid: malformed_dropped={} published_key='{}' expected_key='{}' meta_len={} ({})",
+                    km.malformed_dropped,
+                    km.published_key_expr,
+                    km.expected_key_expr,
+                    km.published_metadata_bytes.len(),
+                    check.detail
+                ),
+            });
+        }
+        let mut decoded_attrs = UAttributes::<0, 0>::EMPTY;
+        if let Err(code) = ProtobufAttributesCodec::<0, 0>::CURRENT
+            .decode_into(&km.published_metadata_bytes, &mut decoded_attrs)
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "key_mutation published_metadata_bytes failed ProtobufAttributesCodec decode ({code:?}; {})",
+                    check.detail
+                ),
+            });
+        }
+        let attrs_ref = decoded_attrs.as_attributes_ref();
+        if let Err(err) = attrs_ref.validate(true) {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "key_mutation decoded UAttributes failed validation ({err:?}; {})",
+                    check.detail
+                ),
+            });
+        }
+        if attrs_ref.priority != km.published_priority {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "key_mutation priority mismatch: outer frame priority={} vs decoded metadata priority={} ({})",
+                    km.published_priority, attrs_ref.priority, check.detail
+                ),
+            });
+        }
+        let (Some(kind), Some(source)) = (attrs_ref.kind, attrs_ref.source) else {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "key_mutation decoded attributes missing kind or source ({})",
+                    check.detail
+                ),
+            });
+        };
+        let local_auth = if source.has_unnamed_authority() {
+            "local"
+        } else {
+            source.authority().as_str()
+        };
+        let derived_key = match build_publish_key_expr(local_auth, kind, source, attrs_ref.sink) {
+            Ok(key) => key,
+            Err(err) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "key_mutation failed deriving canonical keyexpr from decoded attributes ({err}; {})",
+                        check.detail
+                    ),
+                });
+            }
+        };
+        if derived_key != km.expected_key_expr || km.published_key_expr == derived_key {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "key_mutation keyexpr mismatch: published='{}' reported_expected='{}' derived_expected='{}' ({})",
+                    km.published_key_expr, km.expected_key_expr, derived_key, check.detail
+                ),
+            });
+        }
+    }
+
+    if req.fault == FaultInjectionKind::BitFlip
+        && (row_category == RowCategory::CrossDomainBlackChannel || check.bit_flip.is_some())
+    {
+        let Some(bf) = check.bit_flip.as_ref() else {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "missing bit_flip before/after wire frame evidence ({})",
+                    check.detail
+                ),
+            });
+        };
+        if bf.source_frame_bytes.is_empty()
+            || bf.source_frame_bytes.len() != bf.corrupted_frame_bytes.len()
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "bit_flip frame length mismatch: source={} corrupted={} ({})",
+                    bf.source_frame_bytes.len(),
+                    bf.corrupted_frame_bytes.len(),
+                    check.detail
+                ),
+            });
+        }
+        let mut diffs = Vec::new();
+        for (idx, (&a, &b)) in bf
+            .source_frame_bytes
+            .iter()
+            .zip(bf.corrupted_frame_bytes.iter())
+            .enumerate()
+        {
+            if a != b {
+                diffs.push((idx, a ^ b));
+            }
+        }
+        if diffs.len() != 1 || diffs[0].0 != bf.expected_flip_offset || diffs[0].1.count_ones() != 1
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "bit_flip expected exact 1-bit XOR at offset {}, observed diffs={diffs:?} ({})",
+                    bf.expected_flip_offset, check.detail
+                ),
+            });
+        }
+        if bf.source_outer_metadata_bytes.is_empty()
+            || bf.source_outer_metadata_bytes != bf.observed_outer_metadata_bytes
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "bit_flip outer metadata missing or mutated: source_len={} observed_len={} ({})",
+                    bf.source_outer_metadata_bytes.len(),
+                    bf.observed_outer_metadata_bytes.len(),
+                    check.detail
+                ),
+            });
+        }
+        let mut decoded_meta = UAttributes::<0, 0>::EMPTY;
+        if let Err(code) = ProtobufAttributesCodec::<0, 0>::CURRENT
+            .decode_into(&bf.source_outer_metadata_bytes, &mut decoded_meta)
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "bit_flip outer metadata failed decode ({code:?}; {})",
+                    check.detail
+                ),
+            });
+        }
+        if let Err(err) = decoded_meta.as_attributes_ref().validate(true) {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "bit_flip outer metadata failed validation ({err:?}; {})",
                     check.detail
                 ),
             });
@@ -854,11 +1045,13 @@ fn score_positive_subcase(
                 detail: "missing black_channel_frames evidence".to_owned(),
             });
         };
-        if bc.first_shm_egress_bytes.is_empty() || bc.last_shm_ingress_bytes.is_empty() {
+        if bc.first_shm_egress_bytes.len() != expected_wire_len
+            || bc.last_shm_ingress_bytes.len() != expected_wire_len
+        {
             return Err(FailReason::BlackChannelFrameMissingOrMismatch {
                 subcase_id: obs.subcase_id.clone(),
                 detail: format!(
-                    "black_channel_frames slices must be non-empty (first_shm_egress_len={}, last_shm_ingress_len={})",
+                    "black_channel_frames wire length mismatch: expected {expected_wire_len}, first_shm_egress_len={}, last_shm_ingress_len={}",
                     bc.first_shm_egress_bytes.len(),
                     bc.last_shm_ingress_bytes.len()
                 ),
@@ -873,6 +1066,19 @@ fn score_positive_subcase(
                     bc.last_shm_ingress_bytes.len()
                 ),
             });
+        }
+        if contract.expected_wire_extent.is_none() {
+            let overhead = contract.protection.envelope_overhead_bytes();
+            let frame_payload = bc.first_shm_egress_bytes.get(overhead..);
+            if frame_payload != Some(obs.expected_payload_bytes.as_slice()) {
+                return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                    subcase_id: obs.subcase_id.clone(),
+                    detail: format!(
+                        "black_channel_frames payload slice after {overhead}-byte envelope does not match expected {} application payload bytes",
+                        obs.expected_payload_bytes.len()
+                    ),
+                });
+            }
         }
         if bc.first_outer_metadata_bytes.is_empty() || bc.last_outer_metadata_bytes.is_empty() {
             return Err(FailReason::BlackChannelFrameMissingOrMismatch {
@@ -891,6 +1097,34 @@ fn score_positive_subcase(
                     "first outer metadata ({} bytes) does not match last outer metadata ({} bytes)",
                     bc.first_outer_metadata_bytes.len(),
                     bc.last_outer_metadata_bytes.len()
+                ),
+            });
+        }
+        let mut decoded_meta = UAttributes::<0, 0>::EMPTY;
+        if let Err(code) = ProtobufAttributesCodec::<0, 0>::CURRENT
+            .decode_into(&bc.first_outer_metadata_bytes, &mut decoded_meta)
+        {
+            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                detail: format!(
+                    "black_channel_frames outer metadata failed ProtobufAttributesCodec decode ({code:?})"
+                ),
+            });
+        }
+        let attrs_ref = decoded_meta.as_attributes_ref();
+        if let Err(err) = attrs_ref.validate(true) {
+            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                detail: format!("black_channel_frames decoded UAttributes invalid ({err:?})"),
+            });
+        }
+        if attrs_ref.encoding.map(|e| e.0) != obs.observed_encoding_id {
+            return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                subcase_id: obs.subcase_id.clone(),
+                detail: format!(
+                    "black_channel_frames decoded metadata encoding {:?} does not match observed_encoding_id {:?}",
+                    attrs_ref.encoding.map(|e| e.0),
+                    obs.observed_encoding_id
                 ),
             });
         }
@@ -1311,13 +1545,25 @@ mod tests {
     use crate::catalog::MATRIX_ROW_COUNT;
     use crate::instrumentation::PointerIdentityObservation;
     use crate::model::{
-        AbortScrubEvidence, BlackChannelFrameEvidence, CancelRecoveryEvidence,
+        AbortScrubEvidence, BitFlipEvidence, BlackChannelFrameEvidence, CancelRecoveryEvidence,
         CapabilityConformanceStatus, DeliveryObservation, FaultCheckEvidence, HopInstrumentation,
-        RefusalCause, ReplayWindowSnapshot, RowCategory, STANDING_DISCLOSURES, TraitOp,
-        TraitPathRefusalEvidence, TraitRefusalOutcome, VerificationStatus, VerificationTool,
+        KeyMutationEvidence, RefusalCause, ReplayWindowSnapshot, RowCategory, STANDING_DISCLOSURES,
+        TraitOp, TraitPathRefusalEvidence, TraitRefusalOutcome, VerificationStatus,
+        VerificationTool,
     };
-    use crate::wires::e2e::PROTOBUF_E2E_PROFILE1_ENCODING;
-    use crate::wires::protobuf::PROTOBUF_ENCODING;
+    use crate::wires::e2e::{PROTOBUF_E2E_PROFILE1_ENCODING, topic_payload_flip_offset};
+    use crate::wires::protobuf::{
+        PROTOBUF_ENCODING, build_publish_attributes, build_topic_uri, encode_attributes_wire,
+        uuid_v7_at_ms,
+    };
+
+    fn test_publish_metadata_bytes(resource_id: u16, encoding: u16) -> Vec<u8> {
+        let topic = build_topic_uri(b"veh.tck", 0x10AB, 1, 1, resource_id).expect("topic");
+        let uuid = uuid_v7_at_ms(1_798_851_970_000, 0x42);
+        let attrs =
+            build_publish_attributes(uuid, &topic, EncodingId(encoding), 5_000).expect("attrs");
+        encode_attributes_wire(&attrs).expect("encode attrs")
+    }
 
     fn row_by_id(id: &str) -> MatrixRowSpec {
         matrix_catalog()
@@ -1413,11 +1659,12 @@ mod tests {
             } => {
                 let wire_len = expected_wire_extent
                     .unwrap_or_else(|| payload.len() + protection.envelope_overhead_bytes());
-                let observed_encoding_id = Some(match (expected_encoding_id, protection) {
+                let encoding = match (expected_encoding_id, protection) {
                     (Some(enc), _) => enc,
                     (None, SubcaseProtection::Plain) => PROTOBUF_ENCODING.0,
                     (None, SubcaseProtection::E2eProfile1) => PROTOBUF_E2E_PROFILE1_ENCODING.0,
-                });
+                };
+                let observed_encoding_id = Some(encoding);
                 let data_id = match protection {
                     SubcaseProtection::Plain => None,
                     SubcaseProtection::E2eProfile1 => Some(0x1234_5678),
@@ -1440,8 +1687,13 @@ mod tests {
                     })
                     .collect();
                 let black_channel_frames = if require_black_channel_frame_match {
-                    let frame = format!("e2e-protected-frame-for-{}", spec.id).into_bytes();
-                    let meta = format!("outer-attributes-meta-for-{}", spec.id).into_bytes();
+                    let overhead = protection.envelope_overhead_bytes();
+                    let mut frame = vec![0xA5_u8; overhead];
+                    frame.extend_from_slice(&payload);
+                    if frame.len() < wire_len {
+                        frame.resize(wire_len, 0_u8);
+                    }
+                    let meta = test_publish_metadata_bytes(0x8001, encoding);
                     Some(BlackChannelFrameEvidence {
                         first_shm_egress_bytes: frame.clone(),
                         last_shm_ingress_bytes: frame,
@@ -1555,18 +1807,70 @@ mod tests {
                         FaultInjectionKind::CancelBeforeExposure => Some(CancelRecoveryEvidence {
                             uncertain_exposure: false,
                             cancelled_frame_attempts: 1,
-                            expected_loss_count: 1,
+                            cancelled_frame_handoffs: 0,
+                            first_frame_receiver_observations: 0,
+                            aggregate_failed_loss_count: 1,
                             kernel_slots_clean: true,
                             followup_deliveries: 1,
                         }),
                         FaultInjectionKind::CancelAfterExposure => Some(CancelRecoveryEvidence {
                             uncertain_exposure: true,
                             cancelled_frame_attempts: 1,
-                            expected_loss_count: 1,
+                            cancelled_frame_handoffs: 1,
+                            first_frame_receiver_observations: 1,
+                            aggregate_failed_loss_count: 1,
                             kernel_slots_clean: true,
                             followup_deliveries: 1,
                         }),
                         _ => None,
+                    },
+                    key_mutation: if req.fault == FaultInjectionKind::KeyMutation {
+                        let pub_topic =
+                            build_topic_uri(b"veh.tck", 0x10AB, 1, 1, 0x8001).expect("pub topic");
+                        let exp_topic =
+                            build_topic_uri(b"veh.tck", 0x10AB, 1, 1, 0x8000).expect("exp topic");
+                        let meta =
+                            test_publish_metadata_bytes(0x8000, PROTOBUF_E2E_PROFILE1_ENCODING.0);
+                        Some(KeyMutationEvidence {
+                            published_key_expr: build_publish_key_expr(
+                                "veh.tck",
+                                up_core::UMessageType::Publish,
+                                &pub_topic,
+                                None,
+                            )
+                            .expect("pub key"),
+                            expected_key_expr: build_publish_key_expr(
+                                "veh.tck",
+                                up_core::UMessageType::Publish,
+                                &exp_topic,
+                                None,
+                            )
+                            .expect("exp key"),
+                            published_priority: up_core::UPriority::CS1.to_i32(),
+                            published_metadata_bytes: meta,
+                            malformed_dropped: 1,
+                        })
+                    } else {
+                        None
+                    },
+                    bit_flip: if req.fault == FaultInjectionKind::BitFlip
+                        && spec.category == RowCategory::CrossDomainBlackChannel
+                    {
+                        let flip_offset = topic_payload_flip_offset();
+                        let source_frame = vec![0x5A_u8; flip_offset + 16];
+                        let mut corrupted_frame = source_frame.clone();
+                        corrupted_frame[flip_offset] ^= 0x01;
+                        let meta =
+                            test_publish_metadata_bytes(0x8001, PROTOBUF_E2E_PROFILE1_ENCODING.0);
+                        Some(BitFlipEvidence {
+                            source_frame_bytes: source_frame,
+                            corrupted_frame_bytes: corrupted_frame,
+                            expected_flip_offset: flip_offset,
+                            source_outer_metadata_bytes: meta.clone(),
+                            observed_outer_metadata_bytes: meta,
+                        })
+                    } else {
+                        None
                     },
                     detail: "injected fault rejected with expected cause".to_owned(),
                 })
@@ -3098,10 +3402,93 @@ mod tests {
             .unwrap()
             .followup_deliveries = 0;
         assert!(matches!(
-            evaluate_row(m08, ProbeOutcome::Executed(stranded)).status,
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(stranded)).status,
             RowStatus::Fail {
                 reason: FailReason::FalseGreenDetected {
                     fault: FaultInjectionKind::CancelBeforeExposure,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // Truncated 1-byte black_channel_frames vector MUST FAIL (rejects short-frame / short-worker).
+        let mut short_frame = passing_evidence_for(&m08);
+        let bc = short_frame.subcases[0]
+            .black_channel_frames
+            .as_mut()
+            .unwrap();
+        bc.first_shm_egress_bytes.truncate(1);
+        bc.last_shm_ingress_bytes.truncate(1);
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(short_frame)).status,
+            RowStatus::Fail {
+                reason: FailReason::BlackChannelFrameMissingOrMismatch { .. },
+                ..
+            }
+        ));
+
+        // Truncated bit_flip frame (bitflip-truncate) MUST FAIL.
+        let mut trunc_bf = passing_evidence_for(&m08);
+        let bf = trunc_bf
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::BitFlip)
+            .unwrap()
+            .bit_flip
+            .as_mut()
+            .unwrap();
+        bf.corrupted_frame_bytes = bf.source_frame_bytes.clone();
+        bf.corrupted_frame_bytes.pop();
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(trunc_bf)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::BitFlip,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // KeyMutation with priority mismatch (key-priority) MUST FAIL.
+        let mut km_prio = passing_evidence_for(&m08);
+        let km = km_prio
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::KeyMutation)
+            .unwrap()
+            .key_mutation
+            .as_mut()
+            .unwrap();
+        km.published_priority = up_core::UPriority::CS2.to_i32();
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(km_prio)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::KeyMutation,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // KeyMutation with undecodable metadata 0xff (key-invalid) MUST FAIL.
+        let mut km_inv = passing_evidence_for(&m08);
+        km_inv
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::KeyMutation)
+            .unwrap()
+            .key_mutation
+            .as_mut()
+            .unwrap()
+            .published_metadata_bytes = vec![0xff];
+        assert!(matches!(
+            evaluate_row(m08, ProbeOutcome::Executed(km_inv)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::KeyMutation,
                     ..
                 },
                 ..

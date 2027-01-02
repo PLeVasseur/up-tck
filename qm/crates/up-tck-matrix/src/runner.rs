@@ -17,19 +17,25 @@ use std::time::Duration;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use up_core::frame::LoanAccessClass;
+use up_core::{EncodingId, UMessageType, UUID};
+use up_rust::WireDecoder;
+use up_transport_zenoh::build_publish_key_expr;
+use up_wire_e2e::FrameKind;
+use up_wire_protobuf::ProtobufAttributesCodec as QmProtobufAttributesCodec;
 
 use crate::catalog::matrix_catalog;
 use crate::evaluator::evaluate_row;
 use crate::instrumentation::RxApiCounters;
 use crate::model::{
-    AbortScrubEvidence, BlackChannelFrameEvidence, CancelRecoveryEvidence, DeliveryObservation,
-    FaultCheckEvidence, FaultInjectionKind, HopInstrumentation, MatrixRowResult, MatrixRowSpec,
-    ProbeEvidence, ProbeOutcome, RefusalCause, SubcaseKind, SubcaseObservation, SubcaseProtection,
-    TraitOp, TraitPathRefusalEvidence, TraitRefusalOutcome, VerificationTool,
+    AbortScrubEvidence, BitFlipEvidence, BlackChannelFrameEvidence, CancelRecoveryEvidence,
+    DeliveryObservation, FaultCheckEvidence, FaultInjectionKind, HopInstrumentation,
+    KeyMutationEvidence, MatrixRowResult, MatrixRowSpec, ProbeEvidence, ProbeOutcome, RefusalCause,
+    SubcaseKind, SubcaseObservation, SubcaseProtection, TraitOp, TraitPathRefusalEvidence,
+    TraitRefusalOutcome, VerificationTool,
 };
 use crate::process_harness::{
-    ChildKillGuard, PrivateTempDir, decode_hex, next_fresh_nonce, resolve_self_matrix_binary,
-    wait_group_bounded_with_cancel,
+    ChildKillGuard, PrivateTempDir, WORKER_STDIN_SHUTDOWN_ENV, decode_hex, next_fresh_nonce,
+    resolve_self_matrix_binary, shutdown_remaining_workers, wait_group_bounded_with_cancel,
 };
 use crate::roles::WORKER_REPORT_PREFIX;
 use crate::roles::endpoint::{
@@ -37,7 +43,7 @@ use crate::roles::endpoint::{
     SenderMode,
 };
 use crate::roles::qm_streamer::{
-    QmEgressMode, QmIngressMode, QmStreamerEgressReport, QmStreamerEgressSpec,
+    ObservedExposure, QmEgressMode, QmIngressMode, QmStreamerEgressReport, QmStreamerEgressSpec,
     QmStreamerIngressReport, QmStreamerIngressSpec,
 };
 use crate::roles::streamer::{SafetyStreamerReport, SafetyStreamerSpec, StreamerMode};
@@ -46,6 +52,7 @@ use crate::scenario::{
     TopologyKind, WireKind, load_scenario_file,
 };
 use crate::transports::iceoryx2::prepare_shm_subdir;
+use crate::wires::e2e::topic_payload_flip_offset;
 use crate::wires::native::{
     NATIVE_COVERED_SPANS, NATIVE_E2E_PROFILE1_ENCODING, NATIVE_PLAIN_ENCODING,
     NATIVE_PROTECTED_OUTER_LEN, NATIVE_VALUE_ALIGN, NATIVE_VALUE_SIZE, build_native_value_bytes,
@@ -69,21 +76,62 @@ const STREAMER_INGRESS_ORIGIN: u32 = 2;
 const STREAMER_EGRESS_ORIGIN: u32 = 3;
 const STREAMER_RECEIVER_ORIGIN: u32 = 4;
 
-fn spawn_role<S: Serialize>(
-    bin: &Path,
-    role: &str,
-    spec: &S,
-    any_worker_started: &mut bool,
-) -> Result<ChildKillGuard, String> {
-    let json = serde_json::to_string(spec).map_err(|e| format!("serialize {role}: {e}"))?;
+fn spawn_role_json(bin: &Path, role: &str, json: &str) -> Result<ChildKillGuard, String> {
     let child = Command::new(bin)
-        .args(["--internal-scenario-worker", role, &json])
+        .args(["--internal-scenario-worker", role, json])
+        .env(WORKER_STDIN_SHUTDOWN_ENV, "1")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn '{role}': {e}"))?;
-    *any_worker_started = true;
     Ok(ChildKillGuard::new(child))
+}
+
+/// Spawns a complete multi-process worker cohort atomically with respect to
+/// `VerificationTool::TwoProc` credit and cooperative SHM cleanup:
+/// - If any worker fails to spawn partway through (for example `EMFILE` after
+///   the first worker already started), every already-spawned sibling is routed
+///   through cooperative shutdown (stdin EOF + cancel file before `SIGKILL`) and
+///   `any_complete_cohort_launched` is NOT set.
+/// - Only once ALL required workers have spawned with pairwise distinct OS PIDs
+///   distinct from the harness PID is `any_complete_cohort_launched` set to `true`.
+fn spawn_cohort(
+    bin: &Path,
+    cancel_path: &Path,
+    specs: &[(&'static str, &str, String)],
+    any_complete_cohort_launched: &mut bool,
+) -> Result<Vec<(&'static str, ChildKillGuard)>, String> {
+    let mut spawned: Vec<(&'static str, ChildKillGuard)> = Vec::with_capacity(specs.len());
+    let mut seen_pids = BTreeSet::from([std::process::id()]);
+    for (label, role, json) in specs {
+        match spawn_role_json(bin, role, json) {
+            Ok(guard) => {
+                let pid = guard.pid();
+                spawned.push((*label, guard));
+                if !seen_pids.insert(pid) {
+                    shutdown_remaining_workers(&mut spawned, &[], Some(cancel_path));
+                    return Err(format!(
+                        "distinct OS PID invariant violated while launching cohort: duplicate pid={pid} on '{label}'"
+                    ));
+                }
+            }
+            Err(err) => {
+                if !spawned.is_empty() {
+                    shutdown_remaining_workers(&mut spawned, &[], Some(cancel_path));
+                }
+                return Err(err);
+            }
+        }
+    }
+    if spawned.len() == specs.len() && !spawned.is_empty() {
+        *any_complete_cohort_launched = true;
+    }
+    Ok(spawned)
+}
+
+fn serialize_role_spec<S: Serialize>(role: &str, spec: &S) -> Result<String, String> {
+    serde_json::to_string(spec).map_err(|e| format!("serialize {role}: {e}"))
 }
 
 fn requested_ingress_access_class_from_counters(
@@ -137,27 +185,27 @@ fn run_direct_pair(
     cancel_path: &Path,
     rx_spec: &SafetyReceiverSpec,
     tx_spec: &SafetySenderSpec,
-    any_worker_started: &mut bool,
+    any_complete_cohort_launched: &mut bool,
 ) -> Result<(SafetyReceiverReport, SafetySenderReport), String> {
     verify_distinct_origins(&[
         ("safety-sender(config)", tx_spec.origin, tx_spec.origin),
         ("safety-receiver(config)", rx_spec.origin, rx_spec.origin),
     ])?;
 
-    let outs = wait_group_bounded_with_cancel(
-        vec![
-            (
-                "safety-receiver",
-                spawn_role(bin, "safety-receiver", rx_spec, any_worker_started)?,
-            ),
-            (
-                "safety-sender",
-                spawn_role(bin, "safety-sender", tx_spec, any_worker_started)?,
-            ),
-        ],
-        Some(cancel_path),
-        DIRECT_TIMEOUT,
-    )?;
+    let specs = [
+        (
+            "safety-receiver",
+            "safety-receiver",
+            serialize_role_spec("safety-receiver", rx_spec)?,
+        ),
+        (
+            "safety-sender",
+            "safety-sender",
+            serialize_role_spec("safety-sender", tx_spec)?,
+        ),
+    ];
+    let cohort = spawn_cohort(bin, cancel_path, &specs, any_complete_cohort_launched)?;
+    let outs = wait_group_bounded_with_cancel(cohort, Some(cancel_path), DIRECT_TIMEOUT)?;
     let [rx_out, tx_out]: [_; 2] = outs.try_into().map_err(|_| "expected 2 outputs")?;
     let rx: SafetyReceiverReport = parse_report(&rx_out.stdout, "safety-receiver")?;
     let tx: SafetySenderReport = parse_report(&tx_out.stdout, "safety-sender")?;
@@ -178,7 +226,7 @@ fn run_streamer_triple(
     rx_spec: &SafetyReceiverSpec,
     streamer_spec: &SafetyStreamerSpec,
     tx_spec: &SafetySenderSpec,
-    any_worker_started: &mut bool,
+    any_complete_cohort_launched: &mut bool,
 ) -> Result<
     (
         SafetyReceiverReport,
@@ -202,24 +250,25 @@ fn run_streamer_triple(
         ("safety-receiver(config)", rx_spec.origin, rx_spec.origin),
     ])?;
 
-    let outs = wait_group_bounded_with_cancel(
-        vec![
-            (
-                "safety-receiver",
-                spawn_role(bin, "safety-receiver", rx_spec, any_worker_started)?,
-            ),
-            (
-                "safety-streamer",
-                spawn_role(bin, "safety-streamer", streamer_spec, any_worker_started)?,
-            ),
-            (
-                "safety-sender",
-                spawn_role(bin, "safety-sender", tx_spec, any_worker_started)?,
-            ),
-        ],
-        Some(cancel_path),
-        STREAMER_TIMEOUT,
-    )?;
+    let specs = [
+        (
+            "safety-receiver",
+            "safety-receiver",
+            serialize_role_spec("safety-receiver", rx_spec)?,
+        ),
+        (
+            "safety-streamer",
+            "safety-streamer",
+            serialize_role_spec("safety-streamer", streamer_spec)?,
+        ),
+        (
+            "safety-sender",
+            "safety-sender",
+            serialize_role_spec("safety-sender", tx_spec)?,
+        ),
+    ];
+    let cohort = spawn_cohort(bin, cancel_path, &specs, any_complete_cohort_launched)?;
+    let outs = wait_group_bounded_with_cancel(cohort, Some(cancel_path), STREAMER_TIMEOUT)?;
     let [rx_out, st_out, tx_out]: [_; 3] = outs.try_into().map_err(|_| "expected 3 outputs")?;
     let rx: SafetyReceiverReport = parse_report(&rx_out.stdout, "safety-receiver")?;
     let st: SafetyStreamerReport = parse_report(&st_out.stdout, "safety-streamer")?;
@@ -257,7 +306,7 @@ fn run_black_channel_quad(
     bin: &Path,
     cancel_path: &Path,
     specs: BlackChannelSpecs<'_>,
-    any_worker_started: &mut bool,
+    any_complete_cohort_launched: &mut bool,
 ) -> Result<
     (
         SafetyReceiverReport,
@@ -288,28 +337,30 @@ fn run_black_channel_quad(
         ("safety-receiver(config)", rx_spec.origin, rx_spec.origin),
     ])?;
 
-    let outs = wait_group_bounded_with_cancel(
-        vec![
-            (
-                "safety-receiver",
-                spawn_role(bin, "safety-receiver", rx_spec, any_worker_started)?,
-            ),
-            (
-                "qm-streamer-egress",
-                spawn_role(bin, "qm-streamer-egress", egress_spec, any_worker_started)?,
-            ),
-            (
-                "qm-streamer-ingress",
-                spawn_role(bin, "qm-streamer-ingress", ingress_spec, any_worker_started)?,
-            ),
-            (
-                "safety-sender",
-                spawn_role(bin, "safety-sender", tx_spec, any_worker_started)?,
-            ),
-        ],
-        Some(cancel_path),
-        BLACK_CHANNEL_TIMEOUT,
-    )?;
+    let role_specs = [
+        (
+            "safety-receiver",
+            "safety-receiver",
+            serialize_role_spec("safety-receiver", rx_spec)?,
+        ),
+        (
+            "qm-streamer-egress",
+            "qm-streamer-egress",
+            serialize_role_spec("qm-streamer-egress", egress_spec)?,
+        ),
+        (
+            "qm-streamer-ingress",
+            "qm-streamer-ingress",
+            serialize_role_spec("qm-streamer-ingress", ingress_spec)?,
+        ),
+        (
+            "safety-sender",
+            "safety-sender",
+            serialize_role_spec("safety-sender", tx_spec)?,
+        ),
+    ];
+    let cohort = spawn_cohort(bin, cancel_path, &role_specs, any_complete_cohort_launched)?;
+    let outs = wait_group_bounded_with_cancel(cohort, Some(cancel_path), BLACK_CHANNEL_TIMEOUT)?;
     let [rx_out, eg_out, in_out, tx_out]: [_; 4] =
         outs.try_into().map_err(|_| "expected 4 outputs")?;
     let rx: SafetyReceiverReport = parse_report(&rx_out.stdout, "safety-receiver")?;
@@ -375,6 +426,8 @@ fn failed_fault(fault: FaultInjectionKind, err: String) -> FaultCheckEvidence {
         trait_path_refusal: None,
         replay_window: None,
         cancel_recovery: None,
+        key_mutation: None,
+        bit_flip: None,
         detail: err.replace('!', ""),
     }
 }
@@ -1319,6 +1372,7 @@ enum BlackChannelCase {
 struct BlackChannelExchange {
     nonce: u64,
     second_nonce: Option<u64>,
+    expected_uuid: UUID,
     encoding_id: u16,
     expected_data_id: u32,
     tx: SafetySenderReport,
@@ -1658,6 +1712,7 @@ fn run_black_channel_exchange(
     Ok(BlackChannelExchange {
         nonce,
         second_nonce,
+        expected_uuid: uuid,
         encoding_id,
         expected_data_id: data_id,
         tx,
@@ -1805,6 +1860,9 @@ fn run_black_channel_subcase(
             == 0
         || ex.ingress.ingress_rx_counters.prepare_rx_held_calls != 0
         || ex.egress.forwarded != 1
+        || ex.egress.processed != 1
+        || ex.egress.inbox_received != 1
+        || ex.egress.remaining_queued != 0
         || ex.egress.malformed_dropped != 0
         || ex.egress.inbox_dropped_full != 0
         || !ex.egress.kernel_slots_clean
@@ -1818,8 +1876,13 @@ fn run_black_channel_subcase(
         || ex.egress.egress_tx_counters.committed_payload_bytes != expected_wire_len
     {
         return Err(format!(
-            "black-channel subcase '{}' verification failed",
-            sub.id
+            "black-channel subcase '{}' verification failed (egress_fwd={}, egress_proc={}, inbox_rx={}, rem_q={}, drop_full={})",
+            sub.id,
+            ex.egress.forwarded,
+            ex.egress.processed,
+            ex.egress.inbox_received,
+            ex.egress.remaining_queued,
+            ex.egress.inbox_dropped_full
         ));
     }
 
@@ -1827,6 +1890,47 @@ fn run_black_channel_subcase(
     let last_shm_ingress_bytes = decode_hex(&ex.rx.ingress_hex)?;
     let first_outer_metadata_bytes = decode_hex(&ex.tx.meta_hex)?;
     let last_outer_metadata_bytes = decode_hex(&ex.rx.meta_hex)?;
+    let expected_topic = scenario.topic_uri()?;
+    let header_len = FrameKind::Topic.header_size();
+
+    if first_shm_egress_bytes.len() != expected_wire_len
+        || last_shm_ingress_bytes.len() != expected_wire_len
+        || first_shm_egress_bytes != last_shm_ingress_bytes
+        || first_shm_egress_bytes.get(header_len..) != Some(expected.as_slice())
+    {
+        return Err(format!(
+            "black-channel subcase '{}' frame binding mismatch (expected_wire_len={expected_wire_len}, tx_len={}, rx_len={})",
+            sub.id,
+            first_shm_egress_bytes.len(),
+            last_shm_ingress_bytes.len()
+        ));
+    }
+
+    let decoded_first_meta = QmProtobufAttributesCodec::CURRENT
+        .decode(&first_outer_metadata_bytes)
+        .map_err(|err| {
+            format!(
+                "black-channel subcase '{}' first outer metadata failed decode: {err}",
+                sub.id
+            )
+        })?;
+    decoded_first_meta.validate(true).map_err(|err| {
+        format!(
+            "black-channel subcase '{}' decoded outer metadata invalid: {err}",
+            sub.id
+        )
+    })?;
+    if decoded_first_meta.kind() != UMessageType::Publish
+        || decoded_first_meta.id() != ex.expected_uuid
+        || decoded_first_meta.source() != &expected_topic
+        || decoded_first_meta.encoding() != Some(EncodingId(ex.encoding_id))
+        || decoded_first_meta.ttl() != scenario.route.ttl_ms
+    {
+        return Err(format!(
+            "black-channel subcase '{}' decoded outer UAttributes mismatch",
+            sub.id
+        ));
+    }
     if scenario.verify_outer_metadata_equality
         && (first_outer_metadata_bytes.is_empty()
             || first_outer_metadata_bytes != last_outer_metadata_bytes)
@@ -1861,6 +1965,19 @@ fn run_black_channel_subcase(
     })
 }
 
+fn verify_exact_single_bit_flip(before: &[u8], after: &[u8], expected_offset: usize) -> bool {
+    if before.is_empty() || before.len() != after.len() {
+        return false;
+    }
+    let mut diffs = Vec::new();
+    for (idx, (&a, &b)) in before.iter().zip(after.iter()).enumerate() {
+        if a != b {
+            diffs.push((idx, a ^ b));
+        }
+    }
+    diffs.len() == 1 && diffs[0].0 == expected_offset && diffs[0].1.count_ones() == 1
+}
+
 fn run_black_channel_fault(
     bin: &Path,
     tmp: &PrivateTempDir,
@@ -1881,25 +1998,74 @@ fn run_black_channel_fault(
                 },
                 any_worker_started,
             )?;
-            let rejected = ex.ingress.forwarded == 1
+            let expected_inner = encode_plain_status_wire(&fault.status_prefix, ex.nonce)?;
+            let expected_wire_len = expected_inner
+                .len()
+                .checked_add(SubcaseProtection::E2eProfile1.envelope_overhead_bytes())
+                .ok_or("bitflip wire length overflow")?;
+            let flip_offset = topic_payload_flip_offset();
+            let tx_frame = decode_hex(&ex.tx.egress_hex)?;
+            let rx_frame = decode_hex(&ex.rx.ingress_hex)?;
+            let tx_meta = decode_hex(&ex.tx.meta_hex)?;
+            let rx_meta = decode_hex(&ex.rx.meta_hex)?;
+
+            let ingress_record_matches = ex.ingress.bit_flip.as_ref().is_some_and(|rec| {
+                let before_ok =
+                    decode_hex(&rec.before_payload_hex).is_ok_and(|bytes| bytes == tx_frame);
+                let after_ok =
+                    decode_hex(&rec.after_payload_hex).is_ok_and(|bytes| bytes == rx_frame);
+                before_ok && after_ok && rec.expected_flip_offset == flip_offset
+            });
+            let meta_ok = !tx_meta.is_empty()
+                && tx_meta == rx_meta
+                && QmProtobufAttributesCodec::CURRENT
+                    .decode(&tx_meta)
+                    .is_ok_and(|attrs| {
+                        attrs.validate(true).is_ok()
+                            && attrs.id() == ex.expected_uuid
+                            && attrs.encoding() == Some(EncodingId(ex.encoding_id))
+                    });
+            let exact_flip_ok = tx_frame.len() == expected_wire_len
+                && verify_exact_single_bit_flip(&tx_frame, &rx_frame, flip_offset)
+                && ingress_record_matches
+                && meta_ok;
+
+            let rejected = exact_flip_ok
+                && ex.ingress.forwarded == 1
+                && ex.ingress.forwarded_payload_bytes
+                    == Some(u32::try_from(expected_wire_len).unwrap_or(u32::MAX))
                 && ex.ingress.kernel_slots_clean
                 && ex.egress.forwarded == 1
+                && ex.egress.processed == 1
+                && ex.egress.inbox_received == 1
+                && ex.egress.remaining_queued == 0
+                && ex.egress.inbox_dropped_full == 0
+                && ex.egress.egress_tx_counters.committed_payload_bytes == expected_wire_len
                 && ex.egress.kernel_slots_clean
                 && ex.rx.delivered == 0
                 && ex.rx.refusal == "invalid_e2e_integrity";
+
             Ok(FaultCheckEvidence {
                 fault: FaultInjectionKind::BitFlip,
                 injected_events: 1,
                 observed_deliveries: ex.rx.delivered,
-                observed_egress_bytes: decode_hex(&ex.rx.ingress_hex)?.len(),
+                observed_egress_bytes: rx_frame.len(),
                 observed_refusal_cause: rejected.then_some(RefusalCause::InvalidE2eIntegrity),
                 abort_scrub: None,
                 trait_path_refusal: None,
                 replay_window: None,
                 cancel_recovery: None,
+                key_mutation: None,
+                bit_flip: Some(BitFlipEvidence {
+                    source_frame_bytes: tx_frame,
+                    corrupted_frame_bytes: rx_frame,
+                    expected_flip_offset: flip_offset,
+                    source_outer_metadata_bytes: tx_meta,
+                    observed_outer_metadata_bytes: rx_meta,
+                }),
                 detail: format!(
-                    "M08 Classic Zenoh bit-flip forwarded={} rx_refusal={}",
-                    ex.egress.forwarded, ex.rx.refusal
+                    "M08 Classic Zenoh bit-flip exact_flip={exact_flip_ok} forwarded={} inbox_rx={} rx_refusal={}",
+                    ex.egress.forwarded, ex.egress.inbox_received, ex.rx.refusal
                 ),
             })
         }
@@ -1915,10 +2081,84 @@ fn run_black_channel_fault(
                 },
                 any_worker_started,
             )?;
-            let rejected = ex.ingress.classic_send_calls == 1
+            let expected_topic = scenario.topic_uri()?;
+            let tx_meta_bytes = decode_hex(&ex.tx.meta_hex)?;
+            let tx_frame_bytes = decode_hex(&ex.tx.egress_hex)?;
+            let orig_attrs = QmProtobufAttributesCodec::CURRENT
+                .decode(&tx_meta_bytes)
+                .map_err(|err| format!("KeyMutation tx meta decode failed: {err}"))?;
+
+            let mut key_evidence: Option<KeyMutationEvidence> = None;
+            let mut exact_key_cause_ok = false;
+
+            if let (Some(km), Some(tap)) = (
+                ex.ingress.key_mutation.as_ref(),
+                ex.egress.wire_tap_frame.as_ref(),
+            ) && let Ok(pub_meta_bytes) = decode_hex(&km.published_metadata_hex)
+            {
+                let tap_matches_published = tap.key_expr == km.published_key_expr
+                    && tap.metadata_hex == km.published_metadata_hex
+                    && tap.payload_len == tx_frame_bytes.len()
+                    && km.published_payload_len == tx_frame_bytes.len();
+                let route_key_ok = build_publish_key_expr(
+                    &km.local_authority,
+                    UMessageType::Publish,
+                    &expected_topic,
+                    None,
+                )
+                .is_ok_and(|route_key| route_key == km.published_key_expr);
+
+                let mut derived_expected_key = String::new();
+                if let Ok(decoded_attrs) =
+                    QmProtobufAttributesCodec::CURRENT.decode(&pub_meta_bytes)
+                    && decoded_attrs.validate(true).is_ok()
+                {
+                    let non_key_fields_match = decoded_attrs.kind() == UMessageType::Publish
+                        && km.published_kind == UMessageType::Publish.as_wire_u8()
+                        && decoded_attrs.id() == orig_attrs.id()
+                        && decoded_attrs.priority() == orig_attrs.priority()
+                        && decoded_attrs.priority() == km.published_priority
+                        && decoded_attrs.ttl() == orig_attrs.ttl()
+                        && decoded_attrs.encoding() == orig_attrs.encoding()
+                        && decoded_attrs.sink() == orig_attrs.sink()
+                        && decoded_attrs.permission_level() == orig_attrs.permission_level()
+                        && decoded_attrs.traceparent() == orig_attrs.traceparent()
+                        && decoded_attrs.request_id() == orig_attrs.request_id()
+                        && decoded_attrs.commstatus() == orig_attrs.commstatus();
+                    if let Ok(expected_key) = build_publish_key_expr(
+                        &km.local_authority,
+                        decoded_attrs.kind(),
+                        decoded_attrs.source(),
+                        decoded_attrs.sink(),
+                    ) {
+                        derived_expected_key = expected_key.clone();
+                        exact_key_cause_ok = tap_matches_published
+                            && route_key_ok
+                            && non_key_fields_match
+                            && decoded_attrs.source() != orig_attrs.source()
+                            && km.expected_key_expr.as_deref() == Some(expected_key.as_str())
+                            && km.published_key_expr != expected_key;
+                    }
+                }
+
+                key_evidence = Some(KeyMutationEvidence {
+                    published_key_expr: km.published_key_expr.clone(),
+                    expected_key_expr: km.expected_key_expr.clone().unwrap_or(derived_expected_key),
+                    published_priority: km.published_priority,
+                    published_metadata_bytes: pub_meta_bytes,
+                    malformed_dropped: ex.egress.malformed_dropped,
+                });
+            }
+
+            let rejected = exact_key_cause_ok
+                && ex.ingress.classic_send_calls == 1
                 && ex.ingress.kernel_slots_clean
-                && ex.egress.malformed_dropped >= 1
+                && ex.egress.malformed_dropped == 1
+                && ex.egress.inbox_received == 0
+                && ex.egress.processed == 0
                 && ex.egress.forwarded == 0
+                && ex.egress.remaining_queued == 0
+                && ex.egress.inbox_dropped_full == 0
                 && ex.egress.egress_tx_counters.commit_calls == 0
                 && ex.egress.kernel_slots_clean
                 && ex.rx.unexpected_deliveries == 0
@@ -1933,8 +2173,10 @@ fn run_black_channel_fault(
                 trait_path_refusal: None,
                 replay_window: None,
                 cancel_recovery: None,
+                key_mutation: key_evidence,
+                bit_flip: None,
                 detail: format!(
-                    "M08 key mutation malformed_dropped={} egress_forwarded={} rx_unexpected={}",
+                    "M08 key mutation exact_key_cause={exact_key_cause_ok} malformed_dropped={} egress_forwarded={} rx_unexpected={}",
                     ex.egress.malformed_dropped, ex.egress.forwarded, ex.rx.unexpected_deliveries
                 ),
             })
@@ -1956,7 +2198,11 @@ fn run_black_channel_fault(
                 && ex.ingress.classic_send_calls == 0
                 && ex.ingress.refusal == "metadata_rejected"
                 && ex.ingress.kernel_slots_clean
+                && ex.egress.inbox_received == 0
+                && ex.egress.processed == 0
                 && ex.egress.forwarded == 0
+                && ex.egress.remaining_queued == 0
+                && ex.egress.inbox_dropped_full == 0
                 && ex.egress.egress_tx_counters.commit_calls == 0
                 && ex.egress.kernel_slots_clean
                 && ex.rx.unexpected_deliveries == 0
@@ -1971,6 +2217,8 @@ fn run_black_channel_fault(
                 trait_path_refusal: None,
                 replay_window: None,
                 cancel_recovery: None,
+                key_mutation: None,
+                bit_flip: None,
                 detail: format!(
                     "M08 unknown metadata refusal={} classic_sends={} egress_forwarded={}",
                     ex.ingress.refusal, ex.ingress.classic_send_calls, ex.egress.forwarded
@@ -1994,7 +2242,11 @@ fn run_black_channel_fault(
                 && ex.ingress.classic_send_calls == 0
                 && ex.ingress.refusal == "ingress_release_withheld"
                 && ex.ingress.kernel_slots_clean
+                && ex.egress.inbox_received == 0
+                && ex.egress.processed == 0
                 && ex.egress.forwarded == 0
+                && ex.egress.remaining_queued == 0
+                && ex.egress.inbox_dropped_full == 0
                 && ex.egress.egress_tx_counters.commit_calls == 0
                 && ex.egress.kernel_slots_clean
                 && ex.rx.unexpected_deliveries == 0
@@ -2009,6 +2261,8 @@ fn run_black_channel_fault(
                 trait_path_refusal: None,
                 replay_window: None,
                 cancel_recovery: None,
+                key_mutation: None,
+                bit_flip: None,
                 detail: format!(
                     "M08 withheld release refusal={} classic_sends={} slots_clean={}",
                     ex.ingress.refusal,
@@ -2034,16 +2288,26 @@ fn run_black_channel_fault(
                 .ok_or("missing second nonce in CancelBeforeExposure exchange")?;
             let expected_f2 = encode_plain_status_wire(&fault.status_prefix, second_nonce)?;
             let observed_f2 = decode_hex(&ex.rx.inner_hex)?;
+            let observed_uncertain =
+                ex.ingress.post_cancel_exposure == Some(ObservedExposure::Uncertain);
             let ok = ex.tx.committed == 2
                 && ex.ingress.lease_released_before_await
                 && ex.ingress.refusal == "cancelled_before_exposure"
+                && ex.ingress.post_cancel_exposure == Some(ObservedExposure::NotExposed)
+                && ex.ingress.cancelled_frame_dropped
                 && ex.ingress.cancelled_frame_attempts == 1
-                && ex.ingress.cancelled_loss_count == 1
-                && ex.ingress.uncertain_loss_count == 0
+                && ex.ingress.cancelled_frame_handoffs == 0
+                && ex.ingress.aggregate_failed_loss_count == 1
+                && ex.ingress.followup_ordinal == Some(1)
                 && ex.ingress.classic_inner_zenoh_sends == 1
                 && ex.ingress.kernel_slots_clean
+                && ex.egress.inbox_received == 1
+                && ex.egress.processed == 1
                 && ex.egress.forwarded == 1
+                && ex.egress.remaining_queued == 0
+                && ex.egress.inbox_dropped_full == 0
                 && ex.egress.kernel_slots_clean
+                && ex.rx.first_frame_observations == 0
                 && ex.rx.delivered == 1
                 && ex.rx.refusal == "none"
                 && ex.rx.unexpected_deliveries == 0
@@ -2058,18 +2322,25 @@ fn run_black_channel_fault(
                 trait_path_refusal: None,
                 replay_window: None,
                 cancel_recovery: Some(CancelRecoveryEvidence {
-                    uncertain_exposure: false,
+                    uncertain_exposure: observed_uncertain,
                     cancelled_frame_attempts: ex.ingress.cancelled_frame_attempts,
-                    expected_loss_count: ex.ingress.cancelled_loss_count,
+                    cancelled_frame_handoffs: ex.ingress.cancelled_frame_handoffs,
+                    first_frame_receiver_observations: ex.rx.first_frame_observations,
+                    aggregate_failed_loss_count: ex.ingress.aggregate_failed_loss_count,
                     kernel_slots_clean: ex.ingress.kernel_slots_clean
                         && ex.egress.kernel_slots_clean,
                     followup_deliveries: ex.rx.delivered,
                 }),
+                key_mutation: None,
+                bit_flip: None,
                 detail: format!(
-                    "M08 cancel-before-exposure refusal={} attempts={} cancelled_loss={} followup_rx={}",
+                    "M08 cancel-before-exposure refusal={} witness={:?} attempts={} handoffs={} first_rx={} aggregate_loss={} followup_rx={}",
                     ex.ingress.refusal,
+                    ex.ingress.post_cancel_exposure,
                     ex.ingress.cancelled_frame_attempts,
-                    ex.ingress.cancelled_loss_count,
+                    ex.ingress.cancelled_frame_handoffs,
+                    ex.rx.first_frame_observations,
+                    ex.ingress.aggregate_failed_loss_count,
                     ex.rx.delivered
                 ),
             })
@@ -2091,17 +2362,27 @@ fn run_black_channel_fault(
                 .ok_or("missing second nonce in CancelAfterExposure exchange")?;
             let expected_f2 = encode_plain_status_wire(&fault.status_prefix, second_nonce)?;
             let observed_f2 = decode_hex(&ex.rx.inner_hex)?;
+            let observed_uncertain =
+                ex.ingress.post_cancel_exposure == Some(ObservedExposure::Uncertain);
             let ok = ex.tx.committed == 2
                 && ex.ingress.lease_released_before_await
                 && ex.ingress.refusal == "uncertain_after_exposure"
+                && ex.ingress.post_cancel_exposure == Some(ObservedExposure::Uncertain)
+                && ex.ingress.cancelled_frame_dropped
                 && ex.ingress.cancelled_frame_attempts == 1
-                && ex.ingress.uncertain_loss_count == 1
-                && ex.ingress.cancelled_loss_count == 0
+                && ex.ingress.cancelled_frame_handoffs == 1
+                && ex.ingress.aggregate_failed_loss_count == 1
+                && ex.ingress.followup_ordinal == Some(1)
                 && ex.ingress.classic_send_calls == 2
                 && ex.ingress.classic_inner_zenoh_sends == 2
                 && ex.ingress.kernel_slots_clean
+                && ex.egress.inbox_received == 2
+                && ex.egress.processed == 2
                 && ex.egress.forwarded == 2
+                && ex.egress.remaining_queued == 0
+                && ex.egress.inbox_dropped_full == 0
                 && ex.egress.kernel_slots_clean
+                && ex.rx.first_frame_observations == 1
                 && ex.rx.delivered == 1
                 && ex.rx.refusal == "none"
                 && ex.rx.unexpected_deliveries == 0
@@ -2116,18 +2397,25 @@ fn run_black_channel_fault(
                 trait_path_refusal: None,
                 replay_window: None,
                 cancel_recovery: Some(CancelRecoveryEvidence {
-                    uncertain_exposure: true,
+                    uncertain_exposure: observed_uncertain,
                     cancelled_frame_attempts: ex.ingress.cancelled_frame_attempts,
-                    expected_loss_count: ex.ingress.uncertain_loss_count,
+                    cancelled_frame_handoffs: ex.ingress.cancelled_frame_handoffs,
+                    first_frame_receiver_observations: ex.rx.first_frame_observations,
+                    aggregate_failed_loss_count: ex.ingress.aggregate_failed_loss_count,
                     kernel_slots_clean: ex.ingress.kernel_slots_clean
                         && ex.egress.kernel_slots_clean,
                     followup_deliveries: ex.rx.delivered,
                 }),
+                key_mutation: None,
+                bit_flip: None,
                 detail: format!(
-                    "M08 cancel-after-exposure refusal={} attempts={} uncertain_loss={} followup_rx={}",
+                    "M08 cancel-after-exposure refusal={} witness={:?} attempts={} handoffs={} first_rx={} aggregate_loss={} followup_rx={}",
                     ex.ingress.refusal,
+                    ex.ingress.post_cancel_exposure,
                     ex.ingress.cancelled_frame_attempts,
-                    ex.ingress.uncertain_loss_count,
+                    ex.ingress.cancelled_frame_handoffs,
+                    ex.rx.first_frame_observations,
+                    ex.ingress.aggregate_failed_loss_count,
                     ex.rx.delivered
                 ),
             })
@@ -2150,7 +2438,11 @@ fn run_black_channel_fault(
                 && ex.ingress.classic_send_calls == 0
                 && ex.ingress.refusal == "native_to_net_disallowed"
                 && ex.ingress.kernel_slots_clean
+                && ex.egress.inbox_received == 0
+                && ex.egress.processed == 0
                 && ex.egress.forwarded == 0
+                && ex.egress.remaining_queued == 0
+                && ex.egress.inbox_dropped_full == 0
                 && ex.egress.egress_tx_counters.commit_calls == 0
                 && ex.egress.kernel_slots_clean
                 && ex.rx.unexpected_deliveries == 0
@@ -2165,6 +2457,8 @@ fn run_black_channel_fault(
                 trait_path_refusal: None,
                 replay_window: None,
                 cancel_recovery: None,
+                key_mutation: None,
+                bit_flip: None,
                 detail: format!(
                     "M08 native fallback refusal={} rx_polls={} classic_sends={}",
                     ex.ingress.refusal,
@@ -2191,7 +2485,11 @@ fn run_black_channel_fault(
                 && ex.ingress.forwarded == 0
                 && ex.ingress.classic_send_calls == 0
                 && ex.ingress.kernel_slots_clean
+                && ex.egress.inbox_received == 0
+                && ex.egress.processed == 0
                 && ex.egress.forwarded == 0
+                && ex.egress.remaining_queued == 0
+                && ex.egress.inbox_dropped_full == 0
                 && ex.egress.egress_tx_counters.commit_calls == 0
                 && ex.egress.kernel_slots_clean
                 && ex.rx.unexpected_deliveries == 0
@@ -2228,6 +2526,8 @@ fn run_black_channel_fault(
                 trait_path_refusal,
                 replay_window: None,
                 cancel_recovery: None,
+                key_mutation: None,
+                bit_flip: None,
                 detail: format!(
                     "M08 trait refusal op={:?} outcome={:?} status={} expected={} poll_calls={} poll_hits={} classic_sends={}",
                     ex.ingress.refused_op,
@@ -2332,6 +2632,8 @@ fn run_direct_abort_fault(
         trait_path_refusal: None,
         replay_window: None,
         cancel_recovery: None,
+        key_mutation: None,
+        bit_flip: None,
         detail: "1-slot SHM Tx::abort scrubbed in /dev/shm and advanced sender counter".to_owned(),
     })
 }
@@ -2370,6 +2672,8 @@ fn run_direct_bitflip_fault(
                 trait_path_refusal: None,
                 replay_window: None,
                 cancel_recovery: None,
+                key_mutation: None,
+                bit_flip: None,
                 detail: format!(
                     "E2E Profile 1 1-bit flip receiver refusal={}",
                     ex.rx.refusal
@@ -2404,6 +2708,8 @@ fn run_direct_bitflip_fault(
                 trait_path_refusal: None,
                 replay_window: None,
                 cancel_recovery: None,
+                key_mutation: None,
+                bit_flip: None,
                 detail: format!(
                     "Native multi-span covered bit-flip receiver refusal={}",
                     ex.rx.refusal
@@ -2441,6 +2747,8 @@ fn run_direct_native_extent_fault(
         trait_path_refusal: None,
         replay_window: None,
         cancel_recovery: None,
+        key_mutation: None,
+        bit_flip: None,
         detail: format!("Native truncated extent receiver refusal={}", ex.rx.refusal),
     })
 }
@@ -2476,6 +2784,8 @@ fn run_direct_native_expired_ttl_fault(
         trait_path_refusal: None,
         replay_window: None,
         cancel_recovery: None,
+        key_mutation: None,
+        bit_flip: None,
         detail: format!("Native expired TTL receiver refusal={}", ex.rx.refusal),
     })
 }
@@ -2511,6 +2821,8 @@ fn run_direct_native_replay_fault(
         trait_path_refusal: None,
         replay_window: ex.rx.replay_window,
         cancel_recovery: None,
+        key_mutation: None,
+        bit_flip: None,
         detail: format!("Native duplicate replay receiver refusal={}", ex.rx.refusal),
     })
 }
@@ -2659,6 +2971,8 @@ fn run_direct_trait_refusal_fault(
         trait_path_refusal,
         replay_window: None,
         cancel_recovery: None,
+        key_mutation: None,
+        bit_flip: None,
         detail: format!(
             "refusal op={:?} outcome={:?} status={} expected={} poll_calls={} poll_hits={} inherent_ready_probes={}",
             rx.refused_op,
@@ -2725,6 +3039,8 @@ fn run_streamer_midcopy_mutation_fault(
         trait_path_refusal: None,
         replay_window: None,
         cancel_recovery: None,
+        key_mutation: None,
+        bit_flip: None,
         detail: format!(
             "MidCopySourceMutation streamer_forwarded={} hook_triggered={} copy_out={} in_sa={} in_held={} rx_held={} rx_refusal={}",
             ex.streamer.forwarded,
@@ -2802,6 +3118,8 @@ fn run_streamer_trait_refusal_fault(
         trait_path_refusal,
         replay_window: None,
         cancel_recovery: None,
+        key_mutation: None,
+        bit_flip: None,
         detail: format!(
             "streamer refusal op={:?} outcome={:?} status={} expected={} poll_calls={} poll_hits={} egress_commits={}",
             ex.streamer.refused_op,
@@ -3047,10 +3365,60 @@ mod tests {
             fs::set_permissions(&bad_script, perms).expect("chmod 755");
 
             let bad_outcome = run_scenario_with_worker_bin(&spec, &scenario, &bad_script);
-            let bad_res = evaluate_row(spec, bad_outcome);
+            let bad_res = evaluate_row(spec.clone(), bad_outcome);
             assert!(matches!(bad_res.status, RowStatus::Fail { .. }));
             assert_eq!(bad_res.verification, VerificationStatus::NotRun);
             assert!(bad_res.status.executed_tools().is_empty());
+
+            // 3. Complete cohort that launches and fails execution (`/bin/false`) MUST be
+            //    distinguished from an unlaunched / partially launched cohort: it earns
+            //    `TwoProc` (`VerificationStatus::Partial`) while failing the row.
+            let false_path = Path::new("/bin/false");
+            if false_path.is_file() {
+                let full_fail = run_scenario_with_worker_bin(&spec, &scenario, false_path);
+                let full_res = evaluate_row(spec, full_fail);
+                assert!(matches!(full_res.status, RowStatus::Fail { .. }));
+                assert_eq!(full_res.verification, VerificationStatus::Partial);
+                assert_eq!(
+                    full_res.status.executed_tools(),
+                    &[VerificationTool::TwoProc]
+                );
+            }
+
+            // 4. Simulated partial cohort launch (worker 1 spawns cleanly and blocks reading
+            //    stdin until EOF, while worker 2 fails to spawn with `E2BIG`) MUST route
+            //    worker 1 through cooperative shutdown and MUST NOT credit `TwoProc`.
+            let partial_tmp = PrivateTempDir::new("partial-cohort").expect("partial temp dir");
+            let cancel_path = partial_tmp.path().join("cancel.abort");
+            let wait_stdin_script = partial_tmp.path().join("wait-stdin.sh");
+            fs::write(&wait_stdin_script, "#!/bin/sh\nread _eof || true\nexit 0\n")
+                .expect("write wait-stdin script");
+            let mut wait_perms = fs::metadata(&wait_stdin_script)
+                .expect("script metadata")
+                .permissions();
+            wait_perms.set_mode(0o755);
+            fs::set_permissions(&wait_stdin_script, wait_perms).expect("chmod 755");
+            let mut launched = false;
+            let oversized = "x".repeat(256 * 1024);
+            let partial_specs = [
+                ("safety-receiver", "safety-receiver", "{}".to_owned()),
+                ("safety-sender", "safety-sender", oversized),
+            ];
+            let res = spawn_cohort(
+                &wait_stdin_script,
+                &cancel_path,
+                &partial_specs,
+                &mut launched,
+            );
+            assert!(res.is_err(), "worker 2 with oversized arg must fail spawn");
+            assert!(
+                !launched,
+                "partial cohort launch must NOT credit TwoProc when worker 2 fails to spawn"
+            );
+            assert!(
+                cancel_path.exists(),
+                "partial cohort launch must trigger cooperative shutdown for already-spawned worker 1"
+            );
         }
     }
 }

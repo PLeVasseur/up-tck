@@ -14,8 +14,8 @@
 use std::future::Future;
 use std::path::Path;
 use std::pin::{Pin, pin};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -28,8 +28,8 @@ use up_core::{
 };
 use up_rust::platform::WallClock;
 use up_rust::{
-    AttributesCodec, BoxFuture, CommitError, Exposure, ListenerGuard, SendFuture, TransportId,
-    TransportIdentity, UAttributes, UListener, UMessage, UStatus, UTransport,
+    AttributesCodec, BoxFuture, CommitError, Exposure, ExposureWitness, ListenerGuard, SendFuture,
+    TransportId, TransportIdentity, UAttributes, UListener, UMessage, UStatus, UTransport,
 };
 use up_streamer::{
     ClassicInboxListener, ClassicToShmBinding, ClassicToShmDriver, MetadataRejectReason,
@@ -41,7 +41,9 @@ use up_streamer_core::{
     OverflowStrategy, PayloadPolicy, ProtectionClaim, QueuePolicy, RetryCodes, RetryPolicy,
     RouteDescriptor, RouteLimits, RoutePath, UStreamerKernel, ValidatedStreamerConfig,
 };
-use up_transport_zenoh::{UFrame, ZenohTransport, ZenohTransportConfig};
+use up_transport_zenoh::{
+    SubscriptionFilter, UFrame, ZenohTransport, ZenohTransportConfig, build_publish_key_expr,
+};
 use up_wire_protobuf::ProtobufAttributesCodec as QmProtobufAttributesCodec;
 use up_wire_protobuf_core::PROTOBUF_WIRE_FORMAT_ID;
 
@@ -50,7 +52,9 @@ use crate::instrumentation::{
     WithholdingReleaseRx, measure_cold_alloc_window, verify_counting_allocator_installed,
 };
 use crate::model::{TraitOp, TraitRefusalOutcome};
-use crate::process_harness::{wait_for_ready_or_cancel, write_ready_file_atomic};
+use crate::process_harness::{
+    encode_hex, is_worker_cancelled, wait_for_ready_or_cancel, write_ready_file_atomic,
+};
 use crate::roles::emit_worker_report;
 use crate::transports::iceoryx2::{
     SHM_MAX_PAYLOAD, default_shm_config, open_m03_publisher, open_m03_subscriber,
@@ -87,6 +91,14 @@ impl Wake for ThreadWaker {
 }
 
 fn block_on_timeout<F: Future>(future: F, timeout: Duration) -> Result<F::Output, String> {
+    block_on_timeout_or_cancel(future, None, timeout)
+}
+
+fn block_on_timeout_or_cancel<F: Future>(
+    future: F,
+    cancel: Option<&Path>,
+    timeout: Duration,
+) -> Result<F::Output, String> {
     let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
     let mut cx = Context::from_waker(&waker);
     let mut fut = pin!(future);
@@ -95,6 +107,9 @@ fn block_on_timeout<F: Future>(future: F, timeout: Duration) -> Result<F::Output
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(out) => return Ok(out),
             Poll::Pending => {
+                if is_worker_cancelled(cancel) {
+                    return Err("async operation cancelled".to_owned());
+                }
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(format!(
@@ -107,6 +122,21 @@ fn block_on_timeout<F: Future>(future: F, timeout: Duration) -> Result<F::Output
             }
         }
     }
+}
+
+/// Honest aggregate `ForwardError::Failed` loss count from `UStreamerKernel`.
+///
+/// `UStreamerKernel::losses` maps all `ForwardError::Failed { .. }` statuses
+/// into one aggregate `Failed` bucket; callers must never fabricate per-status
+/// splits from this counter.
+fn aggregate_failed_loss_count(kernel: &QmKernel) -> Result<u64, String> {
+    let count = kernel
+        .losses(QM_ROUTE_ID)
+        .map_err(|err| format!("kernel losses failed: {err:?}"))?
+        .count(ForwardError::Failed {
+            status: RefusalCode::UNKNOWN,
+        });
+    Ok(u64::from(count))
 }
 
 fn close_zenoh_transport(zenoh: Arc<ZenohTransport>) {
@@ -271,11 +301,24 @@ impl UTransport for CountingClassicTransport {
     }
 }
 
+/// Observed wire payload before/after a Classic bit-flip fault (`M08` `BitFlip`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BitFlipRecord {
+    /// Hex-encoded payload bytes immediately before mutation.
+    pub before_payload_hex: String,
+    /// Hex-encoded payload bytes immediately after mutation.
+    pub after_payload_hex: String,
+    /// Intended byte offset of the 1-bit flip.
+    pub expected_flip_offset: usize,
+}
+
 /// Fault wrapper around `ZenohTransport` that flips 1 covered payload bit in
 /// transit on the Classic Zenoh hop (`M08` `BitFlip`).
 struct BitFlipClassicTransport {
     inner: Arc<ZenohTransport>,
     send_calls: AtomicU32,
+    record: Mutex<Option<BitFlipRecord>>,
 }
 
 fn internal_not_exposed(msg: &str) -> CommitError {
@@ -287,10 +330,18 @@ impl BitFlipClassicTransport {
         Self {
             inner,
             send_calls: AtomicU32::new(0),
+            record: Mutex::new(None),
         }
     }
 
-    fn flip_message(message: UMessage) -> Result<UMessage, CommitError> {
+    fn take_record(&self) -> Option<BitFlipRecord> {
+        self.record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn flip_message(&self, message: UMessage) -> Result<UMessage, CommitError> {
         let attrs = message.attributes().clone();
         let mut payload = message
             .try_payload()
@@ -300,11 +351,21 @@ impl BitFlipClassicTransport {
             })?
             .ok_or_else(|| internal_not_exposed("bitflip fault message had empty payload"))?
             .to_vec();
+        let before_payload_hex = encode_hex(&payload);
         let offset = topic_payload_flip_offset();
         let Some(target) = payload.get_mut(offset) else {
             return Err(internal_not_exposed("bitflip offset out of payload bounds"));
         };
         *target ^= 0x01;
+        let after_payload_hex = encode_hex(&payload);
+        *self
+            .record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BitFlipRecord {
+            before_payload_hex,
+            after_payload_hex,
+            expected_flip_offset: offset,
+        });
         UMessage::from_parts(attrs, Some(payload))
             .map_err(|_| internal_not_exposed("failed to rebuild bitflipped UMessage"))
     }
@@ -319,7 +380,7 @@ impl TransportIdentity for BitFlipClassicTransport {
 impl UTransport for BitFlipClassicTransport {
     fn send(&self, message: UMessage) -> SendFuture<'_> {
         self.send_calls.fetch_add(1, Ordering::SeqCst);
-        match Self::flip_message(message) {
+        match self.flip_message(message) {
             Ok(mutated) => self.inner.send(mutated),
             Err(err) => SendFuture::from_ready(Err(err)),
         }
@@ -327,7 +388,7 @@ impl UTransport for BitFlipClassicTransport {
 
     fn send_owned(self: Arc<Self>, message: UMessage) -> SendFuture<'static> {
         self.send_calls.fetch_add(1, Ordering::SeqCst);
-        match Self::flip_message(message) {
+        match self.flip_message(message) {
             Ok(mutated) => Arc::clone(&self.inner).send_owned(mutated),
             Err(err) => SendFuture::from_ready(Err(err)),
         }
@@ -343,6 +404,28 @@ impl UTransport for BitFlipClassicTransport {
     }
 }
 
+/// Exact published Zenoh frame details captured by `KeyMutatingClassicTransport`
+/// (`M08` `KeyMutation`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyMutationRecord {
+    /// Local authority of the publishing Zenoh transport.
+    pub local_authority: String,
+    /// Exact Zenoh key expression published on the wire.
+    pub published_key_expr: String,
+    /// Canonical Zenoh key expression derived from the decoded `UAttributes`,
+    /// or `None` if the published metadata bytes failed decoding.
+    pub expected_key_expr: Option<String>,
+    /// Published `UMessageType` wire discriminant (`1 = Publish`).
+    pub published_kind: u8,
+    /// Priority attached to the outer Zenoh frame.
+    pub published_priority: i32,
+    /// Hex-encoded serialized metadata bytes actually published on the wire.
+    pub published_metadata_hex: String,
+    /// Byte length of the published payload.
+    pub published_payload_len: usize,
+}
+
 /// Fault wrapper around `ZenohTransport` that publishes onto the subscriber's
 /// Zenoh key while mutating the encoded `UAttributes.source` resource ID so
 /// `ZenohTransport::verify_sample_key_matches_attributes` rejects it fail-closed
@@ -351,6 +434,7 @@ struct KeyMutatingClassicTransport {
     inner: Arc<ZenohTransport>,
     codec: Arc<dyn AttributesCodec>,
     send_calls: AtomicU32,
+    record: Mutex<Option<KeyMutationRecord>>,
 }
 
 impl KeyMutatingClassicTransport {
@@ -359,7 +443,15 @@ impl KeyMutatingClassicTransport {
             inner,
             codec,
             send_calls: AtomicU32::new(0),
+            record: Mutex::new(None),
         }
+    }
+
+    fn take_record(&self) -> Option<KeyMutationRecord> {
+        self.record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn send_key_mutated(&self, message: UMessage) -> Result<(), CommitError> {
@@ -402,6 +494,35 @@ impl KeyMutatingClassicTransport {
             metadata: encoded_meta,
             payload,
         };
+        let local_authority = self.inner.local_authority().to_owned();
+        let published_key_expr = build_publish_key_expr(
+            &local_authority,
+            frame.kind,
+            &frame.source,
+            frame.sink.as_ref(),
+        )
+        .map_err(|_| internal_not_exposed("failed computing published keyexpr"))?;
+        let expected_key_expr = self.codec.decode(&frame.metadata).ok().and_then(|decoded| {
+            build_publish_key_expr(
+                &local_authority,
+                decoded.kind(),
+                decoded.source(),
+                decoded.sink(),
+            )
+            .ok()
+        });
+        *self
+            .record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(KeyMutationRecord {
+            local_authority,
+            published_key_expr,
+            expected_key_expr,
+            published_kind: frame.kind.as_wire_u8(),
+            published_priority: frame.priority.to_i32(),
+            published_metadata_hex: encode_hex(&frame.metadata),
+            published_payload_len: frame.payload.len(),
+        });
         self.inner
             .publish(&frame)
             .map_err(|_| internal_not_exposed("Zenoh publish failed in key-mutation fault"))
@@ -435,19 +556,96 @@ impl UTransport for KeyMutatingClassicTransport {
     }
 }
 
-struct CancelWitnessGuard {
-    exposed: Arc<AtomicBool>,
-    witness: Arc<AtomicU32>,
+/// Post-cancel `SendFuture` exposure witness value observed directly from
+/// [`up_rust::ExposureWitness::exposure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservedExposure {
+    /// `Exposure::NotExposed`.
+    NotExposed,
+    /// `Exposure::Uncertain`.
+    Uncertain,
 }
 
-impl Drop for CancelWitnessGuard {
+impl ObservedExposure {
+    const fn from_exposure(exposure: Exposure) -> Self {
+        match exposure {
+            Exposure::NotExposed => Self::NotExposed,
+            Exposure::Uncertain => Self::Uncertain,
+        }
+    }
+}
+
+/// Lightweight read-only `UTransport` observer that captures the genuine
+/// [`ExposureWitness`] from every [`SendFuture`] returned to `ShmToClassicDriver`
+/// without altering transport behavior.
+struct ObservingClassicTransport<T: UTransport> {
+    inner: Arc<T>,
+    witnesses: Mutex<Vec<ExposureWitness>>,
+}
+
+impl<T: UTransport> ObservingClassicTransport<T> {
+    fn new(inner: Arc<T>) -> Self {
+        Self {
+            inner,
+            witnesses: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record_witness(&self, witness: ExposureWitness) {
+        self.witnesses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(witness);
+    }
+
+    /// Samples the settled exposure of the first `SendFuture` handed to
+    /// `ShmToClassicDriver` (must be called AFTER dropping/cancelling the future).
+    fn first_witness_exposure(&self) -> Option<ObservedExposure> {
+        self.witnesses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .first()
+            .map(|w| ObservedExposure::from_exposure(w.exposure()))
+    }
+}
+
+impl<T: UTransport> TransportIdentity for ObservingClassicTransport<T> {
+    fn transport_id(&self) -> TransportId {
+        self.inner.transport_id()
+    }
+}
+
+impl<T: UTransport + 'static> UTransport for ObservingClassicTransport<T> {
+    fn send(&self, message: UMessage) -> SendFuture<'_> {
+        let fut = self.inner.send(message);
+        self.record_witness(fut.witness());
+        fut
+    }
+
+    fn send_owned(self: Arc<Self>, message: UMessage) -> SendFuture<'static> {
+        let fut = Arc::clone(&self.inner).send_owned(message);
+        self.record_witness(fut.witness());
+        fut
+    }
+
+    fn register_listener<'a>(
+        &'a self,
+        source: &'a UUri,
+        sink: Option<&'a UUri>,
+        listener: Arc<dyn UListener>,
+    ) -> BoxFuture<'a, Result<ListenerGuard, UStatus>> {
+        self.inner.register_listener(source, sink, listener)
+    }
+}
+
+struct CancelDropFlag {
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for CancelDropFlag {
     fn drop(&mut self) {
-        let state = if self.exposed.load(Ordering::Acquire) {
-            2_u32
-        } else {
-            1_u32
-        };
-        self.witness.store(state, Ordering::Release);
+        self.dropped.store(true, Ordering::Release);
     }
 }
 
@@ -466,7 +664,7 @@ struct CancellableFirstSendTransport {
     expose_first: bool,
     outer_send_calls: AtomicU32,
     inner_zenoh_sends: AtomicU32,
-    cancel_witness: Arc<AtomicU32>,
+    first_future_dropped: Arc<AtomicBool>,
     timeout: Duration,
 }
 
@@ -477,7 +675,7 @@ impl CancellableFirstSendTransport {
             expose_first,
             outer_send_calls: AtomicU32::new(0),
             inner_zenoh_sends: AtomicU32::new(0),
-            cancel_witness: Arc::new(AtomicU32::new(0)),
+            first_future_dropped: Arc::new(AtomicBool::new(false)),
             timeout,
         }
     }
@@ -490,17 +688,14 @@ impl CancellableFirstSendTransport {
         self.inner_zenoh_sends.load(Ordering::SeqCst)
     }
 
-    /// Returns `1` when frame 1 was cancelled with `exposed == false`,
-    /// `2` when cancelled with `exposed == true`, or `0` if never dropped.
-    fn cancel_witness(&self) -> u32 {
-        self.cancel_witness.load(Ordering::Acquire)
+    fn first_future_dropped(&self) -> bool {
+        self.first_future_dropped.load(Ordering::Acquire)
     }
 
     fn make_first_future(&self, message: UMessage) -> SendFuture<'static> {
         let exposed = Arc::new(AtomicBool::new(false));
-        let witness = CancelWitnessGuard {
-            exposed: Arc::clone(&exposed),
-            witness: Arc::clone(&self.cancel_witness),
+        let drop_flag = CancelDropFlag {
+            dropped: Arc::clone(&self.first_future_dropped),
         };
         if self.expose_first {
             // Perform real Zenoh handoff and set `exposed = true`, then pend
@@ -510,7 +705,7 @@ impl CancellableFirstSendTransport {
             let timeout = self.timeout;
             self.inner_zenoh_sends.fetch_add(1, Ordering::SeqCst);
             let handoff_fut = async move {
-                let _guard = witness;
+                let _guard = drop_flag;
                 exposed_inner.store(true, Ordering::Release);
                 let _ = block_on_timeout(inner_zenoh.send(message), timeout);
                 std::future::pending::<Result<(), CommitError>>().await
@@ -518,12 +713,58 @@ impl CancellableFirstSendTransport {
             SendFuture::new(Box::pin(handoff_fut), exposed)
         } else {
             let pending_fut = async move {
-                let _guard = witness;
+                let _guard = drop_flag;
                 std::future::pending::<Result<(), CommitError>>().await
             };
             SendFuture::new(Box::pin(pending_fut), exposed)
         }
     }
+}
+
+/// Pass-through counting wrapper around [`ClassicInboxListener`] recording the
+/// exact number of Classic messages delivered by `ZenohTransport` callbacks.
+struct CountingInboxListener {
+    inner: Arc<ClassicInboxListener>,
+    received: AtomicU64,
+}
+
+impl CountingInboxListener {
+    fn new(inner: Arc<ClassicInboxListener>) -> Self {
+        Self {
+            inner,
+            received: AtomicU64::new(0),
+        }
+    }
+
+    fn received(&self) -> u64 {
+        self.received.load(Ordering::Acquire)
+    }
+}
+
+impl UListener for CountingInboxListener {
+    fn on_receive(&self, message: UMessage) -> BoxFuture<'_, ()> {
+        self.received.fetch_add(1, Ordering::AcqRel);
+        self.inner.on_receive(message)
+    }
+
+    fn try_on_receive(&self, message: UMessage) -> Result<(), UMessage> {
+        self.received.fetch_add(1, Ordering::AcqRel);
+        self.inner.try_on_receive(message)
+    }
+}
+
+/// Raw Zenoh sample observed on the egress side via `ZenohTransport::subscribe`
+/// during `KeyMutation` checks to corroborate the exact wire keyexpr and
+/// metadata bytes that traversed the network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireTapFrame {
+    /// Zenoh key expression observed on the wire.
+    pub key_expr: String,
+    /// Hex-encoded attachment metadata bytes observed on the wire.
+    pub metadata_hex: String,
+    /// Wire payload length in bytes.
+    pub payload_len: usize,
 }
 
 impl TransportIdentity for CancellableFirstSendTransport {
@@ -655,10 +896,22 @@ pub struct QmStreamerIngressReport {
     pub classic_inner_zenoh_sends: u32,
     /// Number of cancelled-frame attempts recorded on cancel faults (`1` = zero retry).
     pub cancelled_frame_attempts: u32,
-    /// Kernel loss count recorded for `RefusalCode::CANCELLED`.
-    pub cancelled_loss_count: u64,
-    /// Kernel loss count recorded for `RefusalCode::UNKNOWN` (`AckLost`).
-    pub uncertain_loss_count: u64,
+    /// Number of inner Zenoh handoffs recorded for the cancelled frame before frame 2
+    /// (`0` for `CancelBeforeExposure`, `1` for `CancelAfterExposure`).
+    pub cancelled_frame_handoffs: u32,
+    /// Whether the cancelled `SendFuture` was actually dropped before follow-up.
+    pub cancelled_frame_dropped: bool,
+    /// Actual post-cancel `Exposure` sampled directly from the `SendFuture`'s
+    /// read-only `ExposureWitness` after `ForwardOneFuture` was dropped.
+    pub post_cancel_exposure: Option<ObservedExposure>,
+    /// Honest aggregate kernel `ForwardError::Failed` loss count (`1` on cancel).
+    pub aggregate_failed_loss_count: u64,
+    /// Settled kernel ordinal reported for the follow-up frame after cancellation (`Some(1)`).
+    pub followup_ordinal: Option<u64>,
+    /// Recorded before/after wire payload bytes for `BitFlipOnClassic`.
+    pub bit_flip: Option<BitFlipRecord>,
+    /// Recorded published keyexpr, expected keyexpr, priority, and metadata bytes for `KeyMutationOnClassic`.
+    pub key_mutation: Option<KeyMutationRecord>,
     /// API-level `up_core::Rx` wrapper counters on SHM ingress.
     pub ingress_rx_counters: RxApiCounters,
     /// Rust `GlobalAlloc` calls measured strictly inside armed SHM `Rx` calls.
@@ -739,6 +992,10 @@ pub struct QmStreamerEgressReport {
     pub forwarded: u32,
     /// Total frames processed by `ClassicToShmDriver::drain_inbox`.
     pub processed: u32,
+    /// Exact number of Classic messages delivered to `ClassicInboxListener` before quiesce.
+    pub inbox_received: u64,
+    /// Residual messages still queued in `ClassicInboxListener` after final drain (`0` expected).
+    pub remaining_queued: usize,
     /// Malformed samples dropped fail-closed by `ZenohTransport` (e.g., key mismatch).
     pub malformed_dropped: u64,
     /// Messages dropped by `ClassicInboxListener` due to inbox capacity.
@@ -751,6 +1008,9 @@ pub struct QmStreamerEgressReport {
     pub shm_hot_alloc_calls: usize,
     /// Rust `GlobalAlloc` calls measured during cold connection warmup.
     pub cold_alloc_calls: usize,
+    /// Raw wire sample captured via `ZenohTransport::subscribe` during `KeyMutation`.
+    #[serde(default)]
+    pub wire_tap_frame: Option<WireTapFrame>,
 }
 
 fn parse_zenoh_locator(ready_content: &str) -> Result<String, String> {
@@ -768,21 +1028,48 @@ fn open_zenoh_connector(
     locator: &str,
     codec: Arc<dyn AttributesCodec>,
     topic: &UUri,
+    cancel: &Path,
     timeout: Duration,
 ) -> Result<Arc<ZenohTransport>, String> {
+    if is_worker_cancelled(Some(cancel)) {
+        return Err("qm-streamer-ingress cancelled before opening Zenoh connector".to_owned());
+    }
     let cfg = ZenohTransportConfig::tcp_connector(local_authority, locator);
     let zenoh = ZenohTransport::open_with_codec(cfg, codec)
         .map_err(|err| format!("qm-streamer-ingress ZenohTransport open failed: {err}"))?;
-    let matched = zenoh
-        .wait_for_matching_subscriber(UMessageType::Publish, topic, None, timeout)
-        .map_err(|err| format!("qm-streamer-ingress wait_for_matching_subscriber failed: {err}"))?;
-    if !matched {
-        let _ = zenoh.close();
-        return Err(
-            "qm-streamer-ingress timed out waiting for matching Zenoh subscriber".to_owned(),
-        );
+    let deadline = Instant::now() + timeout;
+    let slice = Duration::from_millis(25);
+    loop {
+        if is_worker_cancelled(Some(cancel)) {
+            let _ = zenoh.close();
+            return Err(
+                "qm-streamer-ingress cancelled while waiting for matching Zenoh subscriber"
+                    .to_owned(),
+            );
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = zenoh.close();
+            return Err(
+                "qm-streamer-ingress timed out waiting for matching Zenoh subscriber".to_owned(),
+            );
+        }
+        match zenoh.wait_for_matching_subscriber(
+            UMessageType::Publish,
+            topic,
+            None,
+            remaining.min(slice),
+        ) {
+            Ok(true) => return Ok(Arc::new(zenoh)),
+            Ok(false) => {}
+            Err(err) => {
+                let _ = zenoh.close();
+                return Err(format!(
+                    "qm-streamer-ingress wait_for_matching_subscriber failed: {err}"
+                ));
+            }
+        }
     }
-    Ok(Arc::new(zenoh))
 }
 
 fn wait_for_shm_sample_ready<const SLOTS: usize>(
@@ -793,7 +1080,7 @@ fn wait_for_shm_sample_ready<const SLOTS: usize>(
     let deadline = Instant::now() + timeout;
     let mut probes = 0_u32;
     while Instant::now() < deadline {
-        if cancel.exists() {
+        if is_worker_cancelled(Some(cancel)) {
             return Err("qm-streamer-ingress cancelled waiting for sample readiness".to_owned());
         }
         let _ = sub.update_connections();
@@ -828,9 +1115,25 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
         wait_for_ready_or_cancel(Path::new(&spec.wait_zenoh_ready), Some(cancel), timeout)?;
     let locator = parse_zenoh_locator(&zenoh_ready_text)?;
 
+    // Complete Zenoh connection and subscriber matching BEFORE acquiring any
+    // `iceoryx2` SHM subscriber so:
+    // 1. A stalled or mismatched Zenoh wait never holds SHM handles, and
+    // 2. Rust reverse-declaration drop order automatically drops SHM handles
+    //    before Zenoh teardown on every early-return error path.
+    let zenoh = open_zenoh_connector(
+        &spec.zenoh_local_authority,
+        &locator,
+        Arc::clone(&codec),
+        &topic,
+        cancel,
+        timeout,
+    )?;
+
     match &spec.mode {
         QmIngressMode::Forward => {
             let mut kernel = build_shm_to_classic_kernel(&topic, spec.encoding_id, 0)?;
+            let classic = Arc::new(CountingClassicTransport::new(Arc::clone(&zenoh)));
+            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
             let mut ingress_rx = HotAllocRx::new(CountingRx::new(open_m03_subscriber::<4>(
                 &in_cfg,
                 TransportOrigin(spec.ingress_origin),
@@ -847,16 +1150,6 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 Path::new(&spec.streamer_ingress_ready_file),
                 &format!("pid={pid}\n"),
             )?;
-
-            let zenoh = open_zenoh_connector(
-                &spec.zenoh_local_authority,
-                &locator,
-                Arc::clone(&codec),
-                &topic,
-                timeout,
-            )?;
-            let classic = Arc::new(CountingClassicTransport::new(Arc::clone(&zenoh)));
-            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
 
             let _ = wait_for_ready_or_cancel(
                 Path::new(&spec.wait_sender_ready),
@@ -881,7 +1174,7 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
             let fut = driver.forward_one(&mut ingress_rx, &binding, mark, Some(&wall));
             ingress_rx.set_armed(false);
             let lease_released_before_await = ingress_rx.inner().counters().release_calls == 1;
-            let step = block_on_timeout(fut, timeout)?
+            let step = block_on_timeout_or_cancel(fut, Some(cancel), timeout)?
                 .map_err(|err| format!("ShmToClassicDriver::forward_one failed: {err}"))?;
 
             let (forwarded, forwarded_payload_bytes) = match step {
@@ -906,12 +1199,7 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 timeout,
             )?;
 
-            let slots_clean = kernel_slots_are_clean(&kernel);
-            let classic_sends = classic.send_calls();
-            drop(classic_dyn);
-            drop(classic);
-            close_zenoh_transport(zenoh);
-
+            // Explicitly retire and drop all SHM handles BEFORE Zenoh teardown.
             ingress_rx
                 .retire_rx(in_route)
                 .map_err(|code| format!("qm-streamer-ingress Rx::retire_rx failed: {code:?}"))?;
@@ -919,6 +1207,12 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
             let shm_hot_alloc_calls = ingress_rx.hot_alloc_calls();
             let origin = ingress_rx.inner().inner().origin().0;
             drop(ingress_rx);
+
+            let slots_clean = kernel_slots_are_clean(&kernel);
+            let classic_sends = classic.send_calls();
+            drop(classic_dyn);
+            drop(classic);
+            close_zenoh_transport(zenoh);
 
             emit_worker_report(&QmStreamerIngressReport {
                 pid,
@@ -938,6 +1232,8 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
         }
         QmIngressMode::BitFlipOnClassic => {
             let mut kernel = build_shm_to_classic_kernel(&topic, spec.encoding_id, 0)?;
+            let classic = Arc::new(BitFlipClassicTransport::new(Arc::clone(&zenoh)));
+            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
             let mut ingress_rx = CountingRx::new(open_m03_subscriber::<4>(
                 &in_cfg,
                 TransportOrigin(spec.ingress_origin),
@@ -954,16 +1250,6 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 Path::new(&spec.streamer_ingress_ready_file),
                 &format!("pid={pid}\n"),
             )?;
-
-            let zenoh = open_zenoh_connector(
-                &spec.zenoh_local_authority,
-                &locator,
-                Arc::clone(&codec),
-                &topic,
-                timeout,
-            )?;
-            let classic = Arc::new(BitFlipClassicTransport::new(Arc::clone(&zenoh)));
-            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
 
             let _ = wait_for_ready_or_cancel(
                 Path::new(&spec.wait_sender_ready),
@@ -981,9 +1267,10 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
             let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), Some(cancel), timeout)?;
             let binding = shm_to_classic_binding(in_route, None);
             let mark = ingress_rx.drain_mark();
-            let step = block_on_timeout(
+            let step = block_on_timeout_or_cancel(
                 ShmToClassicDriver::new(&mut kernel, classic_dyn.as_ref(), codec.as_ref())
                     .forward_one(&mut ingress_rx, &binding, mark, Some(&wall)),
+                Some(cancel),
                 timeout,
             )?
             .map_err(|err| format!("bitflip forward_one failed: {err}"))?;
@@ -1001,16 +1288,17 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 timeout,
             )?;
 
-            let slots_clean = kernel_slots_are_clean(&kernel);
-            let sends = classic.send_calls.load(Ordering::SeqCst);
-            drop(classic_dyn);
-            drop(classic);
-            close_zenoh_transport(zenoh);
-
             let _ = ingress_rx.retire_rx(in_route);
             let rx_counters = ingress_rx.counters();
             let origin = ingress_rx.inner().origin().0;
             drop(ingress_rx);
+
+            let slots_clean = kernel_slots_are_clean(&kernel);
+            let sends = classic.send_calls.load(Ordering::SeqCst);
+            let bit_flip = classic.take_record();
+            drop(classic_dyn);
+            drop(classic);
+            close_zenoh_transport(zenoh);
 
             emit_worker_report(&QmStreamerIngressReport {
                 pid,
@@ -1021,6 +1309,7 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 kernel_slots_clean: slots_clean,
                 classic_send_calls: sends,
                 classic_inner_zenoh_sends: sends,
+                bit_flip,
                 ingress_rx_counters: rx_counters,
                 cold_alloc_calls: cold_alloc.alloc_calls,
                 refusal: "none".to_owned(),
@@ -1029,6 +1318,11 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
         }
         QmIngressMode::KeyMutationOnClassic => {
             let mut kernel = build_shm_to_classic_kernel(&topic, spec.encoding_id, 0)?;
+            let classic = Arc::new(KeyMutatingClassicTransport::new(
+                Arc::clone(&zenoh),
+                Arc::clone(&codec),
+            ));
+            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
             let mut ingress_rx = CountingRx::new(open_m03_subscriber::<4>(
                 &in_cfg,
                 TransportOrigin(spec.ingress_origin),
@@ -1045,19 +1339,6 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 Path::new(&spec.streamer_ingress_ready_file),
                 &format!("pid={pid}\n"),
             )?;
-
-            let zenoh = open_zenoh_connector(
-                &spec.zenoh_local_authority,
-                &locator,
-                Arc::clone(&codec),
-                &topic,
-                timeout,
-            )?;
-            let classic = Arc::new(KeyMutatingClassicTransport::new(
-                Arc::clone(&zenoh),
-                Arc::clone(&codec),
-            ));
-            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
 
             let _ = wait_for_ready_or_cancel(
                 Path::new(&spec.wait_sender_ready),
@@ -1075,9 +1356,10 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
             let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), Some(cancel), timeout)?;
             let binding = shm_to_classic_binding(in_route, None);
             let mark = ingress_rx.drain_mark();
-            let step = block_on_timeout(
+            let step = block_on_timeout_or_cancel(
                 ShmToClassicDriver::new(&mut kernel, classic_dyn.as_ref(), codec.as_ref())
                     .forward_one(&mut ingress_rx, &binding, mark, Some(&wall)),
+                Some(cancel),
                 timeout,
             )?
             .map_err(|err| format!("keymut forward_one failed: {err}"))?;
@@ -1094,16 +1376,17 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 timeout,
             )?;
 
-            let slots_clean = kernel_slots_are_clean(&kernel);
-            let sends = classic.send_calls.load(Ordering::SeqCst);
-            drop(classic_dyn);
-            drop(classic);
-            close_zenoh_transport(zenoh);
-
             let _ = ingress_rx.retire_rx(in_route);
             let rx_counters = ingress_rx.counters();
             let origin = ingress_rx.inner().origin().0;
             drop(ingress_rx);
+
+            let slots_clean = kernel_slots_are_clean(&kernel);
+            let sends = classic.send_calls.load(Ordering::SeqCst);
+            let key_mutation = classic.take_record();
+            drop(classic_dyn);
+            drop(classic);
+            close_zenoh_transport(zenoh);
 
             emit_worker_report(&QmStreamerIngressReport {
                 pid,
@@ -1113,6 +1396,7 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 kernel_slots_clean: slots_clean,
                 classic_send_calls: sends,
                 classic_inner_zenoh_sends: sends,
+                key_mutation,
                 ingress_rx_counters: rx_counters,
                 cold_alloc_calls: cold_alloc.alloc_calls,
                 refusal: "none".to_owned(),
@@ -1121,6 +1405,8 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
         }
         QmIngressMode::UnknownMetadata => {
             let mut kernel = build_shm_to_classic_kernel(&topic, spec.encoding_id, 0)?;
+            let classic = Arc::new(CountingClassicTransport::new(Arc::clone(&zenoh)));
+            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
             let mut ingress_rx = CountingRx::new(open_m03_subscriber::<4>(
                 &in_cfg,
                 TransportOrigin(spec.ingress_origin),
@@ -1138,16 +1424,6 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 &format!("pid={pid}\n"),
             )?;
 
-            let zenoh = open_zenoh_connector(
-                &spec.zenoh_local_authority,
-                &locator,
-                Arc::clone(&codec),
-                &topic,
-                timeout,
-            )?;
-            let classic = Arc::new(CountingClassicTransport::new(Arc::clone(&zenoh)));
-            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
-
             let _ = wait_for_ready_or_cancel(
                 Path::new(&spec.wait_sender_ready),
                 Some(cancel),
@@ -1164,9 +1440,10 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
             let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), Some(cancel), timeout)?;
             let binding = shm_to_classic_binding(in_route, None);
             let mark = ingress_rx.drain_mark();
-            let step = block_on_timeout(
+            let step = block_on_timeout_or_cancel(
                 ShmToClassicDriver::new(&mut kernel, classic_dyn.as_ref(), codec.as_ref())
                     .forward_one(&mut ingress_rx, &binding, mark, Some(&wall)),
+                Some(cancel),
                 timeout,
             )?
             .map_err(|err| format!("unknown-meta forward_one failed: {err}"))?;
@@ -1191,16 +1468,16 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 timeout,
             )?;
 
+            let _ = ingress_rx.retire_rx(in_route);
+            let rx_counters = ingress_rx.counters();
+            let origin = ingress_rx.inner().origin().0;
+            drop(ingress_rx);
+
             let slots_clean = kernel_slots_are_clean(&kernel);
             let sends = classic.send_calls();
             drop(classic_dyn);
             drop(classic);
             close_zenoh_transport(zenoh);
-
-            let _ = ingress_rx.retire_rx(in_route);
-            let rx_counters = ingress_rx.counters();
-            let origin = ingress_rx.inner().origin().0;
-            drop(ingress_rx);
 
             emit_worker_report(&QmStreamerIngressReport {
                 pid,
@@ -1218,6 +1495,8 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
         }
         QmIngressMode::WithheldRelease => {
             let mut kernel = build_shm_to_classic_kernel(&topic, spec.encoding_id, 0)?;
+            let classic = Arc::new(CountingClassicTransport::new(Arc::clone(&zenoh)));
+            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
             let sub = open_m03_subscriber::<4>(
                 &in_cfg,
                 TransportOrigin(spec.ingress_origin),
@@ -1237,16 +1516,6 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 &format!("pid={pid}\n"),
             )?;
 
-            let zenoh = open_zenoh_connector(
-                &spec.zenoh_local_authority,
-                &locator,
-                Arc::clone(&codec),
-                &topic,
-                timeout,
-            )?;
-            let classic = Arc::new(CountingClassicTransport::new(Arc::clone(&zenoh)));
-            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
-
             let _ = wait_for_ready_or_cancel(
                 Path::new(&spec.wait_sender_ready),
                 Some(cancel),
@@ -1263,9 +1532,10 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
             let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), Some(cancel), timeout)?;
             let binding = shm_to_classic_binding(in_route, None);
             let mark = ingress_rx.drain_mark();
-            let res = block_on_timeout(
+            let res = block_on_timeout_or_cancel(
                 ShmToClassicDriver::new(&mut kernel, classic_dyn.as_ref(), codec.as_ref())
                     .forward_one(&mut ingress_rx, &binding, mark, Some(&wall)),
+                Some(cancel),
                 timeout,
             )?;
 
@@ -1290,16 +1560,16 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 timeout,
             )?;
 
+            let _ = ingress_rx.retire_rx(in_route);
+            let rx_counters = ingress_rx.counters();
+            let origin = ingress_rx.inner().inner().origin().0;
+            drop(ingress_rx);
+
             let slots_clean = kernel_slots_are_clean(&kernel);
             let sends = classic.send_calls();
             drop(classic_dyn);
             drop(classic);
             close_zenoh_transport(zenoh);
-
-            let _ = ingress_rx.retire_rx(in_route);
-            let rx_counters = ingress_rx.counters();
-            let origin = ingress_rx.inner().inner().origin().0;
-            drop(ingress_rx);
 
             emit_worker_report(&QmStreamerIngressReport {
                 pid,
@@ -1325,8 +1595,15 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
         } => {
             let expose_first = matches!(spec.mode, QmIngressMode::CancelAfterExposure { .. });
             // Configure `retries = 1` with `Unavailable` transient on a 1-slot kernel so
-            // any retry after `Uncertain` or any leaked slot is immediately exposed!
+            // any retry after `Uncertain` or any leaked slot is immediately exposed.
             let mut kernel = build_shm_to_classic_kernel(&topic, spec.encoding_id, 1)?;
+            let classic = Arc::new(CancellableFirstSendTransport::new(
+                Arc::clone(&zenoh),
+                expose_first,
+                timeout,
+            ));
+            let observer = Arc::new(ObservingClassicTransport::new(Arc::clone(&classic)));
+            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&observer) as Arc<dyn UTransport>;
             let mut ingress_rx = CountingRx::new(open_m03_subscriber::<4>(
                 &in_cfg,
                 TransportOrigin(spec.ingress_origin),
@@ -1344,20 +1621,6 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 &format!("pid={pid}\n"),
             )?;
 
-            let zenoh = open_zenoh_connector(
-                &spec.zenoh_local_authority,
-                &locator,
-                Arc::clone(&codec),
-                &topic,
-                timeout,
-            )?;
-            let classic = Arc::new(CancellableFirstSendTransport::new(
-                Arc::clone(&zenoh),
-                expose_first,
-                timeout,
-            ));
-            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
-
             let _ = wait_for_ready_or_cancel(
                 Path::new(&spec.wait_sender_ready),
                 Some(cancel),
@@ -1372,7 +1635,7 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
             )?;
 
             // Frame 1: poll `ForwardOneFuture` once to enter Classic `send`, confirm
-            // `Poll::Pending`, then drop `ForwardOneFuture` to trigger cancel settlement.
+            // `Poll::Pending`, then drop `ForwardOneFuture` to trigger `SendFuture::cancel`.
             let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), Some(cancel), timeout)?;
             let binding = shm_to_classic_binding(in_route, None);
             let mark1 = ingress_rx.drain_mark();
@@ -1392,40 +1655,37 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 drop(fut1);
             }
 
+            // Sample the genuine post-cancel `ExposureWitness` directly from the
+            // `SendFuture` that `ShmToClassicDriver` just cancelled, alongside
+            // honest attempt/handoff counts and the aggregate kernel loss bucket.
             let cancelled_frame_attempts = classic.outer_send_calls();
-            let cancel_witness = classic.cancel_witness();
-            let expected_status = if expose_first {
-                RefusalCode::UNKNOWN
-            } else {
-                RefusalCode::CANCELLED
-            };
-            let failed_loss_count = kernel
-                .losses(QM_ROUTE_ID)
-                .map_err(|err| format!("kernel losses failed: {err:?}"))?
-                .count(ForwardError::Failed {
-                    status: expected_status,
-                });
+            let cancelled_frame_handoffs = classic.inner_zenoh_sends();
+            let cancelled_frame_dropped = classic.first_future_dropped();
+            let post_cancel_exposure = observer.first_witness_exposure();
+            let failed_loss_count = aggregate_failed_loss_count(&kernel)?;
             let slots_clean_after_cancel = kernel_slots_are_clean(&kernel);
 
             // Frame 2: signal sender to publish follow-up frame on the same 1-slot kernel.
             write_ready_file_atomic(Path::new(send_second_file), &format!("pid={pid}\n"))?;
             let _ = wait_for_ready_or_cancel(Path::new(wait_sent_second), Some(cancel), timeout)?;
             let mark2 = ingress_rx.drain_mark();
-            let step2 = block_on_timeout(
+            let step2 = block_on_timeout_or_cancel(
                 ShmToClassicDriver::new(&mut kernel, classic_dyn.as_ref(), codec.as_ref())
                     .forward_one(&mut ingress_rx, &binding, mark2, Some(&wall)),
+                Some(cancel),
                 timeout,
             )?
             .map_err(|err| format!("follow-up forward_one after cancel failed: {err}"))?;
-            let followup_ok = matches!(
-                step2,
+            let followup_ordinal = match step2 {
                 ShmToClassicStep::Forwarded {
                     route: QM_ROUTE_ID,
-                    ordinal: 1,
+                    ordinal,
                     attempts: 1,
                     ..
-                }
-            );
+                } => Some(ordinal),
+                _ => None,
+            };
+            let followup_ok = followup_ordinal == Some(1);
 
             write_ready_file_atomic(Path::new(&spec.ingress_done_file), &format!("pid={pid}\n"))?;
             write_ready_file_atomic(Path::new(&spec.sender_done_file), &format!("pid={pid}\n"))?;
@@ -1435,48 +1695,51 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 timeout,
             )?;
 
-            let slots_clean = slots_clean_after_cancel && kernel_slots_are_clean(&kernel);
-            let outer_sends = classic.outer_send_calls();
-            let inner_sends = classic.inner_zenoh_sends();
-            drop(classic_dyn);
-            drop(classic);
-            close_zenoh_transport(zenoh);
-
             let _ = ingress_rx.retire_rx(in_route);
             let rx_counters = ingress_rx.counters();
             let origin = ingress_rx.inner().origin().0;
             drop(ingress_rx);
 
-            let (cancelled_loss_count, uncertain_loss_count, refusal) = if expose_first {
-                let ok = cancel_witness == 2
+            let slots_clean = slots_clean_after_cancel && kernel_slots_are_clean(&kernel);
+            let outer_sends = classic.outer_send_calls();
+            let inner_sends = classic.inner_zenoh_sends();
+            drop(classic_dyn);
+            drop(observer);
+            drop(classic);
+            close_zenoh_transport(zenoh);
+
+            let refusal = if expose_first {
+                let ok = post_cancel_exposure == Some(ObservedExposure::Uncertain)
+                    && cancelled_frame_dropped
                     && failed_loss_count == 1
                     && cancelled_frame_attempts == 1
+                    && cancelled_frame_handoffs == 1
                     && inner_sends == 2
                     && slots_clean
                     && followup_ok;
-                let tag = if ok {
+                if ok {
                     "uncertain_after_exposure".to_owned()
                 } else {
                     format!(
-                        "cancel_after_mismatch_wit={cancel_witness}_loss={failed_loss_count}_att={cancelled_frame_attempts}_inner={inner_sends}_clean={slots_clean}_f2={followup_ok}"
+                        "cancel_after_mismatch_exp={post_cancel_exposure:?}_drop={cancelled_frame_dropped}_loss={failed_loss_count}_att={cancelled_frame_attempts}_handoff={cancelled_frame_handoffs}_inner={inner_sends}_clean={slots_clean}_ord={followup_ordinal:?}"
                     )
-                };
-                (0_u64, u64::from(failed_loss_count), tag)
+                }
             } else {
-                let ok = cancel_witness == 1
+                let ok = post_cancel_exposure == Some(ObservedExposure::NotExposed)
+                    && cancelled_frame_dropped
                     && failed_loss_count == 1
                     && cancelled_frame_attempts == 1
+                    && cancelled_frame_handoffs == 0
                     && inner_sends == 1
                     && slots_clean
                     && followup_ok;
-                let tag = if ok {
+                if ok {
                     "cancelled_before_exposure".to_owned()
                 } else {
                     format!(
-                        "cancel_before_mismatch_wit={cancel_witness}_loss={failed_loss_count}_att={cancelled_frame_attempts}_inner={inner_sends}_clean={slots_clean}_f2={followup_ok}"
+                        "cancel_before_mismatch_exp={post_cancel_exposure:?}_drop={cancelled_frame_dropped}_loss={failed_loss_count}_att={cancelled_frame_attempts}_handoff={cancelled_frame_handoffs}_inner={inner_sends}_clean={slots_clean}_ord={followup_ordinal:?}"
                     )
-                };
-                (u64::from(failed_loss_count), 0_u64, tag)
+                }
             };
 
             emit_worker_report(&QmStreamerIngressReport {
@@ -1488,8 +1751,11 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 classic_send_calls: outer_sends,
                 classic_inner_zenoh_sends: inner_sends,
                 cancelled_frame_attempts,
-                cancelled_loss_count,
-                uncertain_loss_count,
+                cancelled_frame_handoffs,
+                cancelled_frame_dropped,
+                post_cancel_exposure,
+                aggregate_failed_loss_count: failed_loss_count,
+                followup_ordinal,
                 ingress_rx_counters: rx_counters,
                 cold_alloc_calls: cold_alloc.alloc_calls,
                 refusal,
@@ -1498,6 +1764,8 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
         }
         QmIngressMode::ForcedClassicFallbackOnLoan => {
             let mut kernel = build_shm_to_classic_kernel(&topic, spec.encoding_id, 0)?;
+            let classic = Arc::new(CountingClassicTransport::new(Arc::clone(&zenoh)));
+            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
             let mut ingress_rx = CountingRx::new(open_m03_subscriber::<4>(
                 &in_cfg,
                 TransportOrigin(spec.ingress_origin),
@@ -1514,16 +1782,6 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 Path::new(&spec.streamer_ingress_ready_file),
                 &format!("pid={pid}\n"),
             )?;
-
-            let zenoh = open_zenoh_connector(
-                &spec.zenoh_local_authority,
-                &locator,
-                Arc::clone(&codec),
-                &topic,
-                timeout,
-            )?;
-            let classic = Arc::new(CountingClassicTransport::new(Arc::clone(&zenoh)));
-            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
 
             let _ = wait_for_ready_or_cancel(
                 Path::new(&spec.wait_sender_ready),
@@ -1542,9 +1800,10 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
             // Declare a native loan representation on the detached byte-only Classic leg.
             let bad_binding = shm_to_classic_binding(in_route, Some(NATIVE_WRITER_FINGERPRINT));
             let mark = ingress_rx.drain_mark();
-            let res = block_on_timeout(
+            let res = block_on_timeout_or_cancel(
                 ShmToClassicDriver::new(&mut kernel, classic_dyn.as_ref(), codec.as_ref())
                     .forward_one(&mut ingress_rx, &bad_binding, mark, Some(&wall)),
+                Some(cancel),
                 timeout,
             )?;
 
@@ -1567,15 +1826,15 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 timeout,
             )?;
 
+            let _ = ingress_rx.retire_rx(in_route);
+            let origin = ingress_rx.inner().origin().0;
+            drop(ingress_rx);
+
             let slots_clean = kernel_slots_are_clean(&kernel);
             let sends = classic.send_calls();
             drop(classic_dyn);
             drop(classic);
             close_zenoh_transport(zenoh);
-
-            let _ = ingress_rx.retire_rx(in_route);
-            let origin = ingress_rx.inner().origin().0;
-            drop(ingress_rx);
 
             emit_worker_report(&QmStreamerIngressReport {
                 pid,
@@ -1593,6 +1852,8 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
         }
         QmIngressMode::IngressTraitRefusal => {
             let mut kernel = build_shm_to_classic_kernel(&topic, spec.encoding_id, 0)?;
+            let classic = Arc::new(CountingClassicTransport::new(Arc::clone(&zenoh)));
+            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
             let sub = open_m03_subscriber::<4>(
                 &in_cfg,
                 TransportOrigin(spec.ingress_origin),
@@ -1611,16 +1872,6 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 Path::new(&spec.streamer_ingress_ready_file),
                 &format!("pid={pid}\n"),
             )?;
-
-            let zenoh = open_zenoh_connector(
-                &spec.zenoh_local_authority,
-                &locator,
-                Arc::clone(&codec),
-                &topic,
-                timeout,
-            )?;
-            let classic = Arc::new(CountingClassicTransport::new(Arc::clone(&zenoh)));
-            let classic_dyn: Arc<dyn UTransport> = Arc::clone(&classic) as Arc<dyn UTransport>;
 
             let _ = wait_for_ready_or_cancel(
                 Path::new(&spec.wait_sender_ready),
@@ -1642,9 +1893,10 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
             let expected_refusal = ingress_rx.inner().refusal();
             let binding = shm_to_classic_binding(in_route, None);
             let mark = ingress_rx.drain_mark();
-            let res = block_on_timeout(
+            let res = block_on_timeout_or_cancel(
                 ShmToClassicDriver::new(&mut kernel, classic_dyn.as_ref(), codec.as_ref())
                     .forward_one(&mut ingress_rx, &binding, mark, Some(&wall)),
+                Some(cancel),
                 timeout,
             )?;
 
@@ -1701,16 +1953,16 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 timeout,
             )?;
 
+            let _ = ingress_rx.retire_rx(in_route);
+            let rx_counters = ingress_rx.counters();
+            let origin = ingress_rx.inner().inner().origin().0;
+            drop(ingress_rx);
+
             let slots_clean = kernel_slots_are_clean(&kernel);
             let sends = classic.send_calls();
             drop(classic_dyn);
             drop(classic);
             close_zenoh_transport(zenoh);
-
-            let _ = ingress_rx.retire_rx(in_route);
-            let rx_counters = ingress_rx.counters();
-            let origin = ingress_rx.inner().inner().origin().0;
-            drop(ingress_rx);
 
             emit_worker_report(&QmStreamerIngressReport {
                 pid,
@@ -1733,6 +1985,40 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
     }
 }
 
+#[derive(Default)]
+struct EgressDrainTotals {
+    processed: u32,
+    forwarded: u32,
+}
+
+fn drain_inbox_all<E: Tx, C: AttributesCodec + ?Sized>(
+    driver: &mut ClassicToShmDriver<'_, E, 1, 1, 0, 0, 1>,
+    binding: ClassicToShmBinding,
+    codec: &C,
+    inbox: &ClassicInboxListener,
+    wall: &SystemWallClock,
+    totals: &mut EgressDrainTotals,
+) -> Result<(), String> {
+    for _ in 0..64 {
+        if inbox.queued_len() == 0 {
+            break;
+        }
+        let summary = driver
+            .drain_inbox(binding, codec, inbox, 16, Some(wall))
+            .map_err(|err| format!("ClassicToShmDriver::drain_inbox failed: {err}"))?;
+        totals.processed = totals
+            .processed
+            .saturating_add(u32::try_from(summary.processed).unwrap_or(u32::MAX));
+        totals.forwarded = totals
+            .forwarded
+            .saturating_add(u32::try_from(summary.forwarded).unwrap_or(u32::MAX));
+        if summary.processed == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
     verify_counting_allocator_installed()?;
     let spec: QmStreamerEgressSpec = serde_json::from_str(spec_json)
@@ -1749,7 +2035,8 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
     let mut kernel = build_classic_to_shm_kernel(&topic, spec.encoding_id)?;
 
     // Open Zenoh listener on an ephemeral loopback TCP port and register `ClassicInboxListener`
-    // strictly through `Arc<dyn UTransport>`.
+    // strictly through `Arc<dyn UTransport>`. Declare Zenoh handles BEFORE SHM handles so
+    // SHM always drops first on error/cancel unwinds.
     let zenoh_cfg =
         ZenohTransportConfig::tcp_listener(&spec.zenoh_local_authority, "tcp/127.0.0.1:0");
     let zenoh = Arc::new(
@@ -1766,12 +2053,43 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
 
     let classic_dyn: Arc<dyn UTransport> = Arc::clone(&zenoh) as Arc<dyn UTransport>;
     let inbox = Arc::new(ClassicInboxListener::new(16));
-    let listener_dyn: Arc<dyn UListener> = Arc::clone(&inbox) as Arc<dyn UListener>;
-    let guard = block_on_timeout(
+    let counting_inbox = Arc::new(CountingInboxListener::new(Arc::clone(&inbox)));
+    let listener_dyn: Arc<dyn UListener> = Arc::clone(&counting_inbox) as Arc<dyn UListener>;
+    let guard = block_on_timeout_or_cancel(
         classic_dyn.register_listener(&topic, None, listener_dyn),
+        Some(cancel),
         timeout,
     )?
     .map_err(|err| format!("qm-streamer-egress register_listener failed: {err}"))?;
+
+    let wire_tap_cell: Arc<Mutex<Option<WireTapFrame>>> = Arc::new(Mutex::new(None));
+    let wire_tap_handle = if matches!(
+        spec.mode,
+        QmEgressMode::ExpectZero {
+            require_malformed_drop: true
+        }
+    ) {
+        let cell = Arc::clone(&wire_tap_cell);
+        let sub_filter = SubscriptionFilter::publish(topic.clone());
+        Some(
+            zenoh
+                .subscribe(&sub_filter, move |received| {
+                    let mut slot = cell
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if slot.is_none() {
+                        *slot = Some(WireTapFrame {
+                            key_expr: received.key_expr,
+                            metadata_hex: encode_hex(&received.metadata),
+                            payload_len: received.payload.len(),
+                        });
+                    }
+                })
+                .map_err(|err| format!("qm-streamer-egress wire tap subscribe failed: {err}"))?,
+        )
+    } else {
+        None
+    };
 
     // Open egress SHM publisher once safety-receiver is ready, warm connections, then advertise Zenoh locator.
     let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_receiver_ready), Some(cancel), timeout)?;
@@ -1816,31 +2134,42 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
         native_representation: None,
     };
 
-    let mut total_processed = 0_u32;
-    let mut total_forwarded = 0_u32;
+    let mut totals = EgressDrainTotals::default();
+    let quiesce_settle = Duration::from_millis(50);
 
     match spec.mode {
         QmEgressMode::Forward { expected_frames } => {
             egress_tx.set_armed(true);
             let deadline = Instant::now() + timeout;
-            while (total_forwarded as usize) < expected_frames {
-                if cancel.exists() {
+            while (totals.forwarded as usize) < expected_frames {
+                if is_worker_cancelled(Some(cancel)) {
                     egress_tx.set_armed(false);
                     return Err("qm-streamer-egress cancelled while draining inbox".to_owned());
                 }
                 if inbox.queued_len() > 0 {
+                    let remaining_expected =
+                        expected_frames.saturating_sub(totals.forwarded as usize);
                     let summary = ClassicToShmDriver::new(&mut kernel, &mut egress_tx)
-                        .drain_inbox(binding, codec.as_ref(), &inbox, 4, Some(&wall))
+                        .drain_inbox(
+                            binding,
+                            codec.as_ref(),
+                            &inbox,
+                            remaining_expected.max(1),
+                            Some(&wall),
+                        )
                         .map_err(|err| format!("ClassicToShmDriver::drain_inbox failed: {err}"))?;
-                    total_processed = total_processed
+                    totals.processed = totals
+                        .processed
                         .saturating_add(u32::try_from(summary.processed).unwrap_or(u32::MAX));
-                    total_forwarded = total_forwarded
+                    totals.forwarded = totals
+                        .forwarded
                         .saturating_add(u32::try_from(summary.forwarded).unwrap_or(u32::MAX));
                 } else {
                     if Instant::now() >= deadline {
                         egress_tx.set_armed(false);
                         return Err(format!(
-                            "qm-streamer-egress timed out after forwarding {total_forwarded}/{expected_frames} frames (malformed_dropped={})",
+                            "qm-streamer-egress timed out after forwarding {}/{expected_frames} frames (malformed_dropped={})",
+                            totals.forwarded,
                             zenoh.malformed_dropped()
                         ));
                     }
@@ -1848,6 +2177,58 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
                 }
             }
             egress_tx.set_armed(false);
+
+            // Wait for ingress to finish all sends, then quiesce listener callbacks
+            // and drain the inbox completely so extra duplicate Classic traffic is
+            // never hidden behind an early stop.
+            let _ = wait_for_ready_or_cancel(
+                Path::new(&spec.wait_ingress_done),
+                Some(cancel),
+                timeout,
+            )?;
+            let mut last_seen_received = counting_inbox.received();
+            let mut quiet_deadline = Instant::now() + quiesce_settle;
+            while Instant::now() < quiet_deadline && Instant::now() < deadline {
+                if is_worker_cancelled(Some(cancel)) {
+                    return Err("qm-streamer-egress cancelled during listener quiesce".to_owned());
+                }
+                if inbox.queued_len() > 0 {
+                    let mut driver = ClassicToShmDriver::new(&mut kernel, &mut egress_tx);
+                    drain_inbox_all(
+                        &mut driver,
+                        binding,
+                        codec.as_ref(),
+                        &inbox,
+                        &wall,
+                        &mut totals,
+                    )?;
+                }
+                let now_received = counting_inbox.received();
+                if now_received != last_seen_received {
+                    last_seen_received = now_received;
+                    quiet_deadline = Instant::now() + quiesce_settle;
+                } else {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+
+            if block_on_timeout_or_cancel(guard.unregister(), Some(cancel), timeout).is_err() {
+                let _ = guard.revoke();
+                if is_worker_cancelled(Some(cancel)) {
+                    return Err(
+                        "qm-streamer-egress cancelled during listener unregister".to_owned()
+                    );
+                }
+            }
+            let mut driver = ClassicToShmDriver::new(&mut kernel, &mut egress_tx);
+            drain_inbox_all(
+                &mut driver,
+                binding,
+                codec.as_ref(),
+                &inbox,
+                &wall,
+                &mut totals,
+            )?;
         }
         QmEgressMode::ExpectZero {
             require_malformed_drop,
@@ -1857,46 +2238,66 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
                 Some(cancel),
                 timeout,
             )?;
+            let deadline = Instant::now() + timeout;
             if require_malformed_drop {
-                let deadline = Instant::now() + timeout;
-                while zenoh.malformed_dropped() == 0 {
-                    if cancel.exists() {
+                while zenoh.malformed_dropped() == 0
+                    || wire_tap_cell
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_none()
+                {
+                    if is_worker_cancelled(Some(cancel)) {
                         return Err(
                             "qm-streamer-egress cancelled waiting for malformed drop".to_owned()
                         );
                     }
                     if Instant::now() >= deadline {
                         return Err(
-                            "qm-streamer-egress timed out waiting for Zenoh malformed_dropped >= 1"
+                            "qm-streamer-egress timed out waiting for Zenoh malformed_dropped >= 1 and wire tap"
                                 .to_owned(),
                         );
                     }
                     thread::sleep(Duration::from_millis(2));
                 }
-            } else {
-                // Brief settle to catch any erroneous asynchronous Zenoh delivery.
-                thread::sleep(Duration::from_millis(50));
             }
-            let summary = ClassicToShmDriver::new(&mut kernel, &mut egress_tx)
-                .drain_inbox(binding, codec.as_ref(), &inbox, 4, Some(&wall))
-                .map_err(|err| format!("ClassicToShmDriver::drain_inbox(zero) failed: {err}"))?;
-            total_processed = u32::try_from(summary.processed).unwrap_or(u32::MAX);
-            total_forwarded = u32::try_from(summary.forwarded).unwrap_or(u32::MAX);
+            let quiet_deadline = Instant::now() + quiesce_settle;
+            while Instant::now() < quiet_deadline && Instant::now() < deadline {
+                if is_worker_cancelled(Some(cancel)) {
+                    return Err("qm-streamer-egress cancelled during zero-mode quiesce".to_owned());
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            if block_on_timeout_or_cancel(guard.unregister(), Some(cancel), timeout).is_err() {
+                let _ = guard.revoke();
+                if is_worker_cancelled(Some(cancel)) {
+                    return Err(
+                        "qm-streamer-egress cancelled during zero-mode listener unregister"
+                            .to_owned(),
+                    );
+                }
+            }
+            let mut driver = ClassicToShmDriver::new(&mut kernel, &mut egress_tx);
+            drain_inbox_all(
+                &mut driver,
+                binding,
+                codec.as_ref(),
+                &inbox,
+                &wall,
+                &mut totals,
+            )?;
         }
     }
 
     write_ready_file_atomic(Path::new(&spec.forwarded_file), &format!("pid={pid}\n"))?;
     let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_receiver_done), Some(cancel), timeout)?;
 
+    let inbox_received = counting_inbox.received();
+    let remaining_queued = inbox.queued_len();
     let malformed_dropped = zenoh.malformed_dropped();
     let inbox_dropped_full = inbox.dropped_full();
     let slots_clean = kernel_slots_are_clean(&kernel);
 
-    let _ = block_on_timeout(guard.unregister(), timeout);
-    drop(guard);
-    drop(classic_dyn);
-    close_zenoh_transport(zenoh);
-
+    // Explicitly retire and drop all SHM handles BEFORE potentially blocking Zenoh teardown.
     egress_tx
         .retire_tx(out_route)
         .map_err(|code| format!("qm-streamer-egress Tx::retire_tx failed: {code:?}"))?;
@@ -1905,16 +2306,30 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
     let origin = egress_tx.inner().inner().origin().0;
     drop(egress_tx);
 
+    if let Some(sub_handle) = wire_tap_handle {
+        let _ = zenoh.unregister(sub_handle);
+    }
+    let wire_tap_frame = wire_tap_cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    drop(guard);
+    drop(classic_dyn);
+    close_zenoh_transport(zenoh);
+
     emit_worker_report(&QmStreamerEgressReport {
         pid,
         egress_origin: origin,
-        forwarded: total_forwarded,
-        processed: total_processed,
+        forwarded: totals.forwarded,
+        processed: totals.processed,
+        inbox_received,
+        remaining_queued,
         malformed_dropped,
         inbox_dropped_full,
         kernel_slots_clean: slots_clean,
         egress_tx_counters: tx_counters,
         shm_hot_alloc_calls,
         cold_alloc_calls: cold1.alloc_calls.saturating_add(cold2.alloc_calls),
+        wire_tap_frame,
     })
 }

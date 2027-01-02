@@ -8,8 +8,6 @@
 //! [`crate::zenoh_backend::ZenohBackend`]) execute live `Arc<dyn up_rust::UTransport>`
 //! operations and emit `onreceive` notifications.
 
-use std::collections::BTreeMap;
-
 use serde::Serialize;
 
 use crate::cli::TransportKind;
@@ -151,30 +149,40 @@ impl Status {
 pub struct ListenerHandle(pub u64);
 
 /// Pluggable transport backend invoked by `AgentSession`.
+///
+/// The backend owns the single authoritative listener registration table (keyed
+/// by validated, normalized filter identity) so `AgentSession` and the backend
+/// can never diverge across aliases, reinitialization, or teardown failures.
 pub trait TransportBackend {
     /// Transport kind owned by this backend.
     fn transport_kind(&self) -> TransportKind;
 
-    /// Initializes the underlying transport with the manager-assigned URI/config.
+    /// Initializes (or atomically reinitializes) the underlying transport with
+    /// the manager-assigned URI/config.
     fn initialize_transport(&mut self, data: &JsonValue) -> Status;
 
     /// Sends a uProtocol message described by `data` and optional `payload`
     /// (resolved from top-level `payload` or nested Behave `data.payload`).
     fn send(&mut self, data: &JsonValue, payload: Option<&JsonValue>) -> Status;
 
-    /// Registers a listener for the resolved filter key and returns a retained guard handle.
+    /// Validates, normalizes, and registers a listener for `data`, returning a
+    /// retained guard handle.
     ///
     /// # Errors
     ///
-    /// Returns a non-OK [`Status`] when the backend rejects listener registration.
-    fn register_listener(
-        &mut self,
-        filter_key: &str,
-        data: &JsonValue,
-    ) -> Result<ListenerHandle, Status>;
+    /// Returns a non-OK [`Status`] when the filter is invalid
+    /// (`INVALID_ARGUMENT`), already registered (`ALREADY_EXISTS`), or rejected
+    /// by the transport.
+    fn register_listener(&mut self, data: &JsonValue) -> Result<ListenerHandle, Status>;
 
-    /// Unregisters a previously registered listener identified by its retained guard handle.
-    fn unregister_listener(&mut self, filter_key: &str, handle: ListenerHandle) -> Status;
+    /// Validates and normalizes `data` BEFORE lookup, then unregisters the
+    /// matching listener registration and drops all stored guards.
+    fn unregister_listener(&mut self, data: &JsonValue) -> Status;
+
+    /// Number of active listener registrations owned by this backend.
+    fn active_listener_count(&self) -> usize {
+        0
+    }
 
     /// Pops the next queued inbound `onreceive` payload JSON object, if supported.
     fn try_recv_onreceive(&mut self) -> Option<JsonValue> {
@@ -227,15 +235,11 @@ impl TransportBackend for UnwiredBackend {
         self.unwired_status("send")
     }
 
-    fn register_listener(
-        &mut self,
-        _filter_key: &str,
-        _data: &JsonValue,
-    ) -> Result<ListenerHandle, Status> {
+    fn register_listener(&mut self, _data: &JsonValue) -> Result<ListenerHandle, Status> {
         Err(self.unwired_status("registerlistener"))
     }
 
-    fn unregister_listener(&mut self, _filter_key: &str, _handle: ListenerHandle) -> Status {
+    fn unregister_listener(&mut self, _data: &JsonValue) -> Status {
         self.unwired_status("unregisterlistener")
     }
 }
@@ -247,7 +251,6 @@ pub struct AgentSession<B> {
     backend: B,
     transport_initialized: bool,
     assigned_transport_data: Option<JsonValue>,
-    listeners: BTreeMap<String, ListenerHandle>,
 }
 
 impl<B: TransportBackend> AgentSession<B> {
@@ -259,7 +262,6 @@ impl<B: TransportBackend> AgentSession<B> {
             backend,
             transport_initialized: false,
             assigned_transport_data: None,
-            listeners: BTreeMap::new(),
         }
     }
 
@@ -275,11 +277,6 @@ impl<B: TransportBackend> AgentSession<B> {
         &self.backend
     }
 
-    /// Mutable access to the underlying backend.
-    pub fn backend_mut(&mut self) -> &mut B {
-        &mut self.backend
-    }
-
     /// Pops the next queued unsolicited `onreceive` envelope from the backend, if any.
     pub fn try_pop_onreceive(&mut self) -> Option<JsonValue> {
         self.backend
@@ -287,10 +284,10 @@ impl<B: TransportBackend> AgentSession<B> {
             .map(|data| self.onreceive_message(data))
     }
 
-    /// Number of currently retained listener guards.
+    /// Number of currently retained listener registrations owned by the backend.
     #[must_use]
     pub fn active_listener_count(&self) -> usize {
-        self.listeners.len()
+        self.backend.active_listener_count()
     }
 
     /// Returns whether `initialize_transport` has succeeded.
@@ -326,10 +323,6 @@ impl<B: TransportBackend> AgentSession<B> {
     }
 
     /// Builds an unsolicited `onreceive` notification addressed by `ue`.
-    ///
-    /// Note: unsolicited `onreceive` emission from live transport listeners is
-    /// currently `UNIMPLEMENTED` in [`crate::runner::run_tcp_session`] until
-    /// transport backends are wired.
     #[must_use]
     pub fn onreceive_message(&self, data: JsonValue) -> JsonValue {
         let mut root = JsonMap::new();
@@ -477,21 +470,8 @@ impl<B: TransportBackend> AgentSession<B> {
                 "registerlistener requires 'data' filter object",
             );
         };
-        let filter_key = match canonical_filter_key(value) {
-            Ok(k) => k,
-            Err(status) => return status,
-        };
-        if self.listeners.contains_key(&filter_key) {
-            return Status::error(
-                UCode::AlreadyExists,
-                format!("listener already registered for filter {filter_key}"),
-            );
-        }
-        match self.backend.register_listener(&filter_key, value) {
-            Ok(handle) => {
-                self.listeners.insert(filter_key, handle);
-                Status::ok()
-            }
+        match self.backend.register_listener(value) {
+            Ok(_) => Status::ok(),
             Err(status) => status,
         }
     }
@@ -509,21 +489,7 @@ impl<B: TransportBackend> AgentSession<B> {
                 "unregisterlistener requires 'data' filter object",
             );
         };
-        let filter_key = match canonical_filter_key(value) {
-            Ok(k) => k,
-            Err(status) => return status,
-        };
-        let Some(&handle) = self.listeners.get(&filter_key) else {
-            return Status::error(
-                UCode::NotFound,
-                format!("no active listener guard found for filter {filter_key}"),
-            );
-        };
-        let status = self.backend.unregister_listener(&filter_key, handle);
-        if status.is_ok() {
-            self.listeners.remove(&filter_key);
-        }
-        status
+        self.backend.unregister_listener(value)
     }
 }
 

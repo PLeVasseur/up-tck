@@ -182,6 +182,8 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                     trait_path_refusal: None,
                     replay_window: None,
                     cancel_recovery: None,
+                    key_mutation: None,
+                    bit_flip: None,
                     detail: "abort scrubbed".to_owned(),
                 },
                 FaultCheckEvidence {
@@ -194,6 +196,8 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                     trait_path_refusal: None,
                     replay_window: None,
                     cancel_recovery: None,
+                    key_mutation: None,
+                    bit_flip: None,
                     detail: "bitflip refused".to_owned(),
                 },
                 FaultCheckEvidence {
@@ -215,6 +219,8 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                     }),
                     replay_window: None,
                     cancel_recovery: None,
+                    key_mutation: None,
+                    bit_flip: None,
                     detail: "trait refused".to_owned(),
                 },
             ],

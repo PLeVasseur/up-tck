@@ -15,8 +15,8 @@ use std::fs::{self, DirBuilder};
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ExitStatus};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::process::{Child, ChildStdin, ExitStatus};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,8 +26,52 @@ const MAX_CHILD_OUTPUT_BYTES: usize = 64 * 1024;
 const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const READY_FILE_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
+/// Environment variable set on spawned internal workers whose `stdin` is piped
+/// by the parent harness for immediate EOF-based cooperative shutdown.
+pub(crate) const WORKER_STDIN_SHUTDOWN_ENV: &str = "UP_TCK_STDIN_SHUTDOWN";
+
 static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
+static PARENT_SHUTDOWN_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+static PARENT_SHUTDOWN_SIGNALLED: AtomicBool = AtomicBool::new(false);
+
+/// Installs a one-time background stdin-EOF watcher inside an internal scenario
+/// worker when spawned with `UP_TCK_STDIN_SHUTDOWN=1`. Once blocked in `read(0)`
+/// it performs zero Rust heap allocations and immediately flips
+/// `PARENT_SHUTDOWN_SIGNALLED` when the parent closes the pipe or exits.
+pub(crate) fn install_worker_stdin_shutdown_watcher() {
+    if env::var_os(WORKER_STDIN_SHUTDOWN_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    if PARENT_SHUTDOWN_WATCHER_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("up-tck-stdin-watch".to_owned())
+        .spawn(|| {
+            let mut stdin = io::stdin();
+            let mut byte = [0_u8; 1];
+            loop {
+                match stdin.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            PARENT_SHUTDOWN_SIGNALLED.store(true, Ordering::Release);
+        });
+}
+
+/// Returns `true` when cooperative shutdown has been requested via either
+/// parent stdin EOF or creation of `cancel_path`.
+#[must_use]
+pub(crate) fn is_worker_cancelled(cancel_path: Option<&Path>) -> bool {
+    PARENT_SHUTDOWN_SIGNALLED.load(Ordering::Acquire) || cancel_path.is_some_and(Path::exists)
+}
 
 /// Exclusive private temporary directory guard created with atomic `mkdir(2)` (`0o700`)
 /// under [`std::env::temp_dir()`]. Never opens or deletes a pre-existing directory,
@@ -148,6 +192,7 @@ impl fmt::Display for ChildWaitError {
 #[derive(Debug)]
 pub(crate) struct ChildKillGuard {
     child: Option<Child>,
+    stdin: Option<ChildStdin>,
     pid: u32,
     stdout_reader: Option<JoinHandle<BoundedPipeRead>>,
     stderr_reader: Option<JoinHandle<BoundedPipeRead>>,
@@ -156,10 +201,12 @@ pub(crate) struct ChildKillGuard {
 impl ChildKillGuard {
     pub(crate) fn new(mut child: Child) -> Self {
         let pid = child.id();
+        let stdin = child.stdin.take();
         let stdout_reader = child.stdout.take().map(spawn_bounded_reader);
         let stderr_reader = child.stderr.take().map(spawn_bounded_reader);
         Self {
             child: Some(child),
+            stdin,
             pid,
             stdout_reader,
             stderr_reader,
@@ -170,7 +217,12 @@ impl ChildKillGuard {
         self.pid
     }
 
+    pub(crate) fn close_stdin(&mut self) {
+        let _ = self.stdin.take();
+    }
+
     pub(crate) fn kill_and_reap(&mut self) {
+        self.close_stdin();
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -228,15 +280,29 @@ impl Drop for ChildKillGuard {
     }
 }
 
-const COOPERATIVE_SHUTDOWN_GRACE: Duration = Duration::from_millis(600);
+const COOPERATIVE_SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
 
-fn shutdown_remaining_workers(
+pub(crate) fn shutdown_remaining_workers(
     children: &mut [(&'static str, ChildKillGuard)],
     outputs: &[Option<BoundedChildOutput>],
     cancel_file: Option<&Path>,
 ) {
+    // 1. Close every live child's stdin pipe FIRST so children watching stdin EOF
+    //    receive an immediate wake-up AND parent file descriptors are freed even
+    //    when shutdown follows an `EMFILE` partial-spawn failure.
+    let mut any_signalled = false;
+    for (idx, (_, guard)) in children.iter_mut().enumerate() {
+        if outputs.get(idx).is_some_and(Option::is_some) || guard.child.is_none() {
+            continue;
+        }
+        guard.close_stdin();
+        any_signalled = true;
+    }
     if let Some(path) = cancel_file {
         let _ = write_ready_file_atomic(path, "cancel=1\n");
+        any_signalled = true;
+    }
+    if any_signalled {
         let grace_deadline = Instant::now() + COOPERATIVE_SHUTDOWN_GRACE;
         while Instant::now() < grace_deadline {
             let mut all_done = true;
@@ -445,7 +511,8 @@ pub(crate) fn write_ready_file_atomic(path: &Path, content: &str) -> Result<(), 
 }
 
 /// Waits up to `timeout` for `path`, aborting early if `cancel_path` appears
-/// so sibling workers can exit cooperatively and run `iceoryx2` `Drop` cleanup.
+/// or the parent harness closes stdin so sibling workers can exit cooperatively
+/// and run `iceoryx2` `Drop` cleanup.
 pub(crate) fn wait_for_ready_or_cancel(
     path: &Path,
     cancel_path: Option<&Path>,
@@ -456,12 +523,13 @@ pub(crate) fn wait_for_ready_or_cancel(
         if let Ok(content) = fs::read_to_string(path) {
             return Ok(content);
         }
-        if let Some(cancel) = cancel_path
-            && cancel.exists()
-        {
+        if is_worker_cancelled(cancel_path) {
+            let source = cancel_path.map_or_else(
+                || "parent stdin EOF".to_owned(),
+                |p| p.display().to_string(),
+            );
             return Err(format!(
-                "worker cancelled via '{}' while waiting for '{}'",
-                cancel.display(),
+                "worker cancelled via '{source}' while waiting for '{}'",
                 path.display()
             ));
         }
