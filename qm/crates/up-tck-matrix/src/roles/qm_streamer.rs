@@ -765,6 +765,9 @@ pub struct WireTapFrame {
     pub metadata_hex: String,
     /// Wire payload length in bytes.
     pub payload_len: usize,
+    /// Hex-encoded wire payload bytes observed on the wire.
+    #[serde(default)]
+    pub payload_hex: String,
 }
 
 impl TransportIdentity for CancellableFirstSendTransport {
@@ -1267,13 +1270,12 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
             let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), Some(cancel), timeout)?;
             let binding = shm_to_classic_binding(in_route, None);
             let mark = ingress_rx.drain_mark();
-            let step = block_on_timeout_or_cancel(
-                ShmToClassicDriver::new(&mut kernel, classic_dyn.as_ref(), codec.as_ref())
-                    .forward_one(&mut ingress_rx, &binding, mark, Some(&wall)),
-                Some(cancel),
-                timeout,
-            )?
-            .map_err(|err| format!("bitflip forward_one failed: {err}"))?;
+            let mut driver =
+                ShmToClassicDriver::new(&mut kernel, classic_dyn.as_ref(), codec.as_ref());
+            let fut = driver.forward_one(&mut ingress_rx, &binding, mark, Some(&wall));
+            let lease_released_before_await = ingress_rx.counters().release_calls == 1;
+            let step = block_on_timeout_or_cancel(fut, Some(cancel), timeout)?
+                .map_err(|err| format!("bitflip forward_one failed: {err}"))?;
 
             let (forwarded, forwarded_payload_bytes) = match step {
                 ShmToClassicStep::Forwarded { payload_bytes, .. } => (1_u32, payload_bytes),
@@ -1305,7 +1307,7 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 ingress_origin: origin,
                 forwarded,
                 forwarded_payload_bytes,
-                lease_released_before_await: true,
+                lease_released_before_await,
                 kernel_slots_clean: slots_clean,
                 classic_send_calls: sends,
                 classic_inner_zenoh_sends: sends,
@@ -1356,13 +1358,12 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
             let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), Some(cancel), timeout)?;
             let binding = shm_to_classic_binding(in_route, None);
             let mark = ingress_rx.drain_mark();
-            let step = block_on_timeout_or_cancel(
-                ShmToClassicDriver::new(&mut kernel, classic_dyn.as_ref(), codec.as_ref())
-                    .forward_one(&mut ingress_rx, &binding, mark, Some(&wall)),
-                Some(cancel),
-                timeout,
-            )?
-            .map_err(|err| format!("keymut forward_one failed: {err}"))?;
+            let mut driver =
+                ShmToClassicDriver::new(&mut kernel, classic_dyn.as_ref(), codec.as_ref());
+            let fut = driver.forward_one(&mut ingress_rx, &binding, mark, Some(&wall));
+            let lease_released_before_await = ingress_rx.counters().release_calls == 1;
+            let step = block_on_timeout_or_cancel(fut, Some(cancel), timeout)?
+                .map_err(|err| format!("keymut forward_one failed: {err}"))?;
             let forwarded = match step {
                 ShmToClassicStep::Forwarded { .. } => 1_u32,
                 other => return Err(format!("keymut unexpected step: {other:?}")),
@@ -1392,7 +1393,7 @@ pub(crate) fn run_qm_streamer_ingress(spec_json: &str) -> Result<(), String> {
                 pid,
                 ingress_origin: origin,
                 forwarded,
-                lease_released_before_await: true,
+                lease_released_before_await,
                 kernel_slots_clean: slots_clean,
                 classic_send_calls: sends,
                 classic_inner_zenoh_sends: sends,
@@ -2082,6 +2083,7 @@ pub(crate) fn run_qm_streamer_egress(spec_json: &str) -> Result<(), String> {
                             key_expr: received.key_expr,
                             metadata_hex: encode_hex(&received.metadata),
                             payload_len: received.payload.len(),
+                            payload_hex: encode_hex(&received.payload),
                         });
                     }
                 })

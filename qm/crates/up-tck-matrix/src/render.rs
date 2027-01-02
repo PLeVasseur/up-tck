@@ -588,6 +588,7 @@ mod tests {
                             cancel_recovery: None,
                             key_mutation: None,
                             bit_flip: None,
+                            pre_fault_e2e: None,
                             detail: "rejected".to_owned(),
                         })
                         .collect(),
@@ -701,6 +702,7 @@ mod tests {
                             cancel_recovery: None,
                             key_mutation: None,
                             bit_flip: None,
+                            pre_fault_e2e: None,
                             detail: "rejected".to_owned(),
                         })
                         .collect(),

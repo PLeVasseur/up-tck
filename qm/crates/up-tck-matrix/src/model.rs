@@ -696,6 +696,24 @@ pub struct TraitPathRefusalEvidence {
     pub requested_ingress_access_class: Option<LoanAccessClass>,
 }
 
+/// Observed pre-fault E2E Profile 1 wire frame and outer `UAttributes`
+/// metadata proving that the baseline frame entering a Black-Channel fault
+/// check was genuinely E2E-verifiable before the single intended fault took
+/// effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreFaultE2eFrameEvidence {
+    /// Expected E2E Profile 1 `DataId` derived from the configured Publish route.
+    pub expected_data_id: u32,
+    /// Expected 48-bit E2E Profile 1 sender sequence counter (`>= 1`).
+    pub expected_sender_counter: u64,
+    /// Expected plaintext inner payload bytes sealed inside the pre-fault frame.
+    pub expected_payload_bytes: Vec<u8>,
+    /// Pre-fault E2E Profile 1 Topic wire frame bytes (`header + payload`).
+    pub frame_bytes: Vec<u8>,
+    /// Pre-fault outer `UAttributes` metadata bytes committed by the sender.
+    pub outer_metadata_bytes: Vec<u8>,
+}
+
 /// Observed Zenoh key-vs-attributes discrepancy evidence for
 /// `FaultInjectionKind::KeyMutation` (`M08`), proving the metadata bytes decode
 /// cleanly and match all non-key fields (including priority) while differing
@@ -715,15 +733,25 @@ pub struct KeyMutationEvidence {
 }
 
 /// Observed before/after wire frame evidence for `FaultInjectionKind::BitFlip`
-/// across a transit hop, proving identical byte length, exact 1-bit XOR at the
-/// intended payload offset, and unchanged outer metadata bytes.
+/// across a transit hop, proving that the pre-flip frame passes
+/// `E2eProfile1::verify_serialized` matching the expected `DataId`, sender
+/// sequence counter, and plaintext payload bytes, and that the post-flip frame
+/// has identical length, differs by an exact 1-bit XOR at a CRC-covered
+/// payload offset, carries unchanged canonical outer metadata, and fails
+/// `E2eProfile1::verify_serialized` with `E2eError::Corrupt`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitFlipEvidence {
+    /// Expected E2E Profile 1 `DataId` derived from the configured Publish route.
+    pub expected_data_id: u32,
+    /// Expected 48-bit E2E Profile 1 sender sequence counter (`>= 1`).
+    pub expected_sender_counter: u64,
+    /// Expected plaintext inner payload bytes sealed inside the pre-flip frame.
+    pub expected_payload_bytes: Vec<u8>,
     /// Source wire frame bytes committed before transit corruption.
     pub source_frame_bytes: Vec<u8>,
     /// Corrupted wire frame bytes observed after transit corruption.
     pub corrupted_frame_bytes: Vec<u8>,
-    /// Expected byte offset of the single flipped bit.
+    /// Expected byte offset of the single flipped bit (within CRC-covered payload).
     pub expected_flip_offset: usize,
     /// Source outer `UAttributes` metadata bytes before transit.
     pub source_outer_metadata_bytes: Vec<u8>,
@@ -820,9 +848,14 @@ pub struct FaultCheckEvidence {
     /// Required for `FaultInjectionKind::KeyMutation`: exact published vs expected
     /// Zenoh key expression and decodable consistent metadata evidence.
     pub key_mutation: Option<KeyMutationEvidence>,
-    /// Required for Black-Channel `FaultInjectionKind::BitFlip`: exact before/after
-    /// wire frame length, 1-bit XOR offset, and unchanged outer metadata evidence.
+    /// Required for Black-Channel `FaultInjectionKind::BitFlip`: exact pre-flip
+    /// E2E Profile 1 verification, post-flip length/1-bit XOR/CRC-failure
+    /// verification, and unchanged canonical outer metadata evidence.
     pub bit_flip: Option<BitFlipEvidence>,
+    /// Required for non-`BitFlip` Black-Channel `M08` faults: pre-fault E2E
+    /// Profile 1 frame and outer metadata evidence proving the baseline frame
+    /// was valid before the single intended fault took effect.
+    pub pre_fault_e2e: Option<PreFaultE2eFrameEvidence>,
     /// Diagnostic detail captured during the break-test.
     pub detail: String,
 }

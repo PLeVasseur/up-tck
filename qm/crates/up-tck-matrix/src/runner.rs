@@ -17,10 +17,11 @@ use std::time::Duration;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use up_core::frame::LoanAccessClass;
-use up_core::{EncodingId, UMessageType, UUID};
-use up_rust::WireDecoder;
+use up_core::time::EpochMs;
+use up_core::{EncodingId, UMessageType, UPriority, UUID, UUri};
+use up_rust::{WireDecoder, WireEncoder};
 use up_transport_zenoh::build_publish_key_expr;
-use up_wire_e2e::FrameKind;
+use up_wire_e2e::{DataId, E2eError, E2eProfile1, FrameKind, SequenceStamp};
 use up_wire_protobuf::ProtobufAttributesCodec as QmProtobufAttributesCodec;
 
 use crate::catalog::matrix_catalog;
@@ -29,9 +30,9 @@ use crate::instrumentation::RxApiCounters;
 use crate::model::{
     AbortScrubEvidence, BitFlipEvidence, BlackChannelFrameEvidence, CancelRecoveryEvidence,
     DeliveryObservation, FaultCheckEvidence, FaultInjectionKind, HopInstrumentation,
-    KeyMutationEvidence, MatrixRowResult, MatrixRowSpec, ProbeEvidence, ProbeOutcome, RefusalCause,
-    SubcaseKind, SubcaseObservation, SubcaseProtection, TraitOp, TraitPathRefusalEvidence,
-    TraitRefusalOutcome, VerificationTool,
+    KeyMutationEvidence, MatrixRowResult, MatrixRowSpec, PreFaultE2eFrameEvidence, ProbeEvidence,
+    ProbeOutcome, RefusalCause, SubcaseKind, SubcaseObservation, SubcaseProtection, TraitOp,
+    TraitPathRefusalEvidence, TraitRefusalOutcome, VerificationTool,
 };
 use crate::process_harness::{
     ChildKillGuard, PrivateTempDir, WORKER_STDIN_SHUTDOWN_ENV, decode_hex, next_fresh_nonce,
@@ -52,11 +53,14 @@ use crate::scenario::{
     TopologyKind, WireKind, load_scenario_file,
 };
 use crate::transports::iceoryx2::prepare_shm_subdir;
-use crate::wires::e2e::topic_payload_flip_offset;
+use crate::wires::e2e::{
+    ProtectedRouteConfig, admit_protected_publish_frame_at, e2e_stamp_for_nonce,
+    topic_payload_flip_offset,
+};
 use crate::wires::native::{
-    NATIVE_COVERED_SPANS, NATIVE_E2E_PROFILE1_ENCODING, NATIVE_PLAIN_ENCODING,
-    NATIVE_PROTECTED_OUTER_LEN, NATIVE_VALUE_ALIGN, NATIVE_VALUE_SIZE, build_native_value_bytes,
-    expected_covered_span_bytes,
+    NATIVE_COVERED_FLIP_WIRE_OFFSET, NATIVE_COVERED_SPANS, NATIVE_E2E_PROFILE1_ENCODING,
+    NATIVE_PLAIN_ENCODING, NATIVE_PROTECTED_OUTER_LEN, NATIVE_VALUE_ALIGN, NATIVE_VALUE_SIZE,
+    build_native_protected_wire, build_native_value_bytes, expected_covered_span_bytes,
 };
 use crate::wires::protobuf::{
     PROTOBUF_ENCODING, TopicFields, current_epoch_ms, encode_plain_status_wire, fresh_uuid_v7,
@@ -428,6 +432,7 @@ fn failed_fault(fault: FaultInjectionKind, err: String) -> FaultCheckEvidence {
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,
+        pre_fault_e2e: None,
         detail: err.replace('!', ""),
     }
 }
@@ -1373,6 +1378,7 @@ struct BlackChannelExchange {
     nonce: u64,
     second_nonce: Option<u64>,
     expected_uuid: UUID,
+    second_uuid: Option<UUID>,
     encoding_id: u16,
     expected_data_id: u32,
     tx: SafetySenderReport,
@@ -1713,6 +1719,7 @@ fn run_black_channel_exchange(
         nonce,
         second_nonce,
         expected_uuid: uuid,
+        second_uuid,
         encoding_id,
         expected_data_id: data_id,
         tx,
@@ -1891,6 +1898,7 @@ fn run_black_channel_subcase(
     let first_outer_metadata_bytes = decode_hex(&ex.tx.meta_hex)?;
     let last_outer_metadata_bytes = decode_hex(&ex.rx.meta_hex)?;
     let expected_topic = scenario.topic_uri()?;
+    let expected_stamp = e2e_stamp_for_nonce(ex.nonce)?;
     let header_len = FrameKind::Topic.header_size();
 
     if first_shm_egress_bytes.len() != expected_wire_len
@@ -1906,31 +1914,26 @@ fn run_black_channel_subcase(
         ));
     }
 
-    let decoded_first_meta = QmProtobufAttributesCodec::CURRENT
-        .decode(&first_outer_metadata_bytes)
-        .map_err(|err| {
-            format!(
-                "black-channel subcase '{}' first outer metadata failed decode: {err}",
-                sub.id
-            )
-        })?;
-    decoded_first_meta.validate(true).map_err(|err| {
+    verify_m08_prefault_e2e_frame(
+        &M08PreFaultExpectation {
+            topic: &expected_topic,
+            uuid: ex.expected_uuid,
+            encoding_id: ex.encoding_id,
+            ttl_ms: scenario.route.ttl_ms,
+            data_id: DataId::new(ex.expected_data_id),
+            stamp: expected_stamp,
+            inner_payload: &expected,
+            allow_unknown_meta_suffix: false,
+        },
+        &first_shm_egress_bytes,
+        &first_outer_metadata_bytes,
+    )
+    .map_err(|err| {
         format!(
-            "black-channel subcase '{}' decoded outer metadata invalid: {err}",
+            "black-channel subcase '{}' E2E/meta check failed: {err}",
             sub.id
         )
     })?;
-    if decoded_first_meta.kind() != UMessageType::Publish
-        || decoded_first_meta.id() != ex.expected_uuid
-        || decoded_first_meta.source() != &expected_topic
-        || decoded_first_meta.encoding() != Some(EncodingId(ex.encoding_id))
-        || decoded_first_meta.ttl() != scenario.route.ttl_ms
-    {
-        return Err(format!(
-            "black-channel subcase '{}' decoded outer UAttributes mismatch",
-            sub.id
-        ));
-    }
     if scenario.verify_outer_metadata_equality
         && (first_outer_metadata_bytes.is_empty()
             || first_outer_metadata_bytes != last_outer_metadata_bytes)
@@ -1965,6 +1968,131 @@ fn run_black_channel_subcase(
     })
 }
 
+struct M08PreFaultExpectation<'a> {
+    topic: &'a UUri,
+    uuid: UUID,
+    encoding_id: u16,
+    ttl_ms: u32,
+    data_id: DataId,
+    stamp: SequenceStamp,
+    inner_payload: &'a [u8],
+    allow_unknown_meta_suffix: bool,
+}
+
+fn verify_m08_prefault_e2e_frame(
+    exp: &M08PreFaultExpectation<'_>,
+    frame_bytes: &[u8],
+    meta_bytes: &[u8],
+) -> Result<(), String> {
+    let expected_wire_len = exp
+        .inner_payload
+        .len()
+        .checked_add(FrameKind::Topic.header_size())
+        .ok_or("pre-fault E2E wire length overflow")?;
+    if frame_bytes.len() != expected_wire_len {
+        return Err(format!(
+            "pre-fault frame length {} != expected {expected_wire_len}",
+            frame_bytes.len()
+        ));
+    }
+    let declared = [exp.data_id];
+    let verified =
+        E2eProfile1::verify_serialized(FrameKind::Topic, exp.data_id, &declared, frame_bytes)
+            .map_err(|err| {
+                format!(
+                    "E2eProfile1::verify_serialized failed: {err:?} ({:?})",
+                    err.to_status_code()
+                )
+            })?;
+    if verified.frame_kind() != FrameKind::Topic {
+        return Err(format!(
+            "verified frame kind {:?} != Topic",
+            verified.frame_kind()
+        ));
+    }
+    if verified.data_id() != exp.data_id {
+        return Err(format!(
+            "verified DataId 0x{:08x} != expected 0x{:08x}",
+            verified.data_id().raw,
+            exp.data_id.raw
+        ));
+    }
+    if verified.stamp() != exp.stamp {
+        return Err(format!(
+            "verified stamp counter={} != expected counter={}",
+            verified.stamp().counter.get(),
+            exp.stamp.counter.get()
+        ));
+    }
+    if verified.payload() != exp.inner_payload {
+        return Err(format!(
+            "verified plaintext payload mismatch (observed={} expected={})",
+            verified.payload().len(),
+            exp.inner_payload.len()
+        ));
+    }
+
+    let decoded_meta = QmProtobufAttributesCodec::CURRENT
+        .decode(meta_bytes)
+        .map_err(|err| format!("outer metadata decode failed: {err}"))?;
+    decoded_meta
+        .validate(true)
+        .map_err(|err| format!("outer metadata invalid: {err}"))?;
+    if decoded_meta.kind() != UMessageType::Publish
+        || decoded_meta.id() != exp.uuid
+        || decoded_meta.source() != exp.topic
+        || decoded_meta.encoding() != Some(EncodingId(exp.encoding_id))
+        || decoded_meta.ttl() != exp.ttl_ms
+        || decoded_meta.priority() != UPriority::CS1.to_i32()
+    {
+        return Err("outer UAttributes field mismatch against expected M08 route".to_owned());
+    }
+
+    let mut canonical_meta = Vec::new();
+    QmProtobufAttributesCodec::CURRENT
+        .encode(&decoded_meta, &mut canonical_meta)
+        .map_err(|err| format!("outer metadata canonical re-encode failed: {err}"))?;
+    if exp.allow_unknown_meta_suffix {
+        if meta_bytes.len() <= canonical_meta.len() || !meta_bytes.starts_with(&canonical_meta) {
+            return Err(format!(
+                "unknown-metadata outer metadata not canonical base + suffix (obs={} canon={})",
+                meta_bytes.len(),
+                canonical_meta.len()
+            ));
+        }
+    } else if meta_bytes != canonical_meta.as_slice() {
+        return Err(format!(
+            "outer metadata non-canonical (obs={} canon={})",
+            meta_bytes.len(),
+            canonical_meta.len()
+        ));
+    }
+
+    let route_cfg =
+        ProtectedRouteConfig::for_publish_topic(exp.topic.clone(), EncodingId(exp.encoding_id))?;
+    let admitted = admit_protected_publish_frame_at(
+        &route_cfg,
+        exp.uuid,
+        exp.stamp,
+        meta_bytes,
+        frame_bytes,
+        EpochMs::from_millis(exp.uuid.timestamp_ms()),
+    )
+    .map_err(|err| {
+        format!(
+            "pre-fault protected admission failed ({}): {err}",
+            err.tag()
+        )
+    })?;
+    if admitted.data_id != exp.data_id
+        || admitted.encoding != EncodingId(exp.encoding_id)
+        || admitted.inner_bytes != exp.inner_payload
+    {
+        return Err("pre-fault admitted frame disagreed with expected DataId/payload".to_owned());
+    }
+    Ok(())
+}
+
 fn verify_exact_single_bit_flip(before: &[u8], after: &[u8], expected_offset: usize) -> bool {
     if before.is_empty() || before.len() != after.len() {
         return false;
@@ -1985,6 +2113,7 @@ fn run_black_channel_fault(
     fault: &ScenarioFault,
     any_worker_started: &mut bool,
 ) -> Result<FaultCheckEvidence, String> {
+    let expected_topic = scenario.topic_uri()?;
     match fault.kind {
         ScenarioFaultKind::BitFlip => {
             let ex = run_black_channel_exchange(
@@ -1999,6 +2128,8 @@ fn run_black_channel_fault(
                 any_worker_started,
             )?;
             let expected_inner = encode_plain_status_wire(&fault.status_prefix, ex.nonce)?;
+            let expected_stamp = e2e_stamp_for_nonce(ex.nonce)?;
+            let expected_id = DataId::new(ex.expected_data_id);
             let expected_wire_len = expected_inner
                 .len()
                 .checked_add(SubcaseProtection::E2eProfile1.envelope_overhead_bytes())
@@ -2009,47 +2140,95 @@ fn run_black_channel_fault(
             let tx_meta = decode_hex(&ex.tx.meta_hex)?;
             let rx_meta = decode_hex(&ex.rx.meta_hex)?;
 
-            let ingress_record_matches = ex.ingress.bit_flip.as_ref().is_some_and(|rec| {
-                let before_ok =
-                    decode_hex(&rec.before_payload_hex).is_ok_and(|bytes| bytes == tx_frame);
-                let after_ok =
-                    decode_hex(&rec.after_payload_hex).is_ok_and(|bytes| bytes == rx_frame);
-                before_ok && after_ok && rec.expected_flip_offset == flip_offset
-            });
-            let meta_ok = !tx_meta.is_empty()
-                && tx_meta == rx_meta
-                && QmProtobufAttributesCodec::CURRENT
-                    .decode(&tx_meta)
-                    .is_ok_and(|attrs| {
-                        attrs.validate(true).is_ok()
-                            && attrs.id() == ex.expected_uuid
-                            && attrs.encoding() == Some(EncodingId(ex.encoding_id))
-                    });
-            let exact_flip_ok = tx_frame.len() == expected_wire_len
-                && verify_exact_single_bit_flip(&tx_frame, &rx_frame, flip_offset)
+            let (pre_flip_bytes, post_flip_bytes, ingress_record_matches) =
+                match ex.ingress.bit_flip.as_ref() {
+                    Some(rec) => {
+                        let before = decode_hex(&rec.before_payload_hex)?;
+                        let after = decode_hex(&rec.after_payload_hex)?;
+                        let matches = before == tx_frame
+                            && after == rx_frame
+                            && rec.expected_flip_offset == flip_offset;
+                        (before, after, matches)
+                    }
+                    None => (tx_frame, rx_frame, false),
+                };
+
+            let pre_flip_e2e = verify_m08_prefault_e2e_frame(
+                &M08PreFaultExpectation {
+                    topic: &expected_topic,
+                    uuid: ex.expected_uuid,
+                    encoding_id: ex.encoding_id,
+                    ttl_ms: scenario.route.ttl_ms,
+                    data_id: expected_id,
+                    stamp: expected_stamp,
+                    inner_payload: &expected_inner,
+                    allow_unknown_meta_suffix: false,
+                },
+                &pre_flip_bytes,
+                &tx_meta,
+            );
+            let declared = [expected_id];
+            let post_flip_verify = E2eProfile1::verify_serialized(
+                FrameKind::Topic,
+                expected_id,
+                &declared,
+                &post_flip_bytes,
+            );
+            let post_flip_corrupt_ok = matches!(post_flip_verify, Err(E2eError::Corrupt));
+            let meta_unchanged_ok = !tx_meta.is_empty() && tx_meta == rx_meta;
+            let exact_flip_ok = pre_flip_e2e.is_ok()
+                && post_flip_corrupt_ok
+                && pre_flip_bytes.len() == expected_wire_len
+                && verify_exact_single_bit_flip(&pre_flip_bytes, &post_flip_bytes, flip_offset)
                 && ingress_record_matches
-                && meta_ok;
+                && meta_unchanged_ok;
 
             let rejected = exact_flip_ok
+                && ex.tx.committed == 1
+                && ex.tx.encoding == ex.encoding_id
+                && ex.tx.data_id == Some(ex.expected_data_id)
                 && ex.ingress.forwarded == 1
                 && ex.ingress.forwarded_payload_bytes
                     == Some(u32::try_from(expected_wire_len).unwrap_or(u32::MAX))
+                && ex.ingress.lease_released_before_await
+                && ex.ingress.classic_send_calls == 1
+                && ex
+                    .ingress
+                    .ingress_rx_counters
+                    .prepare_rx_source_access_calls
+                    >= 1
+                && ex.ingress.ingress_rx_counters.prepare_rx_held_calls == 0
+                && ex.ingress.ingress_rx_counters.poll_hits == 1
+                && ex.ingress.ingress_rx_counters.release_calls == 1
                 && ex.ingress.kernel_slots_clean
                 && ex.egress.forwarded == 1
                 && ex.egress.processed == 1
                 && ex.egress.inbox_received == 1
                 && ex.egress.remaining_queued == 0
+                && ex.egress.malformed_dropped == 0
                 && ex.egress.inbox_dropped_full == 0
                 && ex.egress.egress_tx_counters.committed_payload_bytes == expected_wire_len
                 && ex.egress.kernel_slots_clean
                 && ex.rx.delivered == 0
-                && ex.rx.refusal == "invalid_e2e_integrity";
+                && ex.rx.refusal == "invalid_e2e_integrity"
+                && ex.rx.rx_counters.poll_hits == 1
+                && ex.rx.rx_counters.release_calls == 1
+                && ex.rx.rx_counters.lease_evidence_held_calls >= 1;
+
+            let pre_diag = match &pre_flip_e2e {
+                Ok(()) => "Ok".to_owned(),
+                Err(err) => format!("Err({err})"),
+            };
+            let post_diag = match post_flip_verify {
+                Ok(_) => "Ok(unexpected)".to_owned(),
+                Err(err) => format!("Err({err:?})"),
+            };
 
             Ok(FaultCheckEvidence {
                 fault: FaultInjectionKind::BitFlip,
                 injected_events: 1,
                 observed_deliveries: ex.rx.delivered,
-                observed_egress_bytes: rx_frame.len(),
+                observed_egress_bytes: post_flip_bytes.len(),
                 observed_refusal_cause: rejected.then_some(RefusalCause::InvalidE2eIntegrity),
                 abort_scrub: None,
                 trait_path_refusal: None,
@@ -2057,14 +2236,18 @@ fn run_black_channel_fault(
                 cancel_recovery: None,
                 key_mutation: None,
                 bit_flip: Some(BitFlipEvidence {
-                    source_frame_bytes: tx_frame,
-                    corrupted_frame_bytes: rx_frame,
+                    expected_data_id: ex.expected_data_id,
+                    expected_sender_counter: expected_stamp.counter.get(),
+                    expected_payload_bytes: expected_inner,
+                    source_frame_bytes: pre_flip_bytes,
+                    corrupted_frame_bytes: post_flip_bytes,
                     expected_flip_offset: flip_offset,
                     source_outer_metadata_bytes: tx_meta,
                     observed_outer_metadata_bytes: rx_meta,
                 }),
+                pre_fault_e2e: None,
                 detail: format!(
-                    "M08 Classic Zenoh bit-flip exact_flip={exact_flip_ok} forwarded={} inbox_rx={} rx_refusal={}",
+                    "M08 Classic Zenoh bit-flip pre_flip_e2e={pre_diag} post_flip_e2e={post_diag} exact_flip={exact_flip_ok} forwarded={} inbox_rx={} rx_refusal={}",
                     ex.egress.forwarded, ex.egress.inbox_received, ex.rx.refusal
                 ),
             })
@@ -2081,9 +2264,24 @@ fn run_black_channel_fault(
                 },
                 any_worker_started,
             )?;
-            let expected_topic = scenario.topic_uri()?;
+            let expected_inner = encode_plain_status_wire(&fault.status_prefix, ex.nonce)?;
+            let expected_stamp = e2e_stamp_for_nonce(ex.nonce)?;
             let tx_meta_bytes = decode_hex(&ex.tx.meta_hex)?;
             let tx_frame_bytes = decode_hex(&ex.tx.egress_hex)?;
+            let pre_fault_check = verify_m08_prefault_e2e_frame(
+                &M08PreFaultExpectation {
+                    topic: &expected_topic,
+                    uuid: ex.expected_uuid,
+                    encoding_id: ex.encoding_id,
+                    ttl_ms: scenario.route.ttl_ms,
+                    data_id: DataId::new(ex.expected_data_id),
+                    stamp: expected_stamp,
+                    inner_payload: &expected_inner,
+                    allow_unknown_meta_suffix: false,
+                },
+                &tx_frame_bytes,
+                &tx_meta_bytes,
+            );
             let orig_attrs = QmProtobufAttributesCodec::CURRENT
                 .decode(&tx_meta_bytes)
                 .map_err(|err| format!("KeyMutation tx meta decode failed: {err}"))?;
@@ -2099,6 +2297,7 @@ fn run_black_channel_fault(
                 let tap_matches_published = tap.key_expr == km.published_key_expr
                     && tap.metadata_hex == km.published_metadata_hex
                     && tap.payload_len == tx_frame_bytes.len()
+                    && tap.payload_hex == ex.tx.egress_hex
                     && km.published_payload_len == tx_frame_bytes.len();
                 let route_key_ok = build_publish_key_expr(
                     &km.local_authority,
@@ -2150,7 +2349,13 @@ fn run_black_channel_fault(
                 });
             }
 
-            let rejected = exact_key_cause_ok
+            let rejected = pre_fault_check.is_ok()
+                && exact_key_cause_ok
+                && ex.tx.committed == 1
+                && ex.tx.encoding == ex.encoding_id
+                && ex.tx.data_id == Some(ex.expected_data_id)
+                && ex.ingress.forwarded == 1
+                && ex.ingress.lease_released_before_await
                 && ex.ingress.classic_send_calls == 1
                 && ex.ingress.kernel_slots_clean
                 && ex.egress.malformed_dropped == 1
@@ -2163,6 +2368,10 @@ fn run_black_channel_fault(
                 && ex.egress.kernel_slots_clean
                 && ex.rx.unexpected_deliveries == 0
                 && ex.rx.unexpected_egress_bytes == 0;
+            let pre_diag = match &pre_fault_check {
+                Ok(()) => "Ok".to_owned(),
+                Err(err) => format!("Err({err})"),
+            };
             Ok(FaultCheckEvidence {
                 fault: FaultInjectionKind::KeyMutation,
                 injected_events: 1,
@@ -2175,8 +2384,15 @@ fn run_black_channel_fault(
                 cancel_recovery: None,
                 key_mutation: key_evidence,
                 bit_flip: None,
+                pre_fault_e2e: Some(PreFaultE2eFrameEvidence {
+                    expected_data_id: ex.expected_data_id,
+                    expected_sender_counter: expected_stamp.counter.get(),
+                    expected_payload_bytes: expected_inner,
+                    frame_bytes: tx_frame_bytes,
+                    outer_metadata_bytes: tx_meta_bytes,
+                }),
                 detail: format!(
-                    "M08 key mutation exact_key_cause={exact_key_cause_ok} malformed_dropped={} egress_forwarded={} rx_unexpected={}",
+                    "M08 key mutation pre_fault_e2e={pre_diag} exact_key_cause={exact_key_cause_ok} malformed_dropped={} egress_forwarded={} rx_unexpected={}",
                     ex.egress.malformed_dropped, ex.egress.forwarded, ex.rx.unexpected_deliveries
                 ),
             })
@@ -2193,11 +2409,36 @@ fn run_black_channel_fault(
                 },
                 any_worker_started,
             )?;
-            let rejected = ex.tx.committed == 1
+            let expected_inner = encode_plain_status_wire(&fault.status_prefix, ex.nonce)?;
+            let expected_stamp = e2e_stamp_for_nonce(ex.nonce)?;
+            let tx_frame_bytes = decode_hex(&ex.tx.egress_hex)?;
+            let tx_meta_bytes = decode_hex(&ex.tx.meta_hex)?;
+            let pre_fault_check = verify_m08_prefault_e2e_frame(
+                &M08PreFaultExpectation {
+                    topic: &expected_topic,
+                    uuid: ex.expected_uuid,
+                    encoding_id: ex.encoding_id,
+                    ttl_ms: scenario.route.ttl_ms,
+                    data_id: DataId::new(ex.expected_data_id),
+                    stamp: expected_stamp,
+                    inner_payload: &expected_inner,
+                    allow_unknown_meta_suffix: true,
+                },
+                &tx_frame_bytes,
+                &tx_meta_bytes,
+            );
+            let rejected = pre_fault_check.is_ok()
+                && ex.tx.committed == 1
+                && ex.tx.encoding == ex.encoding_id
+                && ex.tx.data_id == Some(ex.expected_data_id)
+                && ex.ingress.ingress_rx_counters.poll_hits == 1
+                && ex.ingress.ingress_rx_counters.copy_payload_into_calls == 1
+                && ex.ingress.ingress_rx_counters.release_calls == 1
                 && ex.ingress.forwarded == 0
                 && ex.ingress.classic_send_calls == 0
                 && ex.ingress.refusal == "metadata_rejected"
                 && ex.ingress.kernel_slots_clean
+                && ex.egress.malformed_dropped == 0
                 && ex.egress.inbox_received == 0
                 && ex.egress.processed == 0
                 && ex.egress.forwarded == 0
@@ -2207,6 +2448,10 @@ fn run_black_channel_fault(
                 && ex.egress.kernel_slots_clean
                 && ex.rx.unexpected_deliveries == 0
                 && ex.rx.unexpected_egress_bytes == 0;
+            let pre_diag = match &pre_fault_check {
+                Ok(()) => "Ok".to_owned(),
+                Err(err) => format!("Err({err})"),
+            };
             Ok(FaultCheckEvidence {
                 fault: FaultInjectionKind::UnknownMetadata,
                 injected_events: 1,
@@ -2219,8 +2464,15 @@ fn run_black_channel_fault(
                 cancel_recovery: None,
                 key_mutation: None,
                 bit_flip: None,
+                pre_fault_e2e: Some(PreFaultE2eFrameEvidence {
+                    expected_data_id: ex.expected_data_id,
+                    expected_sender_counter: expected_stamp.counter.get(),
+                    expected_payload_bytes: expected_inner,
+                    frame_bytes: tx_frame_bytes,
+                    outer_metadata_bytes: tx_meta_bytes,
+                }),
                 detail: format!(
-                    "M08 unknown metadata refusal={} classic_sends={} egress_forwarded={}",
+                    "M08 unknown metadata pre_fault_e2e={pre_diag} refusal={} classic_sends={} egress_forwarded={}",
                     ex.ingress.refusal, ex.ingress.classic_send_calls, ex.egress.forwarded
                 ),
             })
@@ -2237,11 +2489,36 @@ fn run_black_channel_fault(
                 },
                 any_worker_started,
             )?;
-            let rejected = ex.tx.committed == 1
+            let expected_inner = encode_plain_status_wire(&fault.status_prefix, ex.nonce)?;
+            let expected_stamp = e2e_stamp_for_nonce(ex.nonce)?;
+            let tx_frame_bytes = decode_hex(&ex.tx.egress_hex)?;
+            let tx_meta_bytes = decode_hex(&ex.tx.meta_hex)?;
+            let pre_fault_check = verify_m08_prefault_e2e_frame(
+                &M08PreFaultExpectation {
+                    topic: &expected_topic,
+                    uuid: ex.expected_uuid,
+                    encoding_id: ex.encoding_id,
+                    ttl_ms: scenario.route.ttl_ms,
+                    data_id: DataId::new(ex.expected_data_id),
+                    stamp: expected_stamp,
+                    inner_payload: &expected_inner,
+                    allow_unknown_meta_suffix: false,
+                },
+                &tx_frame_bytes,
+                &tx_meta_bytes,
+            );
+            let rejected = pre_fault_check.is_ok()
+                && ex.tx.committed == 1
+                && ex.tx.encoding == ex.encoding_id
+                && ex.tx.data_id == Some(ex.expected_data_id)
+                && ex.ingress.ingress_rx_counters.poll_hits == 1
+                && ex.ingress.ingress_rx_counters.copy_payload_into_calls == 1
+                && ex.ingress.ingress_rx_counters.release_calls == 0
                 && ex.ingress.forwarded == 0
                 && ex.ingress.classic_send_calls == 0
                 && ex.ingress.refusal == "ingress_release_withheld"
                 && ex.ingress.kernel_slots_clean
+                && ex.egress.malformed_dropped == 0
                 && ex.egress.inbox_received == 0
                 && ex.egress.processed == 0
                 && ex.egress.forwarded == 0
@@ -2251,6 +2528,10 @@ fn run_black_channel_fault(
                 && ex.egress.kernel_slots_clean
                 && ex.rx.unexpected_deliveries == 0
                 && ex.rx.unexpected_egress_bytes == 0;
+            let pre_diag = match &pre_fault_check {
+                Ok(()) => "Ok".to_owned(),
+                Err(err) => format!("Err({err})"),
+            };
             Ok(FaultCheckEvidence {
                 fault: FaultInjectionKind::WithheldRelease,
                 injected_events: 1,
@@ -2263,8 +2544,15 @@ fn run_black_channel_fault(
                 cancel_recovery: None,
                 key_mutation: None,
                 bit_flip: None,
+                pre_fault_e2e: Some(PreFaultE2eFrameEvidence {
+                    expected_data_id: ex.expected_data_id,
+                    expected_sender_counter: expected_stamp.counter.get(),
+                    expected_payload_bytes: expected_inner,
+                    frame_bytes: tx_frame_bytes,
+                    outer_metadata_bytes: tx_meta_bytes,
+                }),
                 detail: format!(
-                    "M08 withheld release refusal={} classic_sends={} slots_clean={}",
+                    "M08 withheld release pre_fault_e2e={pre_diag} refusal={} classic_sends={} slots_clean={}",
                     ex.ingress.refusal,
                     ex.ingress.classic_send_calls,
                     ex.ingress.kernel_slots_clean
@@ -2286,11 +2574,63 @@ fn run_black_channel_fault(
             let second_nonce = ex
                 .second_nonce
                 .ok_or("missing second nonce in CancelBeforeExposure exchange")?;
+            let second_uuid = ex
+                .second_uuid
+                .ok_or("missing second uuid in CancelBeforeExposure exchange")?;
+            let expected_f1 = encode_plain_status_wire(&fault.status_prefix, ex.nonce)?;
             let expected_f2 = encode_plain_status_wire(&fault.status_prefix, second_nonce)?;
+            let first_stamp = e2e_stamp_for_nonce(ex.nonce)?;
+            let second_stamp = e2e_stamp_for_nonce(second_nonce)?;
+            let first_frame = decode_hex(
+                ex.tx
+                    .first_egress_hex
+                    .as_deref()
+                    .ok_or("missing frame-1 egress bytes in CancelBeforeExposure")?,
+            )?;
+            let first_meta = decode_hex(
+                ex.tx
+                    .first_meta_hex
+                    .as_deref()
+                    .ok_or("missing frame-1 metadata bytes in CancelBeforeExposure")?,
+            )?;
+            let second_frame = decode_hex(&ex.tx.egress_hex)?;
+            let second_meta = decode_hex(&ex.tx.meta_hex)?;
+            let pre_f1_check = verify_m08_prefault_e2e_frame(
+                &M08PreFaultExpectation {
+                    topic: &expected_topic,
+                    uuid: ex.expected_uuid,
+                    encoding_id: ex.encoding_id,
+                    ttl_ms: scenario.route.ttl_ms,
+                    data_id: DataId::new(ex.expected_data_id),
+                    stamp: first_stamp,
+                    inner_payload: &expected_f1,
+                    allow_unknown_meta_suffix: false,
+                },
+                &first_frame,
+                &first_meta,
+            );
+            let pre_f2_check = verify_m08_prefault_e2e_frame(
+                &M08PreFaultExpectation {
+                    topic: &expected_topic,
+                    uuid: second_uuid,
+                    encoding_id: ex.encoding_id,
+                    ttl_ms: scenario.route.ttl_ms,
+                    data_id: DataId::new(ex.expected_data_id),
+                    stamp: second_stamp,
+                    inner_payload: &expected_f2,
+                    allow_unknown_meta_suffix: false,
+                },
+                &second_frame,
+                &second_meta,
+            );
             let observed_f2 = decode_hex(&ex.rx.inner_hex)?;
             let observed_uncertain =
                 ex.ingress.post_cancel_exposure == Some(ObservedExposure::Uncertain);
-            let ok = ex.tx.committed == 2
+            let ok = pre_f1_check.is_ok()
+                && pre_f2_check.is_ok()
+                && ex.tx.committed == 2
+                && ex.tx.encoding == ex.encoding_id
+                && ex.tx.data_id == Some(ex.expected_data_id)
                 && ex.ingress.lease_released_before_await
                 && ex.ingress.refusal == "cancelled_before_exposure"
                 && ex.ingress.post_cancel_exposure == Some(ObservedExposure::NotExposed)
@@ -2299,8 +2639,10 @@ fn run_black_channel_fault(
                 && ex.ingress.cancelled_frame_handoffs == 0
                 && ex.ingress.aggregate_failed_loss_count == 1
                 && ex.ingress.followup_ordinal == Some(1)
+                && ex.ingress.classic_send_calls == 2
                 && ex.ingress.classic_inner_zenoh_sends == 1
                 && ex.ingress.kernel_slots_clean
+                && ex.egress.malformed_dropped == 0
                 && ex.egress.inbox_received == 1
                 && ex.egress.processed == 1
                 && ex.egress.forwarded == 1
@@ -2311,7 +2653,14 @@ fn run_black_channel_fault(
                 && ex.rx.delivered == 1
                 && ex.rx.refusal == "none"
                 && ex.rx.unexpected_deliveries == 0
+                && ex.rx.ingress_hex == ex.tx.egress_hex
+                && ex.rx.meta_hex == ex.tx.meta_hex
                 && observed_f2 == expected_f2;
+            let pre_diag = match (&pre_f1_check, &pre_f2_check) {
+                (Ok(()), Ok(())) => "Ok".to_owned(),
+                (Err(e1), _) => format!("Err(f1:{e1})"),
+                (_, Err(e2)) => format!("Err(f2:{e2})"),
+            };
             Ok(FaultCheckEvidence {
                 fault: FaultInjectionKind::CancelBeforeExposure,
                 injected_events: 1,
@@ -2333,8 +2682,15 @@ fn run_black_channel_fault(
                 }),
                 key_mutation: None,
                 bit_flip: None,
+                pre_fault_e2e: Some(PreFaultE2eFrameEvidence {
+                    expected_data_id: ex.expected_data_id,
+                    expected_sender_counter: first_stamp.counter.get(),
+                    expected_payload_bytes: expected_f1,
+                    frame_bytes: first_frame,
+                    outer_metadata_bytes: first_meta,
+                }),
                 detail: format!(
-                    "M08 cancel-before-exposure refusal={} witness={:?} attempts={} handoffs={} first_rx={} aggregate_loss={} followup_rx={}",
+                    "M08 cancel-before-exposure pre_fault_e2e={pre_diag} refusal={} witness={:?} attempts={} handoffs={} first_rx={} aggregate_loss={} followup_rx={}",
                     ex.ingress.refusal,
                     ex.ingress.post_cancel_exposure,
                     ex.ingress.cancelled_frame_attempts,
@@ -2360,11 +2716,70 @@ fn run_black_channel_fault(
             let second_nonce = ex
                 .second_nonce
                 .ok_or("missing second nonce in CancelAfterExposure exchange")?;
+            let second_uuid = ex
+                .second_uuid
+                .ok_or("missing second uuid in CancelAfterExposure exchange")?;
+            let expected_f1 = encode_plain_status_wire(&fault.status_prefix, ex.nonce)?;
             let expected_f2 = encode_plain_status_wire(&fault.status_prefix, second_nonce)?;
+            let first_stamp = e2e_stamp_for_nonce(ex.nonce)?;
+            let second_stamp = e2e_stamp_for_nonce(second_nonce)?;
+            let first_frame = decode_hex(
+                ex.tx
+                    .first_egress_hex
+                    .as_deref()
+                    .ok_or("missing frame-1 egress bytes in CancelAfterExposure")?,
+            )?;
+            let first_meta = decode_hex(
+                ex.tx
+                    .first_meta_hex
+                    .as_deref()
+                    .ok_or("missing frame-1 metadata bytes in CancelAfterExposure")?,
+            )?;
+            let second_frame = decode_hex(&ex.tx.egress_hex)?;
+            let second_meta = decode_hex(&ex.tx.meta_hex)?;
+            let pre_f1_check = verify_m08_prefault_e2e_frame(
+                &M08PreFaultExpectation {
+                    topic: &expected_topic,
+                    uuid: ex.expected_uuid,
+                    encoding_id: ex.encoding_id,
+                    ttl_ms: scenario.route.ttl_ms,
+                    data_id: DataId::new(ex.expected_data_id),
+                    stamp: first_stamp,
+                    inner_payload: &expected_f1,
+                    allow_unknown_meta_suffix: false,
+                },
+                &first_frame,
+                &first_meta,
+            );
+            let pre_f2_check = verify_m08_prefault_e2e_frame(
+                &M08PreFaultExpectation {
+                    topic: &expected_topic,
+                    uuid: second_uuid,
+                    encoding_id: ex.encoding_id,
+                    ttl_ms: scenario.route.ttl_ms,
+                    data_id: DataId::new(ex.expected_data_id),
+                    stamp: second_stamp,
+                    inner_payload: &expected_f2,
+                    allow_unknown_meta_suffix: false,
+                },
+                &second_frame,
+                &second_meta,
+            );
+            let observed_f1_ok = ex
+                .rx
+                .first_inner_hex
+                .as_deref()
+                .and_then(|hex| decode_hex(hex).ok())
+                .is_some_and(|bytes| bytes == expected_f1);
             let observed_f2 = decode_hex(&ex.rx.inner_hex)?;
             let observed_uncertain =
                 ex.ingress.post_cancel_exposure == Some(ObservedExposure::Uncertain);
-            let ok = ex.tx.committed == 2
+            let ok = pre_f1_check.is_ok()
+                && pre_f2_check.is_ok()
+                && observed_f1_ok
+                && ex.tx.committed == 2
+                && ex.tx.encoding == ex.encoding_id
+                && ex.tx.data_id == Some(ex.expected_data_id)
                 && ex.ingress.lease_released_before_await
                 && ex.ingress.refusal == "uncertain_after_exposure"
                 && ex.ingress.post_cancel_exposure == Some(ObservedExposure::Uncertain)
@@ -2376,6 +2791,7 @@ fn run_black_channel_fault(
                 && ex.ingress.classic_send_calls == 2
                 && ex.ingress.classic_inner_zenoh_sends == 2
                 && ex.ingress.kernel_slots_clean
+                && ex.egress.malformed_dropped == 0
                 && ex.egress.inbox_received == 2
                 && ex.egress.processed == 2
                 && ex.egress.forwarded == 2
@@ -2386,7 +2802,14 @@ fn run_black_channel_fault(
                 && ex.rx.delivered == 1
                 && ex.rx.refusal == "none"
                 && ex.rx.unexpected_deliveries == 0
+                && ex.rx.ingress_hex == ex.tx.egress_hex
+                && ex.rx.meta_hex == ex.tx.meta_hex
                 && observed_f2 == expected_f2;
+            let pre_diag = match (&pre_f1_check, &pre_f2_check) {
+                (Ok(()), Ok(())) => "Ok".to_owned(),
+                (Err(e1), _) => format!("Err(f1:{e1})"),
+                (_, Err(e2)) => format!("Err(f2:{e2})"),
+            };
             Ok(FaultCheckEvidence {
                 fault: FaultInjectionKind::CancelAfterExposure,
                 injected_events: 1,
@@ -2408,8 +2831,15 @@ fn run_black_channel_fault(
                 }),
                 key_mutation: None,
                 bit_flip: None,
+                pre_fault_e2e: Some(PreFaultE2eFrameEvidence {
+                    expected_data_id: ex.expected_data_id,
+                    expected_sender_counter: first_stamp.counter.get(),
+                    expected_payload_bytes: expected_f1,
+                    frame_bytes: first_frame,
+                    outer_metadata_bytes: first_meta,
+                }),
                 detail: format!(
-                    "M08 cancel-after-exposure refusal={} witness={:?} attempts={} handoffs={} first_rx={} aggregate_loss={} followup_rx={}",
+                    "M08 cancel-after-exposure pre_fault_e2e={pre_diag} refusal={} witness={:?} attempts={} handoffs={} first_rx={} aggregate_loss={} followup_rx={}",
                     ex.ingress.refusal,
                     ex.ingress.post_cancel_exposure,
                     ex.ingress.cancelled_frame_attempts,
@@ -2432,12 +2862,41 @@ fn run_black_channel_fault(
                 },
                 any_worker_started,
             )?;
-            let rejected = ex.tx.committed == 1
+            let expected_inner = encode_plain_status_wire(&fault.status_prefix, ex.nonce)?;
+            let expected_stamp = e2e_stamp_for_nonce(ex.nonce)?;
+            let tx_frame_bytes = decode_hex(&ex.tx.egress_hex)?;
+            let tx_meta_bytes = decode_hex(&ex.tx.meta_hex)?;
+            let pre_fault_check = verify_m08_prefault_e2e_frame(
+                &M08PreFaultExpectation {
+                    topic: &expected_topic,
+                    uuid: ex.expected_uuid,
+                    encoding_id: ex.encoding_id,
+                    ttl_ms: scenario.route.ttl_ms,
+                    data_id: DataId::new(ex.expected_data_id),
+                    stamp: expected_stamp,
+                    inner_payload: &expected_inner,
+                    allow_unknown_meta_suffix: false,
+                },
+                &tx_frame_bytes,
+                &tx_meta_bytes,
+            );
+            let rejected = pre_fault_check.is_ok()
+                && ex.tx.committed == 1
+                && ex.tx.encoding == ex.encoding_id
+                && ex.tx.data_id == Some(ex.expected_data_id)
                 && ex.ingress.forwarded == 0
+                && ex
+                    .ingress
+                    .ingress_rx_counters
+                    .prepare_rx_source_access_calls
+                    == 1
+                && ex.ingress.ingress_rx_counters.prepare_rx_held_calls == 0
                 && ex.ingress.ingress_rx_counters.poll_calls == 0
+                && ex.ingress.ingress_rx_counters.poll_hits == 0
                 && ex.ingress.classic_send_calls == 0
                 && ex.ingress.refusal == "native_to_net_disallowed"
                 && ex.ingress.kernel_slots_clean
+                && ex.egress.malformed_dropped == 0
                 && ex.egress.inbox_received == 0
                 && ex.egress.processed == 0
                 && ex.egress.forwarded == 0
@@ -2447,6 +2906,10 @@ fn run_black_channel_fault(
                 && ex.egress.kernel_slots_clean
                 && ex.rx.unexpected_deliveries == 0
                 && ex.rx.unexpected_egress_bytes == 0;
+            let pre_diag = match &pre_fault_check {
+                Ok(()) => "Ok".to_owned(),
+                Err(err) => format!("Err({err})"),
+            };
             Ok(FaultCheckEvidence {
                 fault: FaultInjectionKind::ForcedClassicFallbackOnLoan,
                 injected_events: 1,
@@ -2459,8 +2922,15 @@ fn run_black_channel_fault(
                 cancel_recovery: None,
                 key_mutation: None,
                 bit_flip: None,
+                pre_fault_e2e: Some(PreFaultE2eFrameEvidence {
+                    expected_data_id: ex.expected_data_id,
+                    expected_sender_counter: expected_stamp.counter.get(),
+                    expected_payload_bytes: expected_inner,
+                    frame_bytes: tx_frame_bytes,
+                    outer_metadata_bytes: tx_meta_bytes,
+                }),
                 detail: format!(
-                    "M08 native fallback refusal={} rx_polls={} classic_sends={}",
+                    "M08 native fallback pre_fault_e2e={pre_diag} refusal={} rx_polls={} classic_sends={}",
                     ex.ingress.refusal,
                     ex.ingress.ingress_rx_counters.poll_calls,
                     ex.ingress.classic_send_calls
@@ -2479,12 +2949,34 @@ fn run_black_channel_fault(
                 },
                 any_worker_started,
             )?;
+            let expected_inner = encode_plain_status_wire(&fault.status_prefix, ex.nonce)?;
+            let expected_stamp = e2e_stamp_for_nonce(ex.nonce)?;
+            let tx_frame_bytes = decode_hex(&ex.tx.egress_hex)?;
+            let tx_meta_bytes = decode_hex(&ex.tx.meta_hex)?;
+            let pre_fault_check = verify_m08_prefault_e2e_frame(
+                &M08PreFaultExpectation {
+                    topic: &expected_topic,
+                    uuid: ex.expected_uuid,
+                    encoding_id: ex.encoding_id,
+                    ttl_ms: scenario.route.ttl_ms,
+                    data_id: DataId::new(ex.expected_data_id),
+                    stamp: expected_stamp,
+                    inner_payload: &expected_inner,
+                    allow_unknown_meta_suffix: false,
+                },
+                &tx_frame_bytes,
+                &tx_meta_bytes,
+            );
             let requested_ingress_access_class =
                 requested_ingress_access_class_from_counters(&ex.ingress.ingress_rx_counters);
-            let refused_ok = ex.tx.committed == 1
+            let refused_ok = pre_fault_check.is_ok()
+                && ex.tx.committed == 1
+                && ex.tx.encoding == ex.encoding_id
+                && ex.tx.data_id == Some(ex.expected_data_id)
                 && ex.ingress.forwarded == 0
                 && ex.ingress.classic_send_calls == 0
                 && ex.ingress.kernel_slots_clean
+                && ex.egress.malformed_dropped == 0
                 && ex.egress.inbox_received == 0
                 && ex.egress.processed == 0
                 && ex.egress.forwarded == 0
@@ -2516,6 +3008,10 @@ fn run_black_channel_fault(
                 }),
                 _ => None,
             };
+            let pre_diag = match &pre_fault_check {
+                Ok(()) => "Ok".to_owned(),
+                Err(err) => format!("Err({err})"),
+            };
             Ok(FaultCheckEvidence {
                 fault: FaultInjectionKind::TraitPathRefusal,
                 injected_events: 1,
@@ -2528,8 +3024,15 @@ fn run_black_channel_fault(
                 cancel_recovery: None,
                 key_mutation: None,
                 bit_flip: None,
+                pre_fault_e2e: Some(PreFaultE2eFrameEvidence {
+                    expected_data_id: ex.expected_data_id,
+                    expected_sender_counter: expected_stamp.counter.get(),
+                    expected_payload_bytes: expected_inner,
+                    frame_bytes: tx_frame_bytes,
+                    outer_metadata_bytes: tx_meta_bytes,
+                }),
                 detail: format!(
-                    "M08 trait refusal op={:?} outcome={:?} status={} expected={} poll_calls={} poll_hits={} classic_sends={}",
+                    "M08 trait refusal pre_fault_e2e={pre_diag} op={:?} outcome={:?} status={} expected={} poll_calls={} poll_hits={} classic_sends={}",
                     ex.ingress.refused_op,
                     ex.ingress.refused_outcome,
                     ex.ingress.refused_status_code,
@@ -2634,6 +3137,7 @@ fn run_direct_abort_fault(
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,
+        pre_fault_e2e: None,
         detail: "1-slot SHM Tx::abort scrubbed in /dev/shm and advanced sender counter".to_owned(),
     })
 }
@@ -2660,22 +3164,64 @@ fn run_direct_bitflip_fault(
                     "direct bitflip sender protected encoding verification failed".to_owned(),
                 );
             }
+            let expected_id = DataId::new(
+                ex.expected_data_id
+                    .ok_or("direct protobuf bitflip missing expected_data_id")?,
+            );
+            let expected_stamp = e2e_stamp_for_nonce(ex.nonce)?;
+            let expected_inner = encode_plain_status_wire(&fault.status_prefix, ex.nonce)?;
+            let flip_offset = topic_payload_flip_offset();
+            let tx_frame = decode_hex(&ex.tx.egress_hex)?;
+            let rx_frame = decode_hex(&ex.rx.ingress_hex)?;
+            let tx_meta = decode_hex(&ex.tx.meta_hex)?;
+            let rx_meta = decode_hex(&ex.rx.meta_hex)?;
+            let mut pre_flip = tx_frame.clone();
+            if let Some(byte) = pre_flip.get_mut(flip_offset) {
+                *byte ^= 0x01;
+            }
+            let declared = [expected_id];
+            let pre_ok =
+                E2eProfile1::verify_serialized(FrameKind::Topic, expected_id, &declared, &pre_flip)
+                    .is_ok_and(|v| {
+                        v.data_id() == expected_id
+                            && v.stamp() == expected_stamp
+                            && v.payload() == expected_inner.as_slice()
+                    });
+            let post_corrupt_ok = matches!(
+                E2eProfile1::verify_serialized(FrameKind::Topic, expected_id, &declared, &tx_frame),
+                Err(E2eError::Corrupt)
+            );
+            let rejected = pre_ok
+                && post_corrupt_ok
+                && tx_frame == rx_frame
+                && !tx_meta.is_empty()
+                && tx_meta == rx_meta
+                && ex.rx.delivered == 0
+                && ex.rx.refusal == "invalid_e2e_integrity";
             Ok(FaultCheckEvidence {
                 fault: FaultInjectionKind::BitFlip,
                 injected_events: 1,
                 observed_deliveries: ex.rx.delivered,
-                observed_egress_bytes: decode_hex(&ex.rx.ingress_hex)?.len(),
-                observed_refusal_cause: (ex.rx.delivered == 0
-                    && ex.rx.refusal == "invalid_e2e_integrity")
-                    .then_some(RefusalCause::InvalidE2eIntegrity),
+                observed_egress_bytes: rx_frame.len(),
+                observed_refusal_cause: rejected.then_some(RefusalCause::InvalidE2eIntegrity),
                 abort_scrub: None,
                 trait_path_refusal: None,
                 replay_window: None,
                 cancel_recovery: None,
                 key_mutation: None,
-                bit_flip: None,
+                bit_flip: Some(BitFlipEvidence {
+                    expected_data_id: expected_id.raw,
+                    expected_sender_counter: expected_stamp.counter.get(),
+                    expected_payload_bytes: expected_inner,
+                    source_frame_bytes: pre_flip,
+                    corrupted_frame_bytes: rx_frame,
+                    expected_flip_offset: flip_offset,
+                    source_outer_metadata_bytes: tx_meta,
+                    observed_outer_metadata_bytes: rx_meta,
+                }),
+                pre_fault_e2e: None,
                 detail: format!(
-                    "E2E Profile 1 1-bit flip receiver refusal={}",
+                    "E2E Profile 1 1-bit flip pre_ok={pre_ok} post_corrupt={post_corrupt_ok} receiver refusal={}",
                     ex.rx.refusal
                 ),
             })
@@ -2696,12 +3242,45 @@ fn run_direct_bitflip_fault(
                     "native bitflip sender protected encoding verification failed".to_owned(),
                 );
             }
+            let expected_id = DataId::new(
+                ex.expected_data_id
+                    .ok_or("native bitflip missing expected_data_id")?,
+            );
+            let expected_stamp = e2e_stamp_for_nonce(ex.nonce)?;
+            let declared = [expected_id];
+            let wire = build_native_protected_wire(&declared)?;
+            let tx_frame = decode_hex(&ex.tx.egress_hex)?;
+            let mut pre_flip = tx_frame.clone();
+            if let Some(byte) = pre_flip.get_mut(NATIVE_COVERED_FLIP_WIRE_OFFSET) {
+                *byte ^= 0x01;
+            }
+            let pre_ok = tx_frame.len() == NATIVE_PROTECTED_OUTER_LEN
+                && E2eProfile1::verify_spans(
+                    FrameKind::Topic,
+                    expected_id,
+                    &declared,
+                    &pre_flip,
+                    wire.covered_spans(),
+                )
+                .is_ok_and(|v| v.data_id() == expected_id && v.stamp() == expected_stamp);
+            let post_corrupt_ok = matches!(
+                E2eProfile1::verify_spans(
+                    FrameKind::Topic,
+                    expected_id,
+                    &declared,
+                    &tx_frame,
+                    wire.covered_spans(),
+                ),
+                Err(E2eError::Corrupt)
+            );
             Ok(FaultCheckEvidence {
                 fault: FaultInjectionKind::BitFlip,
                 injected_events: 1,
                 observed_deliveries: ex.rx.delivered,
                 observed_egress_bytes: NATIVE_PROTECTED_OUTER_LEN,
-                observed_refusal_cause: (ex.rx.delivered == 0
+                observed_refusal_cause: (pre_ok
+                    && post_corrupt_ok
+                    && ex.rx.delivered == 0
                     && ex.rx.refusal == "invalid_e2e_integrity")
                     .then_some(RefusalCause::InvalidE2eIntegrity),
                 abort_scrub: None,
@@ -2710,8 +3289,9 @@ fn run_direct_bitflip_fault(
                 cancel_recovery: None,
                 key_mutation: None,
                 bit_flip: None,
+                pre_fault_e2e: None,
                 detail: format!(
-                    "Native multi-span covered bit-flip receiver refusal={}",
+                    "Native multi-span covered bit-flip pre_ok={pre_ok} post_corrupt={post_corrupt_ok} receiver refusal={}",
                     ex.rx.refusal
                 ),
             })
@@ -2749,6 +3329,7 @@ fn run_direct_native_extent_fault(
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,
+        pre_fault_e2e: None,
         detail: format!("Native truncated extent receiver refusal={}", ex.rx.refusal),
     })
 }
@@ -2786,6 +3367,7 @@ fn run_direct_native_expired_ttl_fault(
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,
+        pre_fault_e2e: None,
         detail: format!("Native expired TTL receiver refusal={}", ex.rx.refusal),
     })
 }
@@ -2823,6 +3405,7 @@ fn run_direct_native_replay_fault(
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,
+        pre_fault_e2e: None,
         detail: format!("Native duplicate replay receiver refusal={}", ex.rx.refusal),
     })
 }
@@ -2973,6 +3556,7 @@ fn run_direct_trait_refusal_fault(
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,
+        pre_fault_e2e: None,
         detail: format!(
             "refusal op={:?} outcome={:?} status={} expected={} poll_calls={} poll_hits={} inherent_ready_probes={}",
             rx.refused_op,
@@ -3041,6 +3625,7 @@ fn run_streamer_midcopy_mutation_fault(
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,
+        pre_fault_e2e: None,
         detail: format!(
             "MidCopySourceMutation streamer_forwarded={} hook_triggered={} copy_out={} in_sa={} in_held={} rx_held={} rx_refusal={}",
             ex.streamer.forwarded,
@@ -3120,6 +3705,7 @@ fn run_streamer_trait_refusal_fault(
         cancel_recovery: None,
         key_mutation: None,
         bit_flip: None,
+        pre_fault_e2e: None,
         detail: format!(
             "streamer refusal op={:?} outcome={:?} status={} expected={} poll_calls={} poll_hits={} egress_commits={}",
             ex.streamer.refused_op,

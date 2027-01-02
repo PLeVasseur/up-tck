@@ -13,19 +13,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use up_core::attributes::EncodingClass;
 use up_core::frame::LoanAccessClass;
 use up_core::wire::WireCodec;
-use up_core::{EncodingId, UAttributes};
+use up_core::{EncodingId, UAttributes, UMessageType, UStatusCode};
 use up_transport_zenoh::build_publish_key_expr;
+use up_wire_e2e::{DataId, E2eError, E2eProfile1, FrameKind};
 use up_wire_protobuf_core::ProtobufAttributesCodec;
 
 use crate::capability::{evaluate_capability_conformance, summarize_capabilities};
 use crate::catalog::matrix_catalog;
 use crate::model::{
     ApiPassExpectation, BoardSummary, CapabilityConformanceRow, FailReason, FaultEgressRule,
-    FaultInjectionKind, HopInstrumentation, MatrixRowResult, MatrixRowSpec, ProbeEvidence,
-    ProbeOutcome, RefusalEgressRule, ReplayWindowRule, RequiredFaultSpec, RowCategory, RowStatus,
-    SubcaseKind, SubcaseObservation, SubcaseProtection, SubcaseSpec, TraitOp, TraitRefusalOutcome,
-    VerificationStatus, VerificationTool,
+    FaultInjectionKind, HopInstrumentation, MatrixRowResult, MatrixRowSpec,
+    PreFaultE2eFrameEvidence, ProbeEvidence, ProbeOutcome, RefusalEgressRule, ReplayWindowRule,
+    RequiredFaultSpec, RowCategory, RowStatus, SubcaseKind, SubcaseObservation, SubcaseProtection,
+    SubcaseSpec, TraitOp, TraitRefusalOutcome, VerificationStatus, VerificationTool,
 };
+use crate::wires::e2e::derive_publish_data_id;
+use crate::wires::protobuf::encode_attributes_wire;
 
 /// Pluggable probe executor invoked per matrix row.
 pub trait ProbeAdapter {
@@ -513,7 +516,11 @@ fn score_fault_check(
                 refusal.requested_ingress_access_class == Some(LoanAccessClass::Held)
             }
             ApiPassExpectation::MaxCopyOut { .. } => {
-                refusal.requested_ingress_access_class.is_some()
+                if row_category == RowCategory::CrossDomainBlackChannel {
+                    refusal.requested_ingress_access_class == Some(LoanAccessClass::SourceAccess)
+                } else {
+                    refusal.requested_ingress_access_class.is_some()
+                }
             }
             ApiPassExpectation::ZeroEgressBytes | ApiPassExpectation::ZeroDelivery => true,
         };
@@ -573,6 +580,38 @@ fn score_fault_check(
         }
     }
 
+    let require_pre_fault_e2e = row_category == RowCategory::CrossDomainBlackChannel
+        && matches!(
+            req.fault,
+            FaultInjectionKind::KeyMutation
+                | FaultInjectionKind::UnknownMetadata
+                | FaultInjectionKind::WithheldRelease
+                | FaultInjectionKind::CancelBeforeExposure
+                | FaultInjectionKind::CancelAfterExposure
+                | FaultInjectionKind::ForcedClassicFallbackOnLoan
+                | FaultInjectionKind::TraitPathRefusal
+        );
+    let pre_fault_meta = if require_pre_fault_e2e || check.pre_fault_e2e.is_some() {
+        let Some(pre) = check.pre_fault_e2e.as_ref() else {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "missing pre_fault_e2e frame evidence proving valid pre-fault baseline ({})",
+                    check.detail
+                ),
+            });
+        };
+        let allow_unknown_meta_suffix = req.fault == FaultInjectionKind::UnknownMetadata;
+        Some(verify_pre_fault_e2e_frame(
+            check.fault,
+            pre,
+            allow_unknown_meta_suffix,
+            &check.detail,
+        )?)
+    } else {
+        None
+    };
+
     if req.fault == FaultInjectionKind::KeyMutation {
         let Some(km) = check.key_mutation.as_ref() else {
             return Err(FailReason::FalseGreenDetected {
@@ -601,6 +640,19 @@ fn score_fault_check(
                 ),
             });
         }
+        let pub_segments: Vec<&str> = km.published_key_expr.split('/').collect();
+        if pub_segments.len() != 11
+            || pub_segments[0] != "up"
+            || pub_segments[6..11] != ["{}", "{}", "{}", "{}", "{}"]
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "key_mutation published_key_expr '{}' is not a canonical 11-segment uProtocol Publish key ({})",
+                    km.published_key_expr, check.detail
+                ),
+            });
+        }
         let mut decoded_attrs = UAttributes::<0, 0>::EMPTY;
         if let Err(code) = ProtobufAttributesCodec::<0, 0>::CURRENT
             .decode_into(&km.published_metadata_bytes, &mut decoded_attrs)
@@ -620,6 +672,27 @@ fn score_fault_check(
                 detail: format!(
                     "key_mutation decoded UAttributes failed validation ({err:?}; {})",
                     check.detail
+                ),
+            });
+        }
+        if attrs_ref.kind != Some(UMessageType::Publish) {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "key_mutation decoded kind is {:?}, expected Publish ({})",
+                    attrs_ref.kind, check.detail
+                ),
+            });
+        }
+        if !attrs_ref
+            .encoding
+            .is_some_and(|enc| matches!(enc.class(), EncodingClass::PrivateUse))
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "key_mutation decoded encoding {:?} is not private-use E2E ({})",
+                    attrs_ref.encoding, check.detail
                 ),
             });
         }
@@ -667,6 +740,68 @@ fn score_fault_check(
                 ),
             });
         }
+        if let Some(orig_meta) = pre_fault_meta.as_ref() {
+            let orig_ref = orig_meta.as_attributes_ref();
+            let Some(orig_source) = orig_ref.source else {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "key_mutation pre-fault metadata missing source ({})",
+                        check.detail
+                    ),
+                });
+            };
+            let orig_local_auth = if orig_source.has_unnamed_authority() {
+                "local"
+            } else {
+                orig_source.authority().as_str()
+            };
+            let orig_key = match build_publish_key_expr(
+                orig_local_auth,
+                UMessageType::Publish,
+                orig_source,
+                orig_ref.sink,
+            ) {
+                Ok(key) => key,
+                Err(err) => {
+                    return Err(FailReason::FalseGreenDetected {
+                        fault: check.fault,
+                        detail: format!(
+                            "key_mutation pre-fault keyexpr derivation failed ({err}; {})",
+                            check.detail
+                        ),
+                    });
+                }
+            };
+            if orig_key != km.published_key_expr {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "key_mutation published_key_expr '{}' disagrees with pre-fault route key '{}' ({})",
+                        km.published_key_expr, orig_key, check.detail
+                    ),
+                });
+            }
+            if attrs_ref.source == orig_ref.source
+                || attrs_ref.id != orig_ref.id
+                || attrs_ref.priority != orig_ref.priority
+                || attrs_ref.ttl != orig_ref.ttl
+                || attrs_ref.encoding != orig_ref.encoding
+                || attrs_ref.sink != orig_ref.sink
+                || attrs_ref.permission_level != orig_ref.permission_level
+                || attrs_ref.request_id != orig_ref.request_id
+                || attrs_ref.commstatus != orig_ref.commstatus
+                || attrs_ref.traceparent != orig_ref.traceparent
+            {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "key_mutation mutated non-key attributes or failed to mutate source relative to pre-fault baseline ({})",
+                        check.detail
+                    ),
+                });
+            }
+        }
     }
 
     if req.fault == FaultInjectionKind::BitFlip
@@ -681,15 +816,58 @@ fn score_fault_check(
                 ),
             });
         };
-        if bf.source_frame_bytes.is_empty()
-            || bf.source_frame_bytes.len() != bf.corrupted_frame_bytes.len()
+        if bf.source_outer_metadata_bytes.is_empty()
+            || bf.source_outer_metadata_bytes != bf.observed_outer_metadata_bytes
         {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "bit_flip outer metadata missing or mutated: source_len={} observed_len={} ({})",
+                    bf.source_outer_metadata_bytes.len(),
+                    bf.observed_outer_metadata_bytes.len(),
+                    check.detail
+                ),
+            });
+        }
+
+        // Verify the pre-flip frame itself is a valid, E2E-verifiable Profile 1
+        // Topic frame matching the expected DataId, sender counter, plaintext
+        // payload bytes, and canonical outer Publish metadata BEFORE the bit flip.
+        let _ = verify_pre_fault_e2e_slices(
+            check.fault,
+            PreFaultE2eSlices {
+                expected_data_id: bf.expected_data_id,
+                expected_sender_counter: bf.expected_sender_counter,
+                expected_payload_bytes: &bf.expected_payload_bytes,
+                frame_bytes: &bf.source_frame_bytes,
+                outer_metadata_bytes: &bf.source_outer_metadata_bytes,
+            },
+            false,
+            &check.detail,
+        )?;
+
+        if bf.source_frame_bytes.len() != bf.corrupted_frame_bytes.len() {
             return Err(FailReason::FalseGreenDetected {
                 fault: check.fault,
                 detail: format!(
                     "bit_flip frame length mismatch: source={} corrupted={} ({})",
                     bf.source_frame_bytes.len(),
                     bf.corrupted_frame_bytes.len(),
+                    check.detail
+                ),
+            });
+        }
+        let header_size = FrameKind::Topic.header_size();
+        if bf.expected_flip_offset < header_size
+            || bf.expected_flip_offset >= bf.source_frame_bytes.len()
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "bit_flip offset {} lies outside CRC-covered payload range {}..{} ({})",
+                    bf.expected_flip_offset,
+                    header_size,
+                    bf.source_frame_bytes.len(),
                     check.detail
                 ),
             });
@@ -715,39 +893,38 @@ fn score_fault_check(
                 ),
             });
         }
-        if bf.source_outer_metadata_bytes.is_empty()
-            || bf.source_outer_metadata_bytes != bf.observed_outer_metadata_bytes
-        {
-            return Err(FailReason::FalseGreenDetected {
-                fault: check.fault,
-                detail: format!(
-                    "bit_flip outer metadata missing or mutated: source_len={} observed_len={} ({})",
-                    bf.source_outer_metadata_bytes.len(),
-                    bf.observed_outer_metadata_bytes.len(),
-                    check.detail
-                ),
-            });
-        }
-        let mut decoded_meta = UAttributes::<0, 0>::EMPTY;
-        if let Err(code) = ProtobufAttributesCodec::<0, 0>::CURRENT
-            .decode_into(&bf.source_outer_metadata_bytes, &mut decoded_meta)
-        {
-            return Err(FailReason::FalseGreenDetected {
-                fault: check.fault,
-                detail: format!(
-                    "bit_flip outer metadata failed decode ({code:?}; {})",
-                    check.detail
-                ),
-            });
-        }
-        if let Err(err) = decoded_meta.as_attributes_ref().validate(true) {
-            return Err(FailReason::FalseGreenDetected {
-                fault: check.fault,
-                detail: format!(
-                    "bit_flip outer metadata failed validation ({err:?}; {})",
-                    check.detail
-                ),
-            });
+
+        // Verify the post-flip frame fails E2E Profile 1 verification with the
+        // exact expected CRC/integrity error (`E2eError::Corrupt` -> `DATA_LOSS`).
+        let expected_id = DataId::new(bf.expected_data_id);
+        let declared = [expected_id];
+        match E2eProfile1::verify_serialized(
+            FrameKind::Topic,
+            expected_id,
+            &declared,
+            &bf.corrupted_frame_bytes,
+        ) {
+            Err(E2eError::Corrupt) => {
+                debug_assert_eq!(E2eError::Corrupt.to_status_code(), UStatusCode::DATA_LOSS);
+            }
+            Ok(_) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "bit_flip post-flip frame unexpectedly passed E2eProfile1::verify_serialized ({})",
+                        check.detail
+                    ),
+                });
+            }
+            Err(other) => {
+                return Err(FailReason::FalseGreenDetected {
+                    fault: check.fault,
+                    detail: format!(
+                        "bit_flip post-flip frame failed with unexpected E2eError::{other:?} instead of E2eError::Corrupt ({})",
+                        check.detail
+                    ),
+                });
+            }
         }
     }
 
@@ -780,6 +957,213 @@ fn score_fault_check(
     }
 
     Ok(())
+}
+
+struct PreFaultE2eSlices<'a> {
+    expected_data_id: u32,
+    expected_sender_counter: u64,
+    expected_payload_bytes: &'a [u8],
+    frame_bytes: &'a [u8],
+    outer_metadata_bytes: &'a [u8],
+}
+
+fn verify_pre_fault_e2e_frame(
+    fault: FaultInjectionKind,
+    ev: &PreFaultE2eFrameEvidence,
+    allow_unknown_meta_suffix: bool,
+    detail: &str,
+) -> Result<UAttributes<0, 0>, FailReason> {
+    verify_pre_fault_e2e_slices(
+        fault,
+        PreFaultE2eSlices {
+            expected_data_id: ev.expected_data_id,
+            expected_sender_counter: ev.expected_sender_counter,
+            expected_payload_bytes: &ev.expected_payload_bytes,
+            frame_bytes: &ev.frame_bytes,
+            outer_metadata_bytes: &ev.outer_metadata_bytes,
+        },
+        allow_unknown_meta_suffix,
+        detail,
+    )
+}
+
+fn verify_pre_fault_e2e_slices(
+    fault: FaultInjectionKind,
+    ev: PreFaultE2eSlices<'_>,
+    allow_unknown_meta_suffix: bool,
+    detail: &str,
+) -> Result<UAttributes<0, 0>, FailReason> {
+    if ev.outer_metadata_bytes.is_empty() {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!("pre-fault outer metadata bytes are empty ({detail})"),
+        });
+    }
+    let mut decoded_meta = UAttributes::<0, 0>::EMPTY;
+    if let Err(code) = ProtobufAttributesCodec::<0, 0>::CURRENT
+        .decode_into(ev.outer_metadata_bytes, &mut decoded_meta)
+    {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!(
+                "pre-fault outer metadata failed ProtobufAttributesCodec decode ({code:?}; {detail})"
+            ),
+        });
+    }
+    let attrs_ref = decoded_meta.as_attributes_ref();
+    if let Err(err) = attrs_ref.validate(true) {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!("pre-fault outer metadata failed validation ({err:?}; {detail})"),
+        });
+    }
+    if attrs_ref.kind != Some(UMessageType::Publish) {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!(
+                "pre-fault outer metadata kind is {:?}, expected Publish ({detail})",
+                attrs_ref.kind
+            ),
+        });
+    }
+    let Some(enc) = attrs_ref.encoding else {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!("pre-fault outer metadata missing encoding ({detail})"),
+        });
+    };
+    if !matches!(enc.class(), EncodingClass::PrivateUse) {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!(
+                "pre-fault outer metadata encoding 0x{:04x} is not private-use E2E ({detail})",
+                enc.0
+            ),
+        });
+    }
+    let Some(source_uri) = attrs_ref.source else {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!("pre-fault outer metadata missing source topic ({detail})"),
+        });
+    };
+    let derived_id = match derive_publish_data_id(source_uri, source_uri.resource_id()) {
+        Ok(id) => id,
+        Err(err) => {
+            return Err(FailReason::FalseGreenDetected {
+                fault,
+                detail: format!("pre-fault DataId derivation failed ({err}; {detail})"),
+            });
+        }
+    };
+    let expected_id = DataId::new(ev.expected_data_id);
+    if derived_id != expected_id {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!(
+                "pre-fault DataId mismatch: metadata source derived 0x{:08x}, expected 0x{:08x} ({detail})",
+                derived_id.raw, expected_id.raw
+            ),
+        });
+    }
+    let canonical_meta = match encode_attributes_wire(&decoded_meta) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return Err(FailReason::FalseGreenDetected {
+                fault,
+                detail: format!(
+                    "pre-fault outer metadata canonical re-encode failed ({err}; {detail})"
+                ),
+            });
+        }
+    };
+    if allow_unknown_meta_suffix {
+        if ev.outer_metadata_bytes.len() <= canonical_meta.len()
+            || !ev.outer_metadata_bytes.starts_with(&canonical_meta)
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault,
+                detail: format!(
+                    "unknown-metadata outer metadata is not canonical base plus trailing unknown field bytes (observed_len={}, canonical_len={}; {detail})",
+                    ev.outer_metadata_bytes.len(),
+                    canonical_meta.len()
+                ),
+            });
+        }
+    } else if ev.outer_metadata_bytes != canonical_meta.as_slice() {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!(
+                "pre-fault outer metadata is non-canonical (observed_len={}, canonical_len={}; {detail})",
+                ev.outer_metadata_bytes.len(),
+                canonical_meta.len()
+            ),
+        });
+    }
+
+    if ev.expected_sender_counter == 0 {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!("pre-fault expected_sender_counter must be >= 1 ({detail})"),
+        });
+    }
+    if ev.expected_payload_bytes.is_empty() {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!("pre-fault expected_payload_bytes must be non-empty ({detail})"),
+        });
+    }
+
+    let declared = [expected_id];
+    let verified = match E2eProfile1::verify_serialized(
+        FrameKind::Topic,
+        expected_id,
+        &declared,
+        ev.frame_bytes,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(FailReason::FalseGreenDetected {
+                fault,
+                detail: format!(
+                    "pre-fault E2E frame failed E2eProfile1::verify_serialized with {err:?} (status={:?}, len={}; {detail})",
+                    err.to_status_code(),
+                    ev.frame_bytes.len()
+                ),
+            });
+        }
+    };
+    if verified.data_id() != expected_id {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!(
+                "pre-fault E2E verified DataId 0x{:08x} != expected 0x{:08x} ({detail})",
+                verified.data_id().raw,
+                expected_id.raw
+            ),
+        });
+    }
+    let observed_counter = verified.stamp().counter.get();
+    if observed_counter != ev.expected_sender_counter {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!(
+                "pre-fault E2E sender counter mismatch: expected {}, observed {} ({detail})",
+                ev.expected_sender_counter, observed_counter
+            ),
+        });
+    }
+    if verified.payload() != ev.expected_payload_bytes {
+        return Err(FailReason::FalseGreenDetected {
+            fault,
+            detail: format!(
+                "pre-fault E2E plaintext payload mismatch: expected {} bytes, observed {} bytes ({detail})",
+                ev.expected_payload_bytes.len(),
+                verified.payload().len()
+            ),
+        });
+    }
+    Ok(decoded_meta)
 }
 
 #[derive(Clone, Copy)]
@@ -1127,6 +1511,60 @@ fn score_positive_subcase(
                     obs.observed_encoding_id
                 ),
             });
+        }
+        if contract.protection == SubcaseProtection::E2eProfile1
+            && contract.expected_wire_extent.is_none()
+        {
+            let expected_id = DataId::new(obs.expected_data_id.unwrap_or(0));
+            if let Some(source_uri) = attrs_ref.source {
+                match derive_publish_data_id(source_uri, source_uri.resource_id()) {
+                    Ok(derived) if derived == expected_id => {}
+                    Ok(derived) => {
+                        return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                            subcase_id: obs.subcase_id.clone(),
+                            detail: format!(
+                                "black_channel_frames metadata source derived DataId 0x{:08x} != expected 0x{:08x}",
+                                derived.raw, expected_id.raw
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                            subcase_id: obs.subcase_id.clone(),
+                            detail: format!(
+                                "black_channel_frames DataId derivation failed ({err})"
+                            ),
+                        });
+                    }
+                }
+            }
+            let declared = [expected_id];
+            let verified = match E2eProfile1::verify_serialized(
+                FrameKind::Topic,
+                expected_id,
+                &declared,
+                &bc.first_shm_egress_bytes,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                        subcase_id: obs.subcase_id.clone(),
+                        detail: format!(
+                            "black_channel_frames failed E2eProfile1::verify_serialized ({err:?})"
+                        ),
+                    });
+                }
+            };
+            if verified.data_id() != expected_id
+                || verified.stamp().counter.get() == 0
+                || verified.payload() != obs.expected_payload_bytes.as_slice()
+            {
+                return Err(FailReason::BlackChannelFrameMissingOrMismatch {
+                    subcase_id: obs.subcase_id.clone(),
+                    detail: "black_channel_frames verified E2E DataId, counter, or plaintext payload mismatch"
+                        .to_owned(),
+                });
+            }
         }
     }
 
@@ -1551,11 +1989,32 @@ mod tests {
         TraitOp, TraitPathRefusalEvidence, TraitRefusalOutcome, VerificationStatus,
         VerificationTool,
     };
-    use crate::wires::e2e::{PROTOBUF_E2E_PROFILE1_ENCODING, topic_payload_flip_offset};
+    use crate::wires::e2e::{
+        PROTOBUF_E2E_PROFILE1_ENCODING, derive_publish_data_id, topic_payload_flip_offset,
+    };
     use crate::wires::protobuf::{
         PROTOBUF_ENCODING, build_publish_attributes, build_topic_uri, encode_attributes_wire,
         uuid_v7_at_ms,
     };
+    use up_wire_e2e::{Incarnation, OriginKind, SequenceCounter, SequenceStamp, StartMillis};
+
+    fn test_default_data_id(resource_id: u16) -> DataId {
+        let topic = build_topic_uri(b"veh.tck", 0x10AB, 1, 1, resource_id).expect("topic");
+        derive_publish_data_id(&topic, resource_id).expect("derive data id")
+    }
+
+    fn test_sealed_e2e_topic_frame(data_id: DataId, counter: u64, payload: &[u8]) -> Vec<u8> {
+        let start = StartMillis::new(10_042).expect("start");
+        let incarnation = Incarnation::from_start(start, 0x1234_5678);
+        let seq = SequenceCounter::new(counter).expect("counter");
+        let stamp = SequenceStamp::new(seq, incarnation);
+        let header = E2eProfile1::protect_origin(OriginKind::Topic, data_id, stamp, payload)
+            .expect("protect_origin");
+        let mut frame = Vec::with_capacity(header.byte_len() + payload.len());
+        frame.extend_from_slice(header.as_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
 
     fn test_publish_metadata_bytes(resource_id: u16, encoding: u16) -> Vec<u8> {
         let topic = build_topic_uri(b"veh.tck", 0x10AB, 1, 1, resource_id).expect("topic");
@@ -1665,9 +2124,10 @@ mod tests {
                     (None, SubcaseProtection::E2eProfile1) => PROTOBUF_E2E_PROFILE1_ENCODING.0,
                 };
                 let observed_encoding_id = Some(encoding);
+                let default_data_id = test_default_data_id(0x8001);
                 let data_id = match protection {
                     SubcaseProtection::Plain => None,
-                    SubcaseProtection::E2eProfile1 => Some(0x1234_5678),
+                    SubcaseProtection::E2eProfile1 => Some(default_data_id.raw),
                 };
                 let hop_instrumentation = (0..required_hops)
                     .map(|idx| {
@@ -1687,9 +2147,11 @@ mod tests {
                     })
                     .collect();
                 let black_channel_frames = if require_black_channel_frame_match {
-                    let overhead = protection.envelope_overhead_bytes();
-                    let mut frame = vec![0xA5_u8; overhead];
-                    frame.extend_from_slice(&payload);
+                    let mut frame = if protection == SubcaseProtection::E2eProfile1 {
+                        test_sealed_e2e_topic_frame(default_data_id, 1, &payload)
+                    } else {
+                        payload.clone()
+                    };
                     if frame.len() < wire_len {
                         frame.resize(wire_len, 0_u8);
                     }
@@ -1857,17 +2319,52 @@ mod tests {
                         && spec.category == RowCategory::CrossDomainBlackChannel
                     {
                         let flip_offset = topic_payload_flip_offset();
-                        let source_frame = vec![0x5A_u8; flip_offset + 16];
+                        let data_id = test_default_data_id(0x8001);
+                        let inner = b"up-tck-m08-bitflip-0000000000000001xx".to_vec();
+                        let source_frame = test_sealed_e2e_topic_frame(data_id, 1, &inner);
                         let mut corrupted_frame = source_frame.clone();
                         corrupted_frame[flip_offset] ^= 0x01;
                         let meta =
                             test_publish_metadata_bytes(0x8001, PROTOBUF_E2E_PROFILE1_ENCODING.0);
                         Some(BitFlipEvidence {
+                            expected_data_id: data_id.raw,
+                            expected_sender_counter: 1,
+                            expected_payload_bytes: inner,
                             source_frame_bytes: source_frame,
                             corrupted_frame_bytes: corrupted_frame,
                             expected_flip_offset: flip_offset,
                             source_outer_metadata_bytes: meta.clone(),
                             observed_outer_metadata_bytes: meta,
+                        })
+                    } else {
+                        None
+                    },
+                    pre_fault_e2e: if spec.category == RowCategory::CrossDomainBlackChannel
+                        && matches!(
+                            req.fault,
+                            FaultInjectionKind::KeyMutation
+                                | FaultInjectionKind::UnknownMetadata
+                                | FaultInjectionKind::WithheldRelease
+                                | FaultInjectionKind::CancelBeforeExposure
+                                | FaultInjectionKind::CancelAfterExposure
+                                | FaultInjectionKind::ForcedClassicFallbackOnLoan
+                                | FaultInjectionKind::TraitPathRefusal
+                        ) {
+                        let data_id = test_default_data_id(0x8001);
+                        let inner = format!("up-tck-m08-{}-0000000000000001", req.fault.as_str())
+                            .into_bytes();
+                        let frame_bytes = test_sealed_e2e_topic_frame(data_id, 1, &inner);
+                        let mut outer_metadata_bytes =
+                            test_publish_metadata_bytes(0x8001, PROTOBUF_E2E_PROFILE1_ENCODING.0);
+                        if req.fault == FaultInjectionKind::UnknownMetadata {
+                            outer_metadata_bytes.extend_from_slice(&[0x98, 0x06, 0x01]);
+                        }
+                        Some(PreFaultE2eFrameEvidence {
+                            expected_data_id: data_id.raw,
+                            expected_sender_counter: 1,
+                            expected_payload_bytes: inner,
+                            frame_bytes,
+                            outer_metadata_bytes,
                         })
                     } else {
                         None
@@ -2489,13 +2986,33 @@ mod tests {
             );
             assert!(
                 matches!(
-                    evaluate_row(spec, ProbeOutcome::Executed(mutated_meta)).status,
+                    evaluate_row(spec.clone(), ProbeOutcome::Executed(mutated_meta)).status,
                     RowStatus::Fail {
                         reason: FailReason::BlackChannelFrameMissingOrMismatch { .. },
                         ..
                     }
                 ),
                 "{bc_id} must fail on 1-byte same-length outer metadata divergence"
+            );
+
+            // 6. Identical but E2E-corrupt (wrong declared extent) Black-Channel frames MUST FAIL.
+            let mut corrupt_bc = passing_evidence_for(&spec);
+            let bc_corrupt = corrupt_bc.subcases[0]
+                .black_channel_frames
+                .as_mut()
+                .expect("black_channel_frames");
+            let bad_extent = u32::try_from(bc_corrupt.first_shm_egress_bytes.len() - 1).unwrap();
+            bc_corrupt.first_shm_egress_bytes[4..8].copy_from_slice(&bad_extent.to_be_bytes());
+            bc_corrupt.last_shm_ingress_bytes[4..8].copy_from_slice(&bad_extent.to_be_bytes());
+            assert!(
+                matches!(
+                    evaluate_row(spec, ProbeOutcome::Executed(corrupt_bc)).status,
+                    RowStatus::Fail {
+                        reason: FailReason::BlackChannelFrameMissingOrMismatch { .. },
+                        ..
+                    }
+                ),
+                "{bc_id} must fail when Black-Channel frame fails E2E verification"
             );
         }
     }
@@ -3489,6 +4006,363 @@ mod tests {
             RowStatus::Fail {
                 reason: FailReason::FalseGreenDetected {
                     fault: FaultInjectionKind::KeyMutation,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn break_test_m08_bitflip_rejects_pre_corrupted_extent_crc_payload_counter_and_passes_valid() {
+        let m08 = row_by_id("M08");
+
+        // 0. Valid 69-byte pre-flip frame (32-byte Topic header + 37-byte plaintext payload)
+        //    + exact 1-bit payload flip -> PASSES.
+        let clean = passing_evidence_for(&m08);
+        let clean_bf = clean
+            .planted_fault_checks
+            .iter()
+            .find(|c| c.fault == FaultInjectionKind::BitFlip)
+            .unwrap()
+            .bit_flip
+            .as_ref()
+            .unwrap();
+        assert_eq!(clean_bf.source_frame_bytes.len(), 69);
+        assert_eq!(clean_bf.corrupted_frame_bytes.len(), 69);
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(clean)).status,
+            RowStatus::Pass {
+                verified_fault_hooks: 8,
+                ..
+            }
+        ));
+
+        // 1. Pre-corrupted extent (declared 68 on 69-byte frame -> E2eError::Corrupt BEFORE flip)
+        //    MUST FAIL with pre-fault E2E diagnostic.
+        let mut bad_extent = passing_evidence_for(&m08);
+        let bf = bad_extent
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::BitFlip)
+            .unwrap()
+            .bit_flip
+            .as_mut()
+            .unwrap();
+        let extent_68 = u32::try_from(bf.source_frame_bytes.len() - 1).unwrap();
+        assert_eq!(extent_68, 68);
+        bf.source_frame_bytes[4..8].copy_from_slice(&extent_68.to_be_bytes());
+        bf.corrupted_frame_bytes = bf.source_frame_bytes.clone();
+        bf.corrupted_frame_bytes[bf.expected_flip_offset] ^= 0x01;
+        let res_extent = evaluate_row(m08.clone(), ProbeOutcome::Executed(bad_extent));
+        assert!(matches!(
+            res_extent.status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::BitFlip,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("E2eProfile1::verify_serialized") && detail.contains("Corrupt")
+        ));
+
+        // 2. Pre-corrupted CRC before Classic flip (post-flip still differs by 1 payload bit)
+        //    MUST FAIL with E2eError::Corrupt diagnostic.
+        let mut bad_crc = passing_evidence_for(&m08);
+        let bf_crc = bad_crc
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::BitFlip)
+            .unwrap()
+            .bit_flip
+            .as_mut()
+            .unwrap();
+        bf_crc.source_frame_bytes[24] ^= 0x01;
+        bf_crc.corrupted_frame_bytes = bf_crc.source_frame_bytes.clone();
+        bf_crc.corrupted_frame_bytes[bf_crc.expected_flip_offset] ^= 0x01;
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(bad_crc)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::BitFlip,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("E2eProfile1::verify_serialized") && detail.contains("Corrupt")
+        ));
+
+        // 3. Wrong plaintext payload bytes sealed in pre_flip_bytes MUST FAIL.
+        let mut wrong_payload = passing_evidence_for(&m08);
+        let bf_pay = wrong_payload
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::BitFlip)
+            .unwrap()
+            .bit_flip
+            .as_mut()
+            .unwrap();
+        let other_payload = b"different-plaintext-payload-000000001".to_vec();
+        let resealed_other =
+            test_sealed_e2e_topic_frame(DataId::new(bf_pay.expected_data_id), 1, &other_payload);
+        bf_pay.source_frame_bytes = resealed_other.clone();
+        bf_pay.corrupted_frame_bytes = resealed_other;
+        bf_pay.corrupted_frame_bytes[bf_pay.expected_flip_offset] ^= 0x01;
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(wrong_payload)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::BitFlip,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("plaintext payload mismatch")
+        ));
+
+        // 4. Wrong sender counter in pre_flip_bytes (counter = 2 vs expected = 1) MUST FAIL.
+        let mut wrong_counter = passing_evidence_for(&m08);
+        let bf_ctr = wrong_counter
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::BitFlip)
+            .unwrap()
+            .bit_flip
+            .as_mut()
+            .unwrap();
+        let resealed_ctr2 = test_sealed_e2e_topic_frame(
+            DataId::new(bf_ctr.expected_data_id),
+            2,
+            &bf_ctr.expected_payload_bytes,
+        );
+        bf_ctr.source_frame_bytes = resealed_ctr2.clone();
+        bf_ctr.corrupted_frame_bytes = resealed_ctr2;
+        bf_ctr.corrupted_frame_bytes[bf_ctr.expected_flip_offset] ^= 0x01;
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(wrong_counter)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::BitFlip,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("sender counter mismatch")
+        ));
+
+        // 5. Wrong DataId sealed in pre_flip_bytes MUST FAIL.
+        let mut wrong_id = passing_evidence_for(&m08);
+        let bf_id = wrong_id
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::BitFlip)
+            .unwrap()
+            .bit_flip
+            .as_mut()
+            .unwrap();
+        let other_id = test_default_data_id(0x8002);
+        let resealed_other_id =
+            test_sealed_e2e_topic_frame(other_id, 1, &bf_id.expected_payload_bytes);
+        bf_id.source_frame_bytes = resealed_other_id.clone();
+        bf_id.corrupted_frame_bytes = resealed_other_id;
+        bf_id.corrupted_frame_bytes[bf_id.expected_flip_offset] ^= 0x01;
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(wrong_id)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::BitFlip,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("UndeclaredId")
+        ));
+
+        // 6. Bit-flip targeting the 32-byte header (offset 4 = extent) instead of payload MUST FAIL.
+        let mut header_flip = passing_evidence_for(&m08);
+        let bf_hdr = header_flip
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::BitFlip)
+            .unwrap()
+            .bit_flip
+            .as_mut()
+            .unwrap();
+        bf_hdr.expected_flip_offset = 4;
+        bf_hdr.corrupted_frame_bytes = bf_hdr.source_frame_bytes.clone();
+        bf_hdr.corrupted_frame_bytes[4] ^= 0x01;
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(header_flip)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::BitFlip,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("outside CRC-covered payload range")
+        ));
+
+        // 7. Plain encoding (not PrivateUse) in outer metadata on BitFlip MUST FAIL.
+        let mut plain_meta = passing_evidence_for(&m08);
+        let bf_plain = plain_meta
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::BitFlip)
+            .unwrap()
+            .bit_flip
+            .as_mut()
+            .unwrap();
+        let plain_bytes = test_publish_metadata_bytes(0x8001, PROTOBUF_ENCODING.0);
+        bf_plain.source_outer_metadata_bytes = plain_bytes.clone();
+        bf_plain.observed_outer_metadata_bytes = plain_bytes;
+        assert!(matches!(
+            evaluate_row(m08, ProbeOutcome::Executed(plain_meta)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::BitFlip,
+                    ref detail,
+                },
+                ..
+            } if detail.contains("not private-use")
+        ));
+    }
+
+    #[test]
+    fn break_test_m08_all_other_faults_reject_pre_corrupted_e2e_frame_and_missing_baseline() {
+        let m08 = row_by_id("M08");
+        let non_bitflip_faults = [
+            FaultInjectionKind::KeyMutation,
+            FaultInjectionKind::UnknownMetadata,
+            FaultInjectionKind::WithheldRelease,
+            FaultInjectionKind::CancelBeforeExposure,
+            FaultInjectionKind::CancelAfterExposure,
+            FaultInjectionKind::ForcedClassicFallbackOnLoan,
+            FaultInjectionKind::TraitPathRefusal,
+        ];
+
+        for fault in non_bitflip_faults {
+            // 1. Pre-corrupted extent (len - 1 in header [4..8]) MUST FAIL.
+            let mut bad_extent = passing_evidence_for(&m08);
+            let pre = bad_extent
+                .planted_fault_checks
+                .iter_mut()
+                .find(|c| c.fault == fault)
+                .unwrap()
+                .pre_fault_e2e
+                .as_mut()
+                .unwrap();
+            let bad_len = u32::try_from(pre.frame_bytes.len() - 1).unwrap();
+            pre.frame_bytes[4..8].copy_from_slice(&bad_len.to_be_bytes());
+            assert!(
+                matches!(
+                    evaluate_row(m08.clone(), ProbeOutcome::Executed(bad_extent)).status,
+                    RowStatus::Fail {
+                        reason: FailReason::FalseGreenDetected { fault: f, .. },
+                        ..
+                    } if f == fault
+                ),
+                "{fault:?} must reject pre-corrupted E2E extent"
+            );
+
+            // 2. Pre-corrupted CRC MUST FAIL.
+            let mut bad_crc = passing_evidence_for(&m08);
+            bad_crc
+                .planted_fault_checks
+                .iter_mut()
+                .find(|c| c.fault == fault)
+                .unwrap()
+                .pre_fault_e2e
+                .as_mut()
+                .unwrap()
+                .frame_bytes[24] ^= 0x01;
+            assert!(
+                matches!(
+                    evaluate_row(m08.clone(), ProbeOutcome::Executed(bad_crc)).status,
+                    RowStatus::Fail {
+                        reason: FailReason::FalseGreenDetected { fault: f, .. },
+                        ..
+                    } if f == fault
+                ),
+                "{fault:?} must reject pre-corrupted E2E CRC"
+            );
+
+            // 3. Missing pre_fault_e2e baseline MUST FAIL.
+            let mut missing_pre = passing_evidence_for(&m08);
+            missing_pre
+                .planted_fault_checks
+                .iter_mut()
+                .find(|c| c.fault == fault)
+                .unwrap()
+                .pre_fault_e2e = None;
+            assert!(
+                matches!(
+                    evaluate_row(m08.clone(), ProbeOutcome::Executed(missing_pre)).status,
+                    RowStatus::Fail {
+                        reason: FailReason::FalseGreenDetected { fault: f, .. },
+                        ..
+                    } if f == fault
+                ),
+                "{fault:?} must reject missing pre_fault_e2e evidence"
+            );
+        }
+
+        // UnknownMetadata with purely canonical metadata (no trailing unknown field) MUST FAIL.
+        let mut um_canonical = passing_evidence_for(&m08);
+        um_canonical
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::UnknownMetadata)
+            .unwrap()
+            .pre_fault_e2e
+            .as_mut()
+            .unwrap()
+            .outer_metadata_bytes =
+            test_publish_metadata_bytes(0x8001, PROTOBUF_E2E_PROFILE1_ENCODING.0);
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(um_canonical)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::UnknownMetadata,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // KeyMutation with malformed non-11-segment key expression MUST FAIL.
+        let mut km_bad_key = passing_evidence_for(&m08);
+        km_bad_key
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::KeyMutation)
+            .unwrap()
+            .key_mutation
+            .as_mut()
+            .unwrap()
+            .published_key_expr = "invalid/key".to_owned();
+        assert!(matches!(
+            evaluate_row(m08.clone(), ProbeOutcome::Executed(km_bad_key)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::KeyMutation,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // M08 TraitPathRefusal requesting Held instead of SourceAccess MUST FAIL.
+        let mut tr_held = passing_evidence_for(&m08);
+        tr_held
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::TraitPathRefusal)
+            .unwrap()
+            .trait_path_refusal
+            .as_mut()
+            .unwrap()
+            .requested_ingress_access_class = Some(LoanAccessClass::Held);
+        assert!(matches!(
+            evaluate_row(m08, ProbeOutcome::Executed(tr_held)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::TraitPathRefusal,
                     ..
                 },
                 ..

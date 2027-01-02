@@ -171,6 +171,12 @@ pub struct SafetySenderReport {
     pub counter_after: Option<u64>,
     /// Immediate `/dev/shm` slot readback bytes (`abort` mode).
     pub readback_hex: Option<String>,
+    /// Hex-encoded outer `UAttributes` metadata bytes of frame 1 (`e2e_sequence` mode).
+    #[serde(default)]
+    pub first_meta_hex: Option<String>,
+    /// Hex-encoded SHM payload bytes of frame 1 (`e2e_sequence` mode).
+    #[serde(default)]
+    pub first_egress_hex: Option<String>,
 }
 
 /// Operating mode and mode-specific parameters for `safety-receiver`.
@@ -334,6 +340,9 @@ pub struct SafetyReceiverReport {
     /// Observed count of frame 1 deliveries on two-frame cancel-recovery checks (`M08`).
     #[serde(default)]
     pub first_frame_observations: u32,
+    /// Hex-encoded inner Protobuf payload bytes of frame 1 on two-frame cancel-recovery checks (`M08`).
+    #[serde(default)]
+    pub first_inner_hex: Option<String>,
 }
 
 struct DoneFileGuard<'a> {
@@ -607,6 +616,8 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                 tx_counters: tx.counters(),
                 hot_alloc_calls: hot1.alloc_calls.saturating_add(hot2.alloc_calls),
                 cold_alloc_calls: cold_alloc.alloc_calls,
+                first_meta_hex: Some(encode_hex(&sealed1.meta_bytes)),
+                first_egress_hex: Some(encode_hex(&sealed1.framed_payload)),
                 ..Default::default()
             })?;
             drop(tx);
@@ -1217,6 +1228,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
             let mut first_seen = 0_u32;
             let mut second_seen = 0_u32;
             let mut unexpected_deliveries = 0_u32;
+            let mut first_inner_hex: Option<String> = None;
             let mut second_inner_hex = String::new();
             let mut second_meta_hex = String::new();
             let mut second_ingress_hex = String::new();
@@ -1250,17 +1262,18 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                             true
                         }) {
                             second_seen = second_seen.saturating_add(1);
-                        } else if admit_protected_publish_frame_at(
+                        } else if let Ok(admitted1) = admit_protected_publish_frame_at(
                             &route_cfg,
                             first_uuid,
                             first_stamp,
                             meta_slice,
                             payload_slice,
                             now,
-                        )
-                        .is_ok()
-                        {
+                        ) {
                             first_seen = first_seen.saturating_add(1);
+                            if first_inner_hex.is_none() {
+                                first_inner_hex = Some(encode_hex(&admitted1.inner_bytes));
+                            }
                             if !expect_first_frame || first_seen > 1 {
                                 unexpected_deliveries = unexpected_deliveries.saturating_add(1);
                             }
@@ -1311,6 +1324,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 unexpected_deliveries,
                 unexpected_egress_bytes: extra_bytes,
                 first_frame_observations: first_seen,
+                first_inner_hex,
                 ..Default::default()
             })?;
             done_guard.finish()
