@@ -500,6 +500,34 @@ fn score_fault_check(
         }
     }
 
+    if req.fault == FaultInjectionKind::Replay {
+        let Some(snap) = check.replay_window else {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "missing replay_window snapshot for Replay fault ({})",
+                    check.detail
+                ),
+            });
+        };
+        if snap.before_high_water == 0
+            || snap.before_high_water != snap.after_high_water
+            || snap.before_bitmap != snap.after_bitmap
+        {
+            return Err(FailReason::FalseGreenDetected {
+                fault: check.fault,
+                detail: format!(
+                    "replay_window mutated or uninitialized on Replay fault: before=({},{:#x}) after=({},{:#x}) ({})",
+                    snap.before_high_water,
+                    snap.before_bitmap,
+                    snap.after_high_water,
+                    snap.after_bitmap,
+                    check.detail
+                ),
+            });
+        }
+    }
+
     Ok(())
 }
 
@@ -507,6 +535,7 @@ fn score_fault_check(
 struct PositiveSubcaseContract {
     protection: SubcaseProtection,
     expected_encoding_id: Option<u16>,
+    expected_wire_extent: Option<usize>,
     expected_recipients: u32,
     api_pass_expectation: ApiPassExpectation,
     required_hops: usize,
@@ -527,6 +556,7 @@ fn score_subcase(
         SubcaseKind::PositiveDelivery {
             protection,
             expected_encoding_id,
+            expected_wire_extent,
             expected_recipients,
             api_pass_expectation,
             required_hops,
@@ -536,6 +566,7 @@ fn score_subcase(
             PositiveSubcaseContract {
                 protection,
                 expected_encoding_id,
+                expected_wire_extent,
                 expected_recipients,
                 api_pass_expectation,
                 required_hops,
@@ -718,16 +749,22 @@ fn score_positive_subcase(
         });
     }
 
-    let Some(expected_wire_len) = obs
-        .expected_payload_bytes
-        .len()
-        .checked_add(contract.protection.envelope_overhead_bytes())
-    else {
-        return Err(FailReason::HeldPointerIdentityMismatch {
-            subcase_id: obs.subcase_id.clone(),
-            hop_id: String::new(),
-            detail: "expected wire frame length overflow".to_owned(),
-        });
+    let expected_wire_len = match contract.expected_wire_extent {
+        Some(fixed_extent) => fixed_extent,
+        None => match obs
+            .expected_payload_bytes
+            .len()
+            .checked_add(contract.protection.envelope_overhead_bytes())
+        {
+            Some(len) => len,
+            None => {
+                return Err(FailReason::HeldPointerIdentityMismatch {
+                    subcase_id: obs.subcase_id.clone(),
+                    hop_id: String::new(),
+                    detail: "expected wire frame length overflow".to_owned(),
+                });
+            }
+        },
     };
 
     // Require exact per-hop shipping trait-path, allocator, and API-level pass
@@ -912,11 +949,24 @@ fn validate_positive_hop_instrumentation(
     }
     let _ = validate_hop_ids(subcase_id, hops)?;
     let mut totals = SubcaseScoreTotals::default();
+    let mut all_origins: BTreeSet<u32> = BTreeSet::new();
 
-    for hop in hops {
+    for (hop_idx, hop) in hops.iter().enumerate() {
         if hop.sender_origin == 0
             || hop.receiver_origin == 0
             || hop.sender_origin == hop.receiver_origin
+        {
+            return Err(FailReason::DuplicateOrInvalidOrigin {
+                subcase_id: subcase_id.to_owned(),
+                hop_id: hop.hop_id.clone(),
+                sender_origin: hop.sender_origin,
+                receiver_origin: hop.receiver_origin,
+            });
+        }
+        if matches!(
+            spec.expectation,
+            ApiPassExpectation::SourceAccessToHeld { .. }
+        ) && (!all_origins.insert(hop.sender_origin) || !all_origins.insert(hop.receiver_origin))
         {
             return Err(FailReason::DuplicateOrInvalidOrigin {
                 subcase_id: subcase_id.to_owned(),
@@ -963,7 +1013,7 @@ fn validate_positive_hop_instrumentation(
             });
         }
 
-        let ptr_verified = check_api_pass_expectation(subcase_id, hop, spec)?;
+        let ptr_verified = check_api_pass_expectation(subcase_id, hop_idx, hop, spec)?;
         totals.max_hot_alloc_calls = totals
             .max_hot_alloc_calls
             .max(hop.tx_hot_alloc_calls)
@@ -1013,6 +1063,7 @@ fn require_held_pointer_identity(
 
 fn check_api_pass_expectation(
     subcase_id: &str,
+    hop_idx: usize,
     hop: &HopInstrumentation,
     spec: HopValidationSpec,
 ) -> Result<bool, FailReason> {
@@ -1028,11 +1079,14 @@ fn check_api_pass_expectation(
                     ),
                 });
             }
-            if hop.rx_payload_borrow_calls == 0 {
+            if hop.rx_payload_borrow_calls != spec.expected_deliveries {
                 return Err(FailReason::ApiPassCountMismatch {
                     subcase_id: subcase_id.to_owned(),
                     hop_id: hop.hop_id.clone(),
-                    detail: "ZeroCopyHeld requires >= 1 rx_payload_borrow_calls".to_owned(),
+                    detail: format!(
+                        "ZeroCopyHeld requires rx_payload_borrow_calls == {}, observed {}",
+                        spec.expected_deliveries, hop.rx_payload_borrow_calls
+                    ),
                 });
             }
             require_held_pointer_identity(subcase_id, hop, spec.expected_wire_len)?;
@@ -1097,6 +1151,56 @@ fn check_api_pass_expectation(
             }
             Ok(false)
         }
+        ApiPassExpectation::SourceAccessToHeld {
+            expected_copy_out_calls,
+        } => {
+            if hop_idx == 0 {
+                if hop.rx_copy_payload_into_calls != expected_copy_out_calls {
+                    return Err(FailReason::ApiPassCountMismatch {
+                        subcase_id: subcase_id.to_owned(),
+                        hop_id: hop.hop_id.clone(),
+                        detail: format!(
+                            "SourceAccess ingress hop requires exactly {expected_copy_out_calls} rx_copy_payload_into_calls, observed {}",
+                            hop.rx_copy_payload_into_calls
+                        ),
+                    });
+                }
+                if hop.rx_payload_borrow_calls != 0 {
+                    return Err(FailReason::ApiPassBudgetExceeded {
+                        subcase_id: subcase_id.to_owned(),
+                        hop_id: hop.hop_id.clone(),
+                        detail: format!(
+                            "SourceAccess ingress hop forbids Rx::payload borrows, observed {}",
+                            hop.rx_payload_borrow_calls
+                        ),
+                    });
+                }
+                Ok(false)
+            } else {
+                if hop.rx_copy_payload_into_calls > 0 {
+                    return Err(FailReason::ApiPassBudgetExceeded {
+                        subcase_id: subcase_id.to_owned(),
+                        hop_id: hop.hop_id.clone(),
+                        detail: format!(
+                            "Held egress hop requires 0 rx_copy_payload_into_calls, observed {}",
+                            hop.rx_copy_payload_into_calls
+                        ),
+                    });
+                }
+                if hop.rx_payload_borrow_calls != spec.expected_deliveries {
+                    return Err(FailReason::ApiPassCountMismatch {
+                        subcase_id: subcase_id.to_owned(),
+                        hop_id: hop.hop_id.clone(),
+                        detail: format!(
+                            "Held egress hop requires rx_payload_borrow_calls == {}, observed {}",
+                            spec.expected_deliveries, hop.rx_payload_borrow_calls
+                        ),
+                    });
+                }
+                require_held_pointer_identity(subcase_id, hop, spec.expected_wire_len)?;
+                Ok(true)
+            }
+        }
         ApiPassExpectation::MaxCopyOut { max_copy_out_calls } => {
             if hop.rx_copy_payload_into_calls > max_copy_out_calls {
                 return Err(FailReason::ApiPassBudgetExceeded {
@@ -1141,18 +1245,30 @@ mod tests {
     }
 
     fn passing_hop(
+        hop_idx: usize,
         hop_id: String,
         expectation: ApiPassExpectation,
+        expected_deliveries: u32,
         wire_len: usize,
     ) -> HopInstrumentation {
         let len_u32 = u32::try_from(wire_len).unwrap_or(u32::MAX);
-        match expectation {
+        let sender_origin = u32::try_from(hop_idx.saturating_mul(2).saturating_add(1)).unwrap_or(1);
+        let receiver_origin =
+            u32::try_from(hop_idx.saturating_mul(2).saturating_add(2)).unwrap_or(2);
+        let is_source_access = match expectation {
             ApiPassExpectation::ExactCopyOut {
                 expected_copy_out_calls,
-            } => HopInstrumentation {
+            } => Some(expected_copy_out_calls),
+            ApiPassExpectation::SourceAccessToHeld {
+                expected_copy_out_calls,
+            } if hop_idx == 0 => Some(expected_copy_out_calls),
+            _ => None,
+        };
+        if let Some(copy_calls) = is_source_access {
+            HopInstrumentation {
                 hop_id,
-                sender_origin: 1,
-                receiver_origin: 2,
+                sender_origin,
+                receiver_origin,
                 tx_prepare_calls: 1,
                 tx_reserve_calls: 1,
                 tx_slot_mut_calls: 1,
@@ -1160,25 +1276,26 @@ mod tests {
                 rx_prepare_calls: 1,
                 rx_poll_hits: 1,
                 rx_payload_borrow_calls: 0,
-                rx_copy_payload_into_calls: expected_copy_out_calls,
+                rx_copy_payload_into_calls: copy_calls,
                 rx_release_calls: 1,
                 tx_hot_alloc_calls: 0,
                 rx_hot_alloc_calls: 0,
                 tx_cold_alloc_calls: 41,
                 rx_cold_alloc_calls: 12,
                 held_pointer_identity: None,
-            },
-            _ => HopInstrumentation {
+            }
+        } else {
+            HopInstrumentation {
                 hop_id,
-                sender_origin: 1,
-                receiver_origin: 2,
+                sender_origin,
+                receiver_origin,
                 tx_prepare_calls: 1,
                 tx_reserve_calls: 1,
                 tx_slot_mut_calls: 1,
                 tx_commit_calls: 1,
                 rx_prepare_calls: 1,
                 rx_poll_hits: 1,
-                rx_payload_borrow_calls: 1,
+                rx_payload_borrow_calls: expected_deliveries,
                 rx_copy_payload_into_calls: 0,
                 rx_release_calls: 1,
                 tx_hot_alloc_calls: 0,
@@ -1191,7 +1308,7 @@ mod tests {
                     observed_len: wire_len,
                     evidence_initialized_len: len_u32,
                 }),
-            },
+            }
         }
     }
 
@@ -1201,12 +1318,14 @@ mod tests {
             SubcaseKind::PositiveDelivery {
                 protection,
                 expected_encoding_id,
+                expected_wire_extent,
                 expected_recipients,
                 api_pass_expectation,
                 required_hops,
                 require_black_channel_frame_match,
             } => {
-                let wire_len = payload.len() + protection.envelope_overhead_bytes();
+                let wire_len = expected_wire_extent
+                    .unwrap_or_else(|| payload.len() + protection.envelope_overhead_bytes());
                 let observed_encoding_id = Some(match (expected_encoding_id, protection) {
                     (Some(enc), _) => enc,
                     (None, SubcaseProtection::Plain) => PROTOBUF_ENCODING.0,
@@ -1216,8 +1335,16 @@ mod tests {
                     SubcaseProtection::Plain => None,
                     SubcaseProtection::E2eProfile1 => Some(0x1234_5678),
                 };
-                let hop_instrumentation = (1..=required_hops)
-                    .map(|idx| passing_hop(format!("hop-{idx}"), api_pass_expectation, wire_len))
+                let hop_instrumentation = (0..required_hops)
+                    .map(|idx| {
+                        passing_hop(
+                            idx,
+                            format!("hop-{}", idx + 1),
+                            api_pass_expectation,
+                            expected_recipients,
+                            wire_len,
+                        )
+                    })
                     .collect();
                 let deliveries = (1..=expected_recipients)
                     .map(|idx| DeliveryObservation {
@@ -1315,6 +1442,16 @@ mod tests {
                             poll_hits: 0,
                             expected_refusal_status_code: 14,
                             refused_status_code: 14,
+                        })
+                    } else {
+                        None
+                    },
+                    replay_window: if req.fault == FaultInjectionKind::Replay {
+                        Some(ReplayWindowSnapshot {
+                            before_high_water: 1,
+                            after_high_water: 1,
+                            before_bitmap: u64::MAX,
+                            after_bitmap: u64::MAX,
                         })
                     } else {
                         None
@@ -2004,10 +2141,12 @@ mod tests {
         let m12 = row_by_id("M12");
         let mut m12_nonzero = passing_evidence_for(&m12);
         let mut bad_hop = passing_hop(
+            1,
             "egress-leg".to_owned(),
             ApiPassExpectation::MaxCopyOut {
                 max_copy_out_calls: 1,
             },
+            1,
             16,
         );
         bad_hop.rx_copy_payload_into_calls = 1;
@@ -2032,11 +2171,75 @@ mod tests {
         let mut zero_copy_m06 = passing_evidence_for(&m06);
         zero_copy_m06.subcases[0].hop_instrumentation[0].rx_copy_payload_into_calls = 0;
         zero_copy_m06.subcases[0].hop_instrumentation[0].rx_payload_borrow_calls = 1;
-        let res = evaluate_row(m06, ProbeOutcome::Executed(zero_copy_m06));
+        let res = evaluate_row(m06.clone(), ProbeOutcome::Executed(zero_copy_m06));
         assert!(matches!(
             res.status,
             RowStatus::Fail {
                 reason: FailReason::ApiPassCountMismatch { .. },
+                ..
+            }
+        ));
+
+        // Egress hop of M06 must enforce Held zero-copy (copy_out == 0) and distinct 4 origins.
+        let mut copy_on_egress_m06 = passing_evidence_for(&m06);
+        copy_on_egress_m06.subcases[0].hop_instrumentation[1].rx_copy_payload_into_calls = 1;
+        assert!(matches!(
+            evaluate_row(m06.clone(), ProbeOutcome::Executed(copy_on_egress_m06)).status,
+            RowStatus::Fail {
+                reason: FailReason::ApiPassBudgetExceeded { .. },
+                ..
+            }
+        ));
+
+        let mut dup_origin_m06 = passing_evidence_for(&m06);
+        dup_origin_m06.subcases[0].hop_instrumentation[1].sender_origin = 2;
+        assert!(matches!(
+            evaluate_row(m06, ProbeOutcome::Executed(dup_origin_m06)).status,
+            RowStatus::Fail {
+                reason: FailReason::DuplicateOrInvalidOrigin { .. },
+                ..
+            }
+        ));
+
+        // M02 Replay fault requires an intact initialized ReplayWindowSnapshot.
+        let m02 = row_by_id("M02");
+        let mut missing_replay = passing_evidence_for(&m02);
+        missing_replay
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::Replay)
+            .unwrap()
+            .replay_window = None;
+        assert!(matches!(
+            evaluate_row(m02.clone(), ProbeOutcome::Executed(missing_replay)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::Replay,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        let mut mutated_replay = passing_evidence_for(&m02);
+        mutated_replay
+            .planted_fault_checks
+            .iter_mut()
+            .find(|c| c.fault == FaultInjectionKind::Replay)
+            .unwrap()
+            .replay_window = Some(ReplayWindowSnapshot {
+            before_high_water: 1,
+            after_high_water: 2,
+            before_bitmap: u64::MAX,
+            after_bitmap: u64::MAX,
+        });
+        assert!(matches!(
+            evaluate_row(m02, ProbeOutcome::Executed(mutated_replay)).status,
+            RowStatus::Fail {
+                reason: FailReason::FalseGreenDetected {
+                    fault: FaultInjectionKind::Replay,
+                    ..
+                },
                 ..
             }
         ));
@@ -2435,7 +2638,11 @@ mod tests {
                     ..
                 } = sub.kind
                 {
-                    let expected_hops = if is_black_channel { 2 } else { 1 };
+                    let expected_hops = if is_black_channel || row.id == "M06" {
+                        2
+                    } else {
+                        1
+                    };
                     assert_eq!(required_hops, expected_hops);
                     assert_eq!(require_black_channel_frame_match, is_black_channel);
                 }
@@ -2472,7 +2679,7 @@ mod tests {
         assert_eq!(summary_unwired.fail, 0);
         assert_eq!(summary_unwired.not_run, MATRIX_ROW_COUNT);
         assert_eq!(summary_unwired.capabilities.not_implemented, 3);
-        assert_eq!(summary_unwired.capabilities.not_run, 5);
+        assert_eq!(summary_unwired.capabilities.not_run, 7);
         assert_eq!(summary_unwired.verification_not_run, MATRIX_ROW_COUNT);
 
         for cap in &board_unwired.capabilities {
@@ -2495,7 +2702,7 @@ mod tests {
         assert_eq!(summary_pass.pass, MATRIX_ROW_COUNT);
         assert_eq!(summary_pass.fail, 0);
         assert_eq!(summary_pass.not_run, 0);
-        assert_eq!(summary_pass.capabilities.pass, 5);
+        assert_eq!(summary_pass.capabilities.pass, 7);
         assert_eq!(summary_pass.capabilities.not_implemented, 3);
         assert_eq!(summary_pass.verification_partial, MATRIX_ROW_COUNT);
 

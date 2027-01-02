@@ -12,6 +12,10 @@ use crate::model::{
     SubcaseProtection, SubcaseSpec, VerificationTool,
 };
 use crate::wires::e2e::PROTOBUF_E2E_PROFILE1_ENCODING;
+use crate::wires::native::{
+    NATIVE_E2E_PROFILE1_ENCODING, NATIVE_PLAIN_ENCODING, NATIVE_PROTECTED_OUTER_LEN,
+    NATIVE_VALUE_SIZE,
+};
 use crate::wires::protobuf::PROTOBUF_ENCODING;
 
 /// Total number of rows in the compatibility matrix.
@@ -32,19 +36,32 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 id: "iceoryx2_native_plain",
                 kind: SubcaseKind::PositiveDelivery {
                     protection: SubcaseProtection::Plain,
-                    expected_encoding_id: None,
+                    expected_encoding_id: Some(NATIVE_PLAIN_ENCODING.0),
+                    expected_wire_extent: Some(NATIVE_VALUE_SIZE),
                     expected_recipients: 1,
                     api_pass_expectation: ApiPassExpectation::ZeroCopyHeld,
                     required_hops: 1,
                     require_black_channel_frame_match: false,
                 },
             }],
-            required_faults: &[RequiredFaultSpec {
-                fault: FaultInjectionKind::ExtentOrAbiMismatch,
-                expected_refusal_cause: RefusalCause::ExtentOrAbiMismatch,
-                egress_rule: FaultEgressRule::MustBeZeroDelivery,
-            }],
-            planted_fault_summary: "Truncate extent or mismatch ABI/alignment -> must reject",
+            required_faults: &[
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::ExtentOrAbiMismatch,
+                    expected_refusal_cause: RefusalCause::ExtentOrAbiMismatch,
+                    egress_rule: FaultEgressRule::MustBeZeroDelivery,
+                },
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::ExpiredTtl,
+                    expected_refusal_cause: RefusalCause::ExpiredTtl,
+                    egress_rule: FaultEgressRule::MustBeZeroDelivery,
+                },
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::TraitPathRefusal,
+                    expected_refusal_cause: RefusalCause::TraitPathRefused,
+                    egress_rule: FaultEgressRule::MustBeZeroDelivery,
+                },
+            ],
+            planted_fault_summary: "Truncated extent, expired TTL, refusing trait -> 0 delivery",
             planned_tools: &[
                 VerificationTool::StaticVectors,
                 VerificationTool::Miri,
@@ -53,7 +70,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::ElfQemu,
                 VerificationTool::TwoProc,
             ],
-            unwired_not_run_reason: "up-transport-iceoryx2-rust and up-wire-native probe not wired yet",
+            unwired_not_run_reason: "up-transport-iceoryx2-rust and up-wire-native probe not run (unwired)",
         },
         MatrixRowSpec {
             id: "M02",
@@ -66,7 +83,8 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 id: "iceoryx2_native_e2e_p1",
                 kind: SubcaseKind::PositiveDelivery {
                     protection: SubcaseProtection::E2eProfile1,
-                    expected_encoding_id: None,
+                    expected_encoding_id: Some(NATIVE_E2E_PROFILE1_ENCODING.0),
+                    expected_wire_extent: Some(NATIVE_PROTECTED_OUTER_LEN),
                     expected_recipients: 1,
                     api_pass_expectation: ApiPassExpectation::ZeroCopyHeld,
                     required_hops: 1,
@@ -85,7 +103,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     egress_rule: FaultEgressRule::MustBeZeroDelivery,
                 },
             ],
-            planted_fault_summary: "Flip 1 payload bit or replay seq 0 -> drop, window intact",
+            planted_fault_summary: "Flip covered span bit or replay seq -> drop, window intact",
             planned_tools: &[
                 VerificationTool::StaticVectors,
                 VerificationTool::Stateright,
@@ -95,7 +113,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::ElfQemu,
                 VerificationTool::TwoProc,
             ],
-            unwired_not_run_reason: "up-transport-iceoryx2-rust and multi-span E2E probe not wired yet",
+            unwired_not_run_reason: "up-transport-iceoryx2-rust and multi-span E2E probe not run (unwired)",
         },
         MatrixRowSpec {
             id: "M03",
@@ -110,6 +128,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         protection: SubcaseProtection::Plain,
                         expected_encoding_id: Some(PROTOBUF_ENCODING.0),
+                        expected_wire_extent: None,
                         expected_recipients: 1,
                         api_pass_expectation: ApiPassExpectation::SingleWriteBoundedSlot,
                         required_hops: 1,
@@ -121,6 +140,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         protection: SubcaseProtection::E2eProfile1,
                         expected_encoding_id: Some(PROTOBUF_E2E_PROFILE1_ENCODING.0),
+                        expected_wire_extent: None,
                         expected_recipients: 1,
                         api_pass_expectation: ApiPassExpectation::SingleWriteBoundedSlot,
                         required_hops: 1,
@@ -169,6 +189,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         protection: SubcaseProtection::Plain,
                         expected_encoding_id: None,
+                        expected_wire_extent: None,
                         expected_recipients: 1,
                         api_pass_expectation: ApiPassExpectation::ZeroCopyHeld,
                         required_hops: 1,
@@ -180,6 +201,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         protection: SubcaseProtection::E2eProfile1,
                         expected_encoding_id: None,
+                        expected_wire_extent: None,
                         expected_recipients: 1,
                         api_pass_expectation: ApiPassExpectation::ZeroCopyHeld,
                         required_hops: 1,
@@ -226,6 +248,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         protection: SubcaseProtection::Plain,
                         expected_encoding_id: None,
+                        expected_wire_extent: None,
                         expected_recipients: 1,
                         api_pass_expectation: ApiPassExpectation::MaxCopyOut {
                             max_copy_out_calls: 1,
@@ -239,6 +262,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         protection: SubcaseProtection::E2eProfile1,
                         expected_encoding_id: None,
+                        expected_wire_extent: None,
                         expected_recipients: 1,
                         api_pass_expectation: ApiPassExpectation::MaxCopyOut {
                             max_copy_out_calls: 1,
@@ -276,29 +300,37 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
             category: RowCategory::SafetyStreamer,
             path: "iceoryx2(no_std) -> Safety Streamer -> iceoryx2(no_std)",
             wire_and_safety_mode: "Native + E2E (safety, 0 qm/)",
-            api_pass_expectation: ApiPassExpectation::ExactCopyOut {
+            api_pass_expectation: ApiPassExpectation::SourceAccessToHeld {
                 expected_copy_out_calls: 1,
             },
-            api_pass_summary: "1 SourceAccess copy_payload_into, 0 Rx::payload borrows, 0 hot allocs",
+            api_pass_summary: "1 SourceAccess copy_payload_into (ingress), 0 copy_payload_into + Held ptr identity (egress), 0 hot allocs",
             required_subcases: &[SubcaseSpec {
                 id: "safety_streamer_iceoryx2_native_e2e",
                 kind: SubcaseKind::PositiveDelivery {
                     protection: SubcaseProtection::E2eProfile1,
-                    expected_encoding_id: None,
+                    expected_encoding_id: Some(NATIVE_E2E_PROFILE1_ENCODING.0),
+                    expected_wire_extent: Some(NATIVE_PROTECTED_OUTER_LEN),
                     expected_recipients: 1,
-                    api_pass_expectation: ApiPassExpectation::ExactCopyOut {
+                    api_pass_expectation: ApiPassExpectation::SourceAccessToHeld {
                         expected_copy_out_calls: 1,
                     },
-                    required_hops: 1,
+                    required_hops: 2,
                     require_black_channel_frame_match: false,
                 },
             }],
-            required_faults: &[RequiredFaultSpec {
-                fault: FaultInjectionKind::MidCopySourceMutation,
-                expected_refusal_cause: RefusalCause::InvalidE2eIntegrity,
-                egress_rule: FaultEgressRule::MustBeZeroDelivery,
-            }],
-            planted_fault_summary: "Mutate shared source mid-copy (SourceAccess) -> receiver rejects DATA_LOSS",
+            required_faults: &[
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::MidCopySourceMutation,
+                    expected_refusal_cause: RefusalCause::InvalidE2eIntegrity,
+                    egress_rule: FaultEgressRule::MustBeZeroDelivery,
+                },
+                RequiredFaultSpec {
+                    fault: FaultInjectionKind::TraitPathRefusal,
+                    expected_refusal_cause: RefusalCause::TraitPathRefused,
+                    egress_rule: FaultEgressRule::MustBeZeroDelivery,
+                },
+            ],
+            planted_fault_summary: "Mid-copy source mutation -> DATA_LOSS; refusing trait -> 0 delivery",
             planned_tools: &[
                 VerificationTool::StaticVectors,
                 VerificationTool::Stateright,
@@ -306,7 +338,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 VerificationTool::Kani,
                 VerificationTool::TwoProc,
             ],
-            unwired_not_run_reason: "Safety Streamer and iceoryx2 bindings not wired yet",
+            unwired_not_run_reason: "Safety Streamer and iceoryx2 probe not run (unwired)",
         },
         MatrixRowSpec {
             id: "M07",
@@ -323,6 +355,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         protection: SubcaseProtection::E2eProfile1,
                         expected_encoding_id: None,
+                        expected_wire_extent: None,
                         expected_recipients: 1,
                         api_pass_expectation: ApiPassExpectation::MaxCopyOut {
                             max_copy_out_calls: 1,
@@ -336,6 +369,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         protection: SubcaseProtection::E2eProfile1,
                         expected_encoding_id: None,
+                        expected_wire_extent: None,
                         expected_recipients: 1,
                         api_pass_expectation: ApiPassExpectation::MaxCopyOut {
                             max_copy_out_calls: 1,
@@ -381,6 +415,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 kind: SubcaseKind::PositiveDelivery {
                     protection: SubcaseProtection::E2eProfile1,
                     expected_encoding_id: Some(PROTOBUF_E2E_PROFILE1_ENCODING.0),
+                    expected_wire_extent: None,
                     expected_recipients: 1,
                     api_pass_expectation: ApiPassExpectation::MaxCopyOut {
                         max_copy_out_calls: 1,
@@ -418,6 +453,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 kind: SubcaseKind::PositiveDelivery {
                     protection: SubcaseProtection::E2eProfile1,
                     expected_encoding_id: Some(PROTOBUF_E2E_PROFILE1_ENCODING.0),
+                    expected_wire_extent: None,
                     expected_recipients: 1,
                     api_pass_expectation: ApiPassExpectation::MaxCopyOut {
                         max_copy_out_calls: 1,
@@ -461,6 +497,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 kind: SubcaseKind::PositiveDelivery {
                     protection: SubcaseProtection::E2eProfile1,
                     expected_encoding_id: None,
+                    expected_wire_extent: None,
                     expected_recipients: 1,
                     api_pass_expectation: ApiPassExpectation::MaxCopyOut {
                         max_copy_out_calls: 1,
@@ -498,6 +535,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         protection: SubcaseProtection::Plain,
                         expected_encoding_id: Some(PROTOBUF_ENCODING.0),
+                        expected_wire_extent: None,
                         expected_recipients: 1,
                         api_pass_expectation: ApiPassExpectation::MaxCopyOut {
                             max_copy_out_calls: 1,
@@ -511,6 +549,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         protection: SubcaseProtection::E2eProfile1,
                         expected_encoding_id: Some(PROTOBUF_E2E_PROFILE1_ENCODING.0),
+                        expected_wire_extent: None,
                         expected_recipients: 1,
                         api_pass_expectation: ApiPassExpectation::MaxCopyOut {
                             max_copy_out_calls: 1,
@@ -524,6 +563,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         protection: SubcaseProtection::Plain,
                         expected_encoding_id: Some(PROTOBUF_ENCODING.0),
+                        expected_wire_extent: None,
                         expected_recipients: 1,
                         api_pass_expectation: ApiPassExpectation::MaxCopyOut {
                             max_copy_out_calls: 1,
@@ -582,6 +622,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         protection: SubcaseProtection::Plain,
                         expected_encoding_id: None,
+                        expected_wire_extent: None,
                         expected_recipients: 1,
                         api_pass_expectation: ApiPassExpectation::MaxCopyOut {
                             max_copy_out_calls: 1,
@@ -676,6 +717,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         protection: SubcaseProtection::E2eProfile1,
                         expected_encoding_id: None,
+                        expected_wire_extent: None,
                         expected_recipients: 1,
                         api_pass_expectation: ApiPassExpectation::MaxCopyOut {
                             max_copy_out_calls: 1,
@@ -689,6 +731,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         protection: SubcaseProtection::Plain,
                         expected_encoding_id: None,
+                        expected_wire_extent: None,
                         expected_recipients: 1,
                         api_pass_expectation: ApiPassExpectation::MaxCopyOut {
                             max_copy_out_calls: 1,
@@ -742,6 +785,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                     kind: SubcaseKind::PositiveDelivery {
                         protection: SubcaseProtection::Plain,
                         expected_encoding_id: Some(PROTOBUF_ENCODING.0),
+                        expected_wire_extent: None,
                         expected_recipients: 1,
                         api_pass_expectation: ApiPassExpectation::MaxCopyOut {
                             max_copy_out_calls: 1,
@@ -791,6 +835,7 @@ pub fn matrix_catalog() -> Vec<MatrixRowSpec> {
                 kind: SubcaseKind::PositiveDelivery {
                     protection: SubcaseProtection::Plain,
                     expected_encoding_id: None,
+                    expected_wire_extent: None,
                     expected_recipients: 2,
                     api_pass_expectation: ApiPassExpectation::ZeroCopyHeld,
                     required_hops: 1,

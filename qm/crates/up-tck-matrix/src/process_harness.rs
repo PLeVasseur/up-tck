@@ -228,12 +228,41 @@ impl Drop for ChildKillGuard {
     }
 }
 
-/// Waits for a cohort of distinct spawned child processes under one shared
-/// deadline, verifying all child PIDs are pairwise distinct and distinct from
-/// the coordinator PID. If any child exits non-zero, errors, or times out,
-/// kills and reaps all remaining children immediately.
-pub(crate) fn wait_group_bounded(
+const COOPERATIVE_SHUTDOWN_GRACE: Duration = Duration::from_millis(600);
+
+fn shutdown_remaining_workers(
+    children: &mut [(&'static str, ChildKillGuard)],
+    outputs: &[Option<BoundedChildOutput>],
+    cancel_file: Option<&Path>,
+) {
+    if let Some(path) = cancel_file {
+        let _ = write_ready_file_atomic(path, "cancel=1\n");
+        let grace_deadline = Instant::now() + COOPERATIVE_SHUTDOWN_GRACE;
+        while Instant::now() < grace_deadline {
+            let mut all_done = true;
+            for (idx, (_, guard)) in children.iter_mut().enumerate() {
+                if outputs.get(idx).is_some_and(Option::is_some) || guard.child.is_none() {
+                    continue;
+                }
+                match guard.try_take_exited() {
+                    Ok(Some(_)) | Err(_) => {}
+                    Ok(None) => all_done = false,
+                }
+            }
+            if all_done {
+                return;
+            }
+            thread::sleep(CHILD_WAIT_POLL_INTERVAL);
+        }
+    }
+    for (_, guard) in children.iter_mut() {
+        guard.kill_and_reap();
+    }
+}
+
+pub(crate) fn wait_group_bounded_with_cancel(
     mut children: Vec<(&'static str, ChildKillGuard)>,
+    cancel_file: Option<&Path>,
     timeout: Duration,
 ) -> Result<Vec<BoundedChildOutput>, String> {
     let harness_pid = std::process::id();
@@ -247,9 +276,8 @@ pub(crate) fn wait_group_bounded(
         }
     }
     if let Some((label, dup)) = dup_info {
-        for (_, g) in &mut children {
-            g.kill_and_reap();
-        }
+        let empty_outputs: Vec<Option<BoundedChildOutput>> = Vec::new();
+        shutdown_remaining_workers(&mut children, &empty_outputs, cancel_file);
         return Err(format!(
             "distinct OS PID invariant violated: duplicate pid={dup} on worker '{label}' (harness={harness_pid})"
         ));
@@ -273,9 +301,7 @@ pub(crate) fn wait_group_bounded(
                         let fail_pid = out.pid;
                         let fail_status = out.status;
                         let fail_stderr = out.stderr.clone();
-                        for (_, g) in &mut children {
-                            g.kill_and_reap();
-                        }
+                        shutdown_remaining_workers(&mut children, &outputs, cancel_file);
                         return Err(format!(
                             "{fail_label} pid={fail_pid} failed ({fail_status}): {fail_stderr}"
                         ));
@@ -286,9 +312,7 @@ pub(crate) fn wait_group_bounded(
                 Ok(None) => {}
                 Err(err) => {
                     let fail_label = *label;
-                    for (_, g) in &mut children {
-                        g.kill_and_reap();
-                    }
+                    shutdown_remaining_workers(&mut children, &outputs, cancel_file);
                     return Err(format!("{fail_label} wait failed: {err}"));
                 }
             }
@@ -298,17 +322,17 @@ pub(crate) fn wait_group_bounded(
             break;
         }
         if Instant::now() >= deadline {
+            shutdown_remaining_workers(&mut children, &outputs, cancel_file);
             let mut timed_out = Vec::new();
             for (idx, (label, guard)) in children.iter_mut().enumerate() {
                 if outputs[idx].is_none() {
                     let pid = guard.pid();
-                    guard.kill_and_reap();
                     let (_stdout, stderr) = guard.join_readers();
                     timed_out.push(format!("{label}(pid={pid}, stderr='{}')", stderr.trim()));
                 }
             }
             return Err(format!(
-                "worker cohort exceeded exit deadline ({} ms) and remaining workers were killed and reaped: {}",
+                "worker cohort exceeded exit deadline ({} ms) and remaining workers were stopped and reaped: {}",
                 timeout.as_millis(),
                 timed_out.join("; ")
             ));
@@ -420,12 +444,26 @@ pub(crate) fn write_ready_file_atomic(path: &Path, content: &str) -> Result<(), 
     Ok(())
 }
 
-/// Waits up to `timeout` for an atomic marker/ready file to appear and returns its UTF-8 text.
-pub(crate) fn wait_for_ready_file(path: &Path, timeout: Duration) -> Result<String, String> {
+/// Waits up to `timeout` for `path`, aborting early if `cancel_path` appears
+/// so sibling workers can exit cooperatively and run `iceoryx2` `Drop` cleanup.
+pub(crate) fn wait_for_ready_or_cancel(
+    path: &Path,
+    cancel_path: Option<&Path>,
+    timeout: Duration,
+) -> Result<String, String> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Ok(content) = fs::read_to_string(path) {
             return Ok(content);
+        }
+        if let Some(cancel) = cancel_path
+            && cancel.exists()
+        {
+            return Err(format!(
+                "worker cancelled via '{}' while waiting for '{}'",
+                cancel.display(),
+                path.display()
+            ));
         }
         if Instant::now() >= deadline {
             return Err(format!(
@@ -539,10 +577,11 @@ mod tests {
         let tmp = PrivateTempDir::new("ready-unit").expect("temp dir");
         let ready = tmp.path().join("nested").join("worker.ready");
         write_ready_file_atomic(&ready, "pid=42\n").expect("write ready file");
-        let text = wait_for_ready_file(&ready, Duration::from_millis(200)).expect("read ready");
+        let text =
+            wait_for_ready_or_cancel(&ready, None, Duration::from_millis(200)).expect("read ready");
         assert_eq!(text, "pid=42\n");
 
         let missing = tmp.path().join("never.ready");
-        assert!(wait_for_ready_file(&missing, Duration::from_millis(10)).is_err());
+        assert!(wait_for_ready_or_cancel(&missing, None, Duration::from_millis(10)).is_err());
     }
 }

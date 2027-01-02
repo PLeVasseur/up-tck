@@ -169,6 +169,7 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                         sender_counter_after: 1,
                     }),
                     trait_path_refusal: None,
+                    replay_window: None,
                     detail: "abort scrubbed".to_owned(),
                 },
                 FaultCheckEvidence {
@@ -179,6 +180,7 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                     observed_refusal_cause: Some(RefusalCause::InvalidE2eIntegrity),
                     abort_scrub: None,
                     trait_path_refusal: None,
+                    replay_window: None,
                     detail: "bitflip refused".to_owned(),
                 },
                 FaultCheckEvidence {
@@ -197,6 +199,7 @@ fn counting_global_alloc_measures_zero_on_allocation_free_window_and_catches_pla
                         expected_refusal_status_code: UStatusCode::UNAVAILABLE.raw_code(),
                         refused_status_code: UStatusCode::UNAVAILABLE.raw_code(),
                     }),
+                    replay_window: None,
                     detail: "trait refused".to_owned(),
                 },
             ],

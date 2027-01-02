@@ -23,7 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use up_core::frame::{
-    DrainMark, DrainProfile, FrameMetaRef, LeaseEvidence, RouteHandle, RouteSetup, RouteSpec,
+    DrainMark, DrainProfile, FrameMetaRef, LeaseEvidence, LoanAccessClass, RouteHandle, RouteSetup,
+    RouteSpec,
 };
 use up_core::lease::{LeaseError, ReleaseOutcome, RxLease, TxReservation};
 use up_core::{Rx, Tx, UStatusCode};
@@ -684,6 +685,118 @@ impl<R: Rx> Rx for RefusingRx<R> {
         _dst: &mut [u8],
     ) -> Result<Option<usize>, UStatusCode> {
         Err(self.refusal)
+    }
+
+    fn release(&mut self, lease: RxLease) -> Result<ReleaseOutcome, LeaseError<RxLease>> {
+        self.inner.release(lease)
+    }
+}
+
+/// Fault-injection pass-through [`up_core::Rx`] wrapper that invokes a
+/// deterministic hook strictly inside [`Rx::copy_payload_into`] on a
+/// [`LoanAccessClass::SourceAccess`] lease before delegating the actual atomic
+/// copy to `inner`.
+///
+/// Used by `M06` `MidCopySourceMutation` so the sender process mutates the live
+/// `/dev/shm/*.data` source page right as `up_streamer_core::ForwardDriver`
+/// executes `SourceAccess` `copy_payload_into`.
+pub struct MutatingHookRx<R, F> {
+    inner: R,
+    on_source_access_copy: F,
+    triggered: std::cell::Cell<bool>,
+}
+
+impl<R: std::fmt::Debug, F> std::fmt::Debug for MutatingHookRx<R, F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MutatingHookRx")
+            .field("inner", &self.inner)
+            .field("triggered", &self.triggered.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R, F> MutatingHookRx<R, F> {
+    /// Wraps `inner` with a one-shot hook executed inside `Rx::copy_payload_into`.
+    #[must_use]
+    pub const fn new(inner: R, on_source_access_copy: F) -> Self {
+        Self {
+            inner,
+            on_source_access_copy,
+            triggered: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Borrows the wrapped transport for connection warmup (never data-plane bypass).
+    #[must_use]
+    pub const fn inner(&self) -> &R {
+        &self.inner
+    }
+
+    /// Returns `true` once the `SourceAccess` copy hook has fired.
+    #[must_use]
+    pub fn triggered(&self) -> bool {
+        self.triggered.get()
+    }
+}
+
+impl<R: Rx, F: Fn() -> Result<(), UStatusCode>> Rx for MutatingHookRx<R, F> {
+    fn prepare_rx(
+        &mut self,
+        spec: RouteSpec<'_>,
+        setup: RouteSetup,
+    ) -> Result<RouteHandle, UStatusCode> {
+        self.inner.prepare_rx(spec, setup)
+    }
+
+    fn retire_rx(&mut self, route: RouteHandle) -> Result<(), UStatusCode> {
+        self.inner.retire_rx(route)
+    }
+
+    fn drain_profile(&self, route: RouteHandle) -> Result<DrainProfile, UStatusCode> {
+        self.inner.drain_profile(route)
+    }
+
+    fn drain_mark(&self) -> DrainMark {
+        self.inner.drain_mark()
+    }
+
+    fn poll(
+        &mut self,
+        route: RouteHandle,
+        mark: DrainMark,
+    ) -> Result<Option<RxLease>, UStatusCode> {
+        self.inner.poll(route, mark)
+    }
+
+    fn meta(&self, lease: &RxLease) -> Result<FrameMetaRef<'_>, UStatusCode> {
+        self.inner.meta(lease)
+    }
+
+    fn metadata_bytes(&self, lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+        self.inner.metadata_bytes(lease)
+    }
+
+    fn lease_evidence(&self, lease: &RxLease) -> Result<LeaseEvidence, UStatusCode> {
+        self.inner.lease_evidence(lease)
+    }
+
+    fn payload(&self, lease: &RxLease) -> Result<Option<&[u8]>, UStatusCode> {
+        self.inner.payload(lease)
+    }
+
+    fn copy_payload_into(
+        &self,
+        lease: &RxLease,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>, UStatusCode> {
+        let evidence = self.inner.lease_evidence(lease)?;
+        if evidence.access_class != LoanAccessClass::SourceAccess {
+            return Err(UStatusCode::FAILED_PRECONDITION);
+        }
+        if !self.triggered.replace(true) {
+            (self.on_source_access_copy)()?;
+        }
+        self.inner.copy_payload_into(lease, dst)
     }
 
     fn release(&mut self, lease: RxLease) -> Result<ReleaseOutcome, LeaseError<RxLease>> {

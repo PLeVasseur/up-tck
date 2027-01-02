@@ -4,4 +4,5 @@
 //! scenario workers and runners.
 
 pub mod e2e;
+pub mod native;
 pub mod protobuf;

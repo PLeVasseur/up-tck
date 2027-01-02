@@ -5,16 +5,17 @@
 //! verification for post-abort volatile whole-slot scrub readback.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use up_core::frame::{
-    AdmissionPath, FrameMetaRef, LoanAccessClass, RouteDirection, RouteHandle, RouteSetup,
-    RouteSpec, TransportOrigin,
+    AdmissionPath, FrameMetaRef, LeaseEvidence, LoanAccessClass, RouteDirection, RouteHandle,
+    RouteSetup, RouteSpec, TransportOrigin,
 };
-use up_core::{Rx, Tx, UStatusCode, UUri};
+use up_core::{Rx, Tx, UAttributesRef, UStatusCode, UUri};
 use up_transport_iceoryx2::{Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber, ShmServiceConfig};
 use up_wire_protobuf_core::{PROTOBUF_WIRE_FORMAT_ID, ProtobufAttributesCodec};
 
@@ -70,6 +71,14 @@ pub(crate) fn default_shm_config<'a>(service: &'a str, root: &'a str) -> ShmServ
         .with_max_subscribers(1)
 }
 
+pub(crate) fn aligned_shm_config<'a>(
+    service: &'a str,
+    root: &'a str,
+    payload_alignment: usize,
+) -> ShmServiceConfig<'a> {
+    default_shm_config(service, root).with_payload_alignment(payload_alignment)
+}
+
 pub(crate) fn single_slot_shm_config<'a>(service: &'a str, root: &'a str) -> ShmServiceConfig<'a> {
     default_shm_config(service, root)
         .with_max_loaned_samples(1)
@@ -95,19 +104,18 @@ pub(crate) fn open_m03_subscriber<const SLOTS: usize>(
         .map_err(|err| format!("{label} subscriber open failed: {err}"))
 }
 
-pub(crate) fn held_route_setup(direction: RouteDirection) -> Result<RouteSetup, String> {
+pub(crate) fn route_setup_with(
+    admission_path: AdmissionPath,
+    direction: RouteDirection,
+    align: u32,
+) -> Result<RouteSetup, String> {
     let max_payload =
         u32::try_from(SHM_MAX_PAYLOAD).map_err(|_| "SHM_MAX_PAYLOAD exceeds u32".to_owned())?;
     let max_meta =
         u32::try_from(SHM_MAX_META).map_err(|_| "SHM_MAX_META exceeds u32".to_owned())?;
-    RouteSetup::new(
-        AdmissionPath::DirectTrustedSealed,
-        direction,
-        1,
-        max_payload,
-    )
-    .map(|setup| setup.with_max_metadata_len(max_meta))
-    .map_err(|code| format!("RouteSetup::new failed: {code:?}"))
+    RouteSetup::new(admission_path, direction, align, max_payload)
+        .map(|setup| setup.with_max_metadata_len(max_meta))
+        .map_err(|code| format!("RouteSetup::new failed: {code:?}"))
 }
 
 pub(crate) fn prepare_publish_tx_route<T: Tx>(
@@ -115,7 +123,20 @@ pub(crate) fn prepare_publish_tx_route<T: Tx>(
     topic: &UUri,
     label: &str,
 ) -> Result<RouteHandle, String> {
-    let setup = held_route_setup(RouteDirection::SendOnly)?;
+    prepare_publish_tx_route_with_align(tx, topic, 1, label)
+}
+
+pub(crate) fn prepare_publish_tx_route_with_align<T: Tx>(
+    tx: &mut T,
+    topic: &UUri,
+    align: u32,
+    label: &str,
+) -> Result<RouteHandle, String> {
+    let setup = route_setup_with(
+        AdmissionPath::DirectTrustedSealed,
+        RouteDirection::SendOnly,
+        align,
+    )?;
     tx.prepare_tx(RouteSpec::new(topic, None, PROTOBUF_WIRE_FORMAT_ID), setup)
         .map_err(|code| format!("{label} Tx::prepare_tx failed: {code:?}"))
 }
@@ -125,7 +146,17 @@ pub(crate) fn prepare_publish_rx_route<R: Rx>(
     topic: &UUri,
     label: &str,
 ) -> Result<RouteHandle, String> {
-    let setup = held_route_setup(RouteDirection::ReceiveOnly)?;
+    prepare_publish_rx_route_with_path(rx, topic, AdmissionPath::DirectTrustedSealed, 1, label)
+}
+
+pub(crate) fn prepare_publish_rx_route_with_path<R: Rx>(
+    rx: &mut R,
+    topic: &UUri,
+    admission_path: AdmissionPath,
+    align: u32,
+    label: &str,
+) -> Result<RouteHandle, String> {
+    let setup = route_setup_with(admission_path, RouteDirection::ReceiveOnly, align)?;
     rx.prepare_rx(RouteSpec::new(topic, None, PROTOBUF_WIRE_FORMAT_ID), setup)
         .map_err(|code| format!("{label} Rx::prepare_rx failed: {code:?}"))
 }
@@ -350,6 +381,175 @@ pub(crate) fn receive_over_rx_hot<R: Rx>(
     res.map(|frame| (frame, hot_alloc))
 }
 
+/// Output of [`receive_over_rx_in_place_hot`]: caller's in-place inspection
+/// result `outcome`, raw metadata copy for diagnostics, and verified `Held`
+/// pointer identity captured directly from `Rx::payload` vs `Rx::lease_evidence`.
+pub(crate) struct InPlaceReceivedFrame<T> {
+    pub(crate) outcome: T,
+    pub(crate) metadata: [u8; SHM_MAX_META],
+    pub(crate) metadata_len: usize,
+    pub(crate) pointer_identity: PointerIdentityObservation,
+    pub(crate) payload_align: u32,
+    pub(crate) lease_generation: u64,
+}
+
+/// Drives a single zero-copy `Held` receive strictly through generic
+/// `up_core::Rx` methods inside an armed connected steady-state `GlobalAlloc`
+/// window, passing the borrowed SHM `payload_slice` directly to `inspect`
+/// WITHOUT copying the payload beforehand so `up_wire_native::preflight`
+/// verifies exact storage-address identity on the real `iceoryx2` loan.
+pub(crate) fn receive_over_rx_in_place_hot<R, T, F>(
+    rx: &mut R,
+    route: RouteHandle,
+    required_align: u32,
+    inspect: F,
+) -> Result<(InPlaceReceivedFrame<T>, AllocWindowCounts), RxHotError>
+where
+    R: Rx,
+    F: FnOnce(&UAttributesRef<'_>, LeaseEvidence, &[u8]) -> T,
+{
+    let (res, hot_alloc) =
+        measure_hot_alloc_window(|| -> Result<InPlaceReceivedFrame<T>, RxHotError> {
+            let _profile = rx.drain_profile(route).map_err(|code| {
+                RxHotError::new(
+                    TraitOp::DrainProfile,
+                    TraitRefusalOutcome::PrePollError,
+                    code,
+                    "Rx::drain_profile",
+                )
+            })?;
+            let mark = rx.drain_mark();
+            let lease = rx
+                .poll(route, mark)
+                .map_err(|code| {
+                    RxHotError::new(
+                        TraitOp::Poll,
+                        TraitRefusalOutcome::PollReturnedError,
+                        code,
+                        "Rx::poll",
+                    )
+                })?
+                .ok_or_else(|| {
+                    RxHotError::new(
+                        TraitOp::Poll,
+                        TraitRefusalOutcome::PollReturnedEmpty,
+                        UStatusCode::UNAVAILABLE,
+                        "Rx::poll returned None",
+                    )
+                })?;
+
+            let inspect_res = (|| -> Result<InPlaceReceivedFrame<T>, RxHotError> {
+                let frame_meta = rx.meta(&lease).map_err(|code| {
+                    RxHotError::new(
+                        TraitOp::Meta,
+                        TraitRefusalOutcome::PostPollError,
+                        code,
+                        "Rx::meta",
+                    )
+                })?;
+                let raw_meta = rx
+                    .metadata_bytes(&lease)
+                    .map_err(|code| {
+                        RxHotError::new(
+                            TraitOp::MetadataBytes,
+                            TraitRefusalOutcome::PostPollError,
+                            code,
+                            "Rx::metadata_bytes",
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        RxHotError::new(
+                            TraitOp::MetadataBytes,
+                            TraitRefusalOutcome::PostPollError,
+                            UStatusCode::DATA_LOSS,
+                            "Rx::metadata_bytes returned None",
+                        )
+                    })?;
+                let evidence = rx.lease_evidence(&lease).map_err(|code| {
+                    RxHotError::new(
+                        TraitOp::LeaseEvidence,
+                        TraitRefusalOutcome::PostPollError,
+                        code,
+                        "Rx::lease_evidence",
+                    )
+                })?;
+                if evidence.access_class != LoanAccessClass::Held
+                    || evidence.payload_align < required_align
+                {
+                    return Err(RxHotError::new(
+                        TraitOp::LeaseEvidence,
+                        TraitRefusalOutcome::PostPollError,
+                        UStatusCode::FAILED_PRECONDITION,
+                        "expected aligned Held access class",
+                    ));
+                }
+                let payload_slice = rx
+                    .payload(&lease)
+                    .map_err(|code| {
+                        RxHotError::new(
+                            TraitOp::Payload,
+                            TraitRefusalOutcome::PostPollError,
+                            code,
+                            "Rx::payload",
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        RxHotError::new(
+                            TraitOp::Payload,
+                            TraitRefusalOutcome::PostPollError,
+                            UStatusCode::DATA_LOSS,
+                            "Rx::payload returned None",
+                        )
+                    })?;
+
+                let mut metadata = [0_u8; SHM_MAX_META];
+                let Some(meta_dst) = metadata.get_mut(..raw_meta.len()) else {
+                    return Err(RxHotError::new(
+                        TraitOp::MetadataBytes,
+                        TraitRefusalOutcome::PostPollError,
+                        UStatusCode::OUT_OF_RANGE,
+                        "metadata exceeds SHM_MAX_META",
+                    ));
+                };
+                meta_dst.copy_from_slice(raw_meta);
+
+                let pointer_identity = PointerIdentityObservation {
+                    borrowed_ptr_addr: payload_slice.as_ptr().addr(),
+                    evidence_payload_base: evidence.payload_base,
+                    observed_len: payload_slice.len(),
+                    evidence_initialized_len: evidence.initialized_len,
+                };
+                let outcome = inspect(frame_meta.attributes(), evidence, payload_slice);
+
+                Ok(InPlaceReceivedFrame {
+                    outcome,
+                    metadata,
+                    metadata_len: raw_meta.len(),
+                    pointer_identity,
+                    payload_align: evidence.payload_align,
+                    lease_generation: evidence.generation,
+                })
+            })();
+
+            let release_res = rx.release(lease).map_err(|err| {
+                RxHotError::new(
+                    TraitOp::Release,
+                    TraitRefusalOutcome::PostPollError,
+                    UStatusCode::from(err),
+                    "Rx::release",
+                )
+            });
+
+            match (inspect_res, release_res) {
+                (Ok(frame), Ok(_outcome)) => Ok(frame),
+                (Err(err), _) => Err(err),
+                (Ok(_), Err(err)) => Err(err),
+            }
+        });
+
+    res.map(|frame| (frame, hot_alloc))
+}
+
 /// Drains any unexpected samples strictly via generic `up_core::Rx` methods.
 pub(crate) fn drain_unexpected_over_rx<R: Rx>(
     rx: &mut R,
@@ -520,6 +720,53 @@ where
 
 pub(crate) const fn abort_canary_payload_len() -> usize {
     ABORT_PAYLOAD_LEN
+}
+
+/// Locates an exact committed frame byte sequence inside one of this process's
+/// currently mapped `/dev/shm/*.data` segments (read-only scan via `/proc/self/maps`).
+pub(crate) fn locate_committed_frame_in_mapped_shm(
+    frame_bytes: &[u8],
+) -> Result<(PathBuf, usize), String> {
+    if frame_bytes.is_empty() {
+        return Err("cannot locate empty frame in /dev/shm".to_owned());
+    }
+    let mapped_files = find_mapped_shm_data_files()?;
+    for path in &mapped_files {
+        if let Ok(bytes) = fs::read(path)
+            && let Some(offset) = find_subslice(&bytes, frame_bytes)
+        {
+            return Ok((path.clone(), offset));
+        }
+    }
+    Err(format!(
+        "committed frame ({} bytes) not found in mapped /dev/shm/*.data segments ({mapped_files:?})",
+        frame_bytes.len()
+    ))
+}
+
+/// Mutates a single byte at `offset` in a mapped `/dev/shm/*.data` backing file
+/// using `mask` (`byte ^= mask`) without `unsafe` code, modifying the live
+/// shared-memory page visible to peer `iceoryx2` `SourceAccess` readers.
+pub(crate) fn flip_byte_in_shm_file(path: &Path, offset: usize, mask: u8) -> Result<(), String> {
+    let offset_u64 = u64::try_from(offset).map_err(|_| "shm offset exceeds u64".to_owned())?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|err| format!("open shm file '{}' rw failed: {err}", path.display()))?;
+    file.seek(SeekFrom::Start(offset_u64))
+        .map_err(|err| format!("seek shm file '{}' failed: {err}", path.display()))?;
+    let mut byte = [0_u8; 1];
+    file.read_exact(&mut byte)
+        .map_err(|err| format!("read shm byte '{}' failed: {err}", path.display()))?;
+    byte[0] ^= mask;
+    file.seek(SeekFrom::Start(offset_u64))
+        .map_err(|err| format!("re-seek shm file '{}' failed: {err}", path.display()))?;
+    file.write_all(&byte)
+        .map_err(|err| format!("write mutated shm byte '{}' failed: {err}", path.display()))?;
+    file.flush()
+        .map_err(|err| format!("flush mutated shm byte '{}' failed: {err}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]

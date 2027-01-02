@@ -416,6 +416,9 @@ fn compatibility_row_to_json(row: &MatrixRowResult) -> CompatibilityRowJson<'_> 
         ApiPassExpectation::MaxCopyOut { max_copy_out_calls } => (Some(max_copy_out_calls), None),
         ApiPassExpectation::ExactCopyOut {
             expected_copy_out_calls,
+        }
+        | ApiPassExpectation::SourceAccessToHeld {
+            expected_copy_out_calls,
         } => (None, Some(expected_copy_out_calls)),
         ApiPassExpectation::ZeroCopyHeld
         | ApiPassExpectation::SingleWriteBoundedSlot
@@ -508,6 +511,7 @@ mod tests {
         TraitRefusalOutcome, VerificationTool,
     };
     use crate::wires::e2e::PROTOBUF_E2E_PROFILE1_ENCODING;
+    use crate::wires::native::{NATIVE_PLAIN_ENCODING, NATIVE_VALUE_SIZE};
     use crate::wires::protobuf::PROTOBUF_ENCODING;
 
     struct SplitDemoAdapter;
@@ -519,10 +523,10 @@ mod tests {
                     subcases: vec![SubcaseObservation {
                         subcase_id: "iceoryx2_native_plain".to_owned(),
                         observed_sent: 1,
-                        expected_payload_bytes: b"m01-native".to_vec(),
+                        expected_payload_bytes: vec![0xA5_u8; NATIVE_VALUE_SIZE],
                         deliveries: vec![DeliveryObservation {
                             recipient_id: "sub-1".to_owned(),
-                            observed_payload_bytes: b"m01-native".to_vec(),
+                            observed_payload_bytes: vec![0xA5_u8; NATIVE_VALUE_SIZE],
                         }],
                         hop_instrumentation: vec![HopInstrumentation {
                             hop_id: "shm-direct".to_owned(),
@@ -544,12 +548,12 @@ mod tests {
                             held_pointer_identity: Some(PointerIdentityObservation {
                                 borrowed_ptr_addr: 0x1000,
                                 evidence_payload_base: 0x1000,
-                                observed_len: 10,
-                                evidence_initialized_len: 10,
+                                observed_len: NATIVE_VALUE_SIZE,
+                                evidence_initialized_len: u32::try_from(NATIVE_VALUE_SIZE).unwrap(),
                             }),
                         }],
-                        observed_egress_bytes: 10,
-                        observed_encoding_id: Some(PROTOBUF_ENCODING.0),
+                        observed_egress_bytes: NATIVE_VALUE_SIZE,
+                        observed_encoding_id: Some(NATIVE_PLAIN_ENCODING.0),
                         expected_data_id: None,
                         observed_data_id: None,
                         observed_refusal_cause: None,
@@ -566,7 +570,17 @@ mod tests {
                             observed_egress_bytes: 0,
                             observed_refusal_cause: Some(req.expected_refusal_cause),
                             abort_scrub: None,
-                            trait_path_refusal: None,
+                            trait_path_refusal: (req.fault == FaultInjectionKind::TraitPathRefusal)
+                                .then_some(TraitPathRefusalEvidence {
+                                    inherent_ready_probes: 1,
+                                    failed_op: TraitOp::Poll,
+                                    outcome: TraitRefusalOutcome::PollReturnedError,
+                                    poll_calls: 1,
+                                    poll_hits: 0,
+                                    expected_refusal_status_code: 14,
+                                    refused_status_code: 14,
+                                }),
+                            replay_window: None,
                             detail: "rejected".to_owned(),
                         })
                         .collect(),
@@ -670,6 +684,7 @@ mod tests {
                                     expected_refusal_status_code: 14,
                                     refused_status_code: 14,
                                 }),
+                            replay_window: None,
                             detail: "rejected".to_owned(),
                         })
                         .collect(),
@@ -690,7 +705,7 @@ mod tests {
         assert!(md.contains(STANDING_DISCLOSURES));
         assert!(md.contains("- **Compatibility:** **0/16 PASS** (0 FAIL, 16 NOT_RUN)"));
         assert!(md.contains(
-            "- **Capability Conformance:** **0/8 PASS** (0 FAIL, 5 NOT_RUN, 3 NOT_IMPLEMENTED)"
+            "- **Capability Conformance:** **0/10 PASS** (0 FAIL, 7 NOT_RUN, 3 NOT_IMPLEMENTED)"
         ));
         assert!(md.contains("- **Verification:** **0/16 COMPLETE** (0 PARTIAL, 16 NOT_RUN)"));
         assert!(md.contains("## Compatibility (M01..M16)"));
@@ -719,7 +734,7 @@ mod tests {
         assert_eq!(parsed["summary"]["verification"]["not_run"], 16);
 
         let caps = parsed["capability_conformance"].as_array().expect("caps");
-        assert_eq!(caps.len(), 8);
+        assert_eq!(caps.len(), 10);
         assert_eq!(caps[5]["status"], "NOT_IMPLEMENTED");
         assert_eq!(caps[6]["status"], "NOT_IMPLEMENTED");
         assert_eq!(caps[7]["status"], "NOT_IMPLEMENTED");
@@ -732,7 +747,7 @@ mod tests {
         assert!(!md.contains('!'));
         assert!(md.contains("- **Compatibility:** **2/16 PASS** (1 FAIL, 13 NOT_RUN)"));
         assert!(md.contains(
-            "- **Capability Conformance:** **3/8 PASS** (0 FAIL, 2 NOT_RUN, 3 NOT_IMPLEMENTED)"
+            "- **Capability Conformance:** **1/10 PASS** (3 FAIL, 3 NOT_RUN, 3 NOT_IMPLEMENTED)"
         ));
         assert!(md.contains("- **Verification:** **1/16 COMPLETE** (1 PARTIAL, 14 NOT_RUN)"));
         assert!(md.contains("max_hot_global_alloc_calls=0"));
@@ -745,7 +760,8 @@ mod tests {
             serde_json::from_str(&json_text).expect("rendered split JSON must parse");
         assert_eq!(doc["summary"]["compatibility"]["pass"], 2);
         assert_eq!(doc["summary"]["compatibility"]["fail"], 1);
-        assert_eq!(doc["summary"]["capability_conformance"]["pass"], 3);
+        assert_eq!(doc["summary"]["capability_conformance"]["pass"], 1);
+        assert_eq!(doc["summary"]["capability_conformance"]["fail"], 3);
         assert_eq!(
             doc["summary"]["capability_conformance"]["not_implemented"],
             3

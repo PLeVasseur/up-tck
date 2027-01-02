@@ -1,0 +1,41 @@
+{
+  "name": "streamer-iceoryx2-native-e2e",
+  "row_id": "M06",
+  "topology": "safety_streamer_three_process",
+  "wire": "native",
+  "ingress_transport": "iceoryx2",
+  "egress_transport": "iceoryx2",
+  "verify_outer_metadata_equality": true,
+  "route": {
+    "authority": "veh.tck",
+    "type_id": "0x10AB",
+    "instance_id": 1,
+    "major_version": 1,
+    "resource_id": "0x8001",
+    "ttl_ms": 5000,
+    "protected_encoding_id": "0xF001"
+  },
+  "subcases": [
+    {
+      "id": "safety_streamer_iceoryx2_native_e2e",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-streamer-native-e2e",
+      "hop_ids": [
+        "iceoryx2_ingress_source_access",
+        "iceoryx2_egress_held"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "kind": "mid_copy_source_mutation",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-streamer-midcopy"
+    },
+    {
+      "kind": "trait_path_refusal",
+      "protection": "e2e_profile1",
+      "status_prefix": "up-tck-streamer-refusal"
+    }
+  ]
+}

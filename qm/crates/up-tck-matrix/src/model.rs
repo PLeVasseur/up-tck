@@ -102,7 +102,8 @@ impl VerificationTool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiPassExpectation {
     /// Positive delivery row: `Held` zero-copy read borrow (`rx_copy_payload_into_calls == 0`,
-    /// `rx_payload_borrow_calls >= 1`, verified `Held` pointer identity, `0` hot-window allocs).
+    /// `rx_payload_borrow_calls == expected_deliveries`, verified `Held` pointer identity,
+    /// `0` hot-window allocs).
     ZeroCopyHeld,
     /// Positive delivery row: single serialized write into bounded `Tx` slot (`tx_slot_mut_calls == 1`),
     /// `Held` zero-copy read borrow (`rx_copy_payload_into_calls == 0`, `rx_payload_borrow_calls == 1`,
@@ -111,6 +112,11 @@ pub enum ApiPassExpectation {
     /// Positive delivery row: exact `SourceAccess` API-level copy-out count per hop
     /// (`rx_copy_payload_into_calls == expected_copy_out_calls`, `rx_payload_borrow_calls == 0`).
     ExactCopyOut { expected_copy_out_calls: u32 },
+    /// Positive delivery 2-hop safety streamer row: hop 0 (`SourceAccess` ingress)
+    /// executes exactly `expected_copy_out_calls` `Rx::copy_payload_into` with `0`
+    /// `Rx::payload` borrows, and hop 1 (`Held` egress) executes `0`
+    /// `Rx::copy_payload_into` with verified `Held` pointer identity (`0` hot allocs).
+    SourceAccessToHeld { expected_copy_out_calls: u32 },
     /// Positive delivery row: at most `max_copy_out_calls` API-level copy-out passes per hop
     /// (with verified pointer identity whenever `Rx::payload` is borrowed on a `Held` hop).
     MaxCopyOut { max_copy_out_calls: u32 },
@@ -128,6 +134,7 @@ impl ApiPassExpectation {
             Self::ZeroCopyHeld => "zero_copy_held_ptr_identity",
             Self::SingleWriteBoundedSlot => "single_write_bounded_slot_held",
             Self::ExactCopyOut { .. } => "exact_api_copy_out",
+            Self::SourceAccessToHeld { .. } => "source_access_copy_out_to_held",
             Self::MaxCopyOut { .. } => "max_api_copy_out",
             Self::ZeroEgressBytes => "zero_egress_bytes",
             Self::ZeroDelivery => "zero_delivery",
@@ -142,6 +149,7 @@ impl ApiPassExpectation {
             Self::ZeroCopyHeld
                 | Self::SingleWriteBoundedSlot
                 | Self::ExactCopyOut { .. }
+                | Self::SourceAccessToHeld { .. }
                 | Self::MaxCopyOut { .. }
         )
     }
@@ -466,6 +474,10 @@ pub enum SubcaseKind {
         protection: SubcaseProtection,
         /// Exact catalog-mandated wire encoding ID when fixed by the row wire contract.
         expected_encoding_id: Option<u16>,
+        /// Exact outer SHM wire frame length when fixed by a native layout (including
+        /// any interior padding excluded from covered-span payload bytes), or `None`
+        /// when wire length equals `expected_payload_bytes.len() + envelope_overhead_bytes()`.
+        expected_wire_extent: Option<usize>,
         /// Number of distinct independent subscribers expected per sent frame.
         expected_recipients: u32,
         /// Per-hop API-level pass and pointer-identity expectation enforced on this subcase.
@@ -535,8 +547,9 @@ pub struct DeliveryObservation {
 }
 
 /// Before/after replay-window snapshot proving an invalid frame did not advance
-/// or corrupt replay state (`M13`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// or corrupt replay state (`M02`, `M13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplayWindowSnapshot {
     /// High-water sequence number before the rejected input.
     pub before_high_water: u64,
@@ -699,6 +712,9 @@ pub struct FaultCheckEvidence {
     /// Required for `FaultInjectionKind::TraitPathRefusal`: proof that inherent
     /// port readiness worked while the SDK trait call refused.
     pub trait_path_refusal: Option<TraitPathRefusalEvidence>,
+    /// Required for `FaultInjectionKind::Replay`: before/after replay-window
+    /// snapshot proving the rejected duplicate did not mutate replay state.
+    pub replay_window: Option<ReplayWindowSnapshot>,
     /// Diagnostic detail captured during the break-test.
     pub detail: String,
 }

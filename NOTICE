@@ -17,6 +17,7 @@ SPDX-License-Identifier: Apache-2.0
 ## Third-party Content
 The `qm/` workspace (`up-tck-agent`, `up-tck-matrix`) is an Edition 2024
 Rust workspace (`rust-version = "1.89"`) with locked crate dependencies
-(`serde`, `serde_json`, `up-core`, `up-wire-protobuf-core`, `up-wire-e2e`,
-and `up-transport-iceoryx2`, plus their transitive closures audited under
-`deny.toml`; see `qm/Cargo.toml` and `qm/Cargo.lock`).
+(`serde`, `serde_json`, `up-core`, `up-rust`, `up-wire-protobuf-core`,
+`up-wire-protobuf`, `up-wire-e2e`, `up-wire-native`, `up-streamer-core`,
+`up-transport-iceoryx2`, and `up-transport-zenoh`, plus their transitive
+closures audited under `deny.toml`; see `qm/Cargo.toml` and `qm/Cargo.lock`).

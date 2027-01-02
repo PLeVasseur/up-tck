@@ -11,26 +11,36 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use up_core::frame::TransportOrigin;
+use up_core::frame::{AdmissionPath, TransportOrigin};
 use up_core::{EncodingId, FrameMeta, Rx, Tx, UStatusCode, UUID};
+use up_wire_e2e::ReplayWindow;
 use up_wire_protobuf_core::PROTOBUF_WIRE_FORMAT_ID;
 
 use crate::instrumentation::{
     CountingRx, CountingTx, PointerIdentityObservation, RefusingRx, RxApiCounters, TxApiCounters,
     measure_cold_alloc_window, verify_counting_allocator_installed,
 };
-use crate::model::{TraitOp, TraitRefusalOutcome};
-use crate::process_harness::{encode_hex, wait_for_ready_file, write_ready_file_atomic};
+use crate::model::{ReplayWindowSnapshot, TraitOp, TraitRefusalOutcome};
+use crate::process_harness::{encode_hex, wait_for_ready_or_cancel, write_ready_file_atomic};
 use crate::roles::emit_worker_report;
 use crate::transports::iceoryx2::{
-    AbortSlotRequest, abort_canary_payload_len, default_shm_config, drain_unexpected_over_rx,
-    open_m03_publisher, open_m03_subscriber, prepare_publish_rx_route, prepare_publish_tx_route,
-    publish_over_tx_hot, read_aborted_slot_over_tx, receive_over_rx_hot, single_slot_shm_config,
+    AbortSlotRequest, abort_canary_payload_len, aligned_shm_config, default_shm_config,
+    drain_unexpected_over_rx, flip_byte_in_shm_file, locate_committed_frame_in_mapped_shm,
+    open_m03_publisher, open_m03_subscriber, prepare_publish_rx_route,
+    prepare_publish_rx_route_with_path, prepare_publish_tx_route,
+    prepare_publish_tx_route_with_align, publish_over_tx_hot, read_aborted_slot_over_tx,
+    receive_over_rx_hot, receive_over_rx_in_place_hot, single_slot_shm_config,
 };
 use crate::wires::e2e::{
     ProtectedAdmissionError, ProtectedRouteConfig, SealStatusRequest,
-    admit_protected_publish_frame_at, e2e_stamp_for_nonce, seal_protected_status_frame,
-    topic_payload_flip_offset,
+    admit_protected_publish_frame_at, derive_publish_data_id, e2e_stamp_for_nonce,
+    seal_protected_status_frame, topic_payload_flip_offset,
+};
+use crate::wires::native::{
+    NATIVE_COVERED_FLIP_WIRE_OFFSET, NATIVE_TRUNCATED_PLAIN_LEN, NATIVE_VALUE_ALIGN,
+    NativeAdmissionError, admit_native_plain_in_place, admit_native_protected_in_place,
+    build_native_plain_wire, build_native_protected_wire, build_native_value_bytes,
+    seal_native_protected_frame,
 };
 use crate::wires::protobuf::{
     PlainAdmissionError, PlainRouteExpectation, TopicFields, admit_plain_publish_frame_at,
@@ -52,6 +62,29 @@ pub enum SenderMode {
     },
     /// Single-slot SHM codec-abort scrub verification over `up_core::Tx::abort`.
     Abort { abort_done_file: String },
+    /// Agreed-layout Native Plain (`M01`) frame exchange over aligned `iceoryx2` `Tx`.
+    NativePlain {
+        uuid_msb: u64,
+        uuid_lsb: u64,
+        truncate_extent: bool,
+    },
+    /// Agreed-layout Native + E2E Profile 1 multi-span (`M02`, `M06`) frame exchange
+    /// over aligned `iceoryx2` `Tx`, supporting padding mutation, covered-span bit-flip,
+    /// deterministic duplicate replay, and cross-process `/dev/shm` mid-copy mutation.
+    NativeE2e {
+        uuid_msb: u64,
+        uuid_lsb: u64,
+        mutate_padding_after_seal: bool,
+        flip_covered_span: bool,
+        #[serde(default)]
+        replay_ack_file: Option<String>,
+        #[serde(default)]
+        replay_sent2_file: Option<String>,
+        #[serde(default)]
+        mutate_mid_copy_trigger_file: Option<String>,
+        #[serde(default)]
+        mutate_mid_copy_done_file: Option<String>,
+    },
 }
 
 /// Typed invocation spec for `--internal-scenario-worker safety-sender`.
@@ -76,6 +109,9 @@ pub struct SafetySenderSpec {
     pub sent_file: String,
     /// Done file waited on before releasing the publisher.
     pub wait_done: String,
+    /// Optional cooperative cancellation sentinel file written on peer failure.
+    #[serde(default)]
+    pub cancel_file: Option<String>,
     /// Per-run 64-bit nonce.
     pub nonce: u64,
     /// Publish source topic fields.
@@ -152,6 +188,32 @@ pub enum ReceiverMode {
     /// `RefusingRx` after confirming inherent readiness (`update_connections`
     /// and `has_samples == true`), then invokes the generic `Rx` receive path.
     TraitRefusal { declared: TopicFields },
+    /// In-place zero-copy Native Plain (`M01`) reception over aligned `Held` `Rx`.
+    NativePlain {
+        uuid_msb: u64,
+        uuid_lsb: u64,
+        declared: TopicFields,
+        expect_extent_mismatch: bool,
+        expect_expired_ttl: bool,
+    },
+    /// `M01` `TraitPathRefusal` break-test over aligned `Held` `Rx` + `NativeWire`.
+    NativePlainTraitRefusal { declared: TopicFields },
+    /// In-place zero-copy Native + E2E Profile 1 multi-span (`M02`, `M06`) reception
+    /// over aligned `Held` `Rx` + `ProtectedLease` + `ReplayWindow`.
+    NativeE2e {
+        nonce: u64,
+        uuid_msb: u64,
+        uuid_lsb: u64,
+        declared: TopicFields,
+        declared_data_id: Option<u32>,
+        expect_bitflip: bool,
+        #[serde(default)]
+        replay_ack_file: Option<String>,
+        #[serde(default)]
+        replay_wait_sent2_file: Option<String>,
+    },
+    /// Aligned `Held` zero-delivery drain check (used by `M06` refusal paths).
+    NativeE2eDrainZero { declared: TopicFields },
 }
 
 /// Typed invocation spec for `--internal-scenario-worker safety-receiver`.
@@ -176,6 +238,9 @@ pub struct SafetyReceiverSpec {
     pub wait_sent: String,
     /// Done file published on completion or error.
     pub done_file: String,
+    /// Optional cooperative cancellation sentinel file written on peer failure.
+    #[serde(default)]
+    pub cancel_file: Option<String>,
     /// Worker timeout in milliseconds.
     pub timeout_ms: u64,
 }
@@ -224,6 +289,18 @@ pub struct SafetyReceiverReport {
     pub expected_refusal_status_code: i32,
     /// Raw non-OK `UStatusCode` returned by the refusing trait call (`trait_refusal` mode).
     pub refused_status_code: i32,
+    /// Observed loan alignment from `LeaseEvidence` on native routes (`M01`, `M02`, `M06`).
+    #[serde(default)]
+    pub payload_align: Option<u32>,
+    /// Observed loan storage generation from `LeaseEvidence` on native routes.
+    #[serde(default)]
+    pub lease_generation: Option<u64>,
+    /// Verified Profile 1 span count from `ProtectedLease` (`M02`, `M06`).
+    #[serde(default)]
+    pub verified_span_count: Option<usize>,
+    /// Before/after replay-window snapshot on `Replay` fault checks (`M02`).
+    #[serde(default)]
+    pub replay_window: Option<ReplayWindowSnapshot>,
 }
 
 struct DoneFileGuard<'a> {
@@ -263,15 +340,16 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
         return Err("safety-sender requires non-zero TransportOrigin".to_owned());
     }
     let timeout = Duration::from_millis(spec.timeout_ms);
-    let _ = wait_for_ready_file(Path::new(&spec.wait_ready), timeout)?;
+    let cancel = spec.cancel_file.as_deref().map(Path::new);
+    let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_ready), cancel, timeout)?;
     let pid = std::process::id();
     let topic = spec.source.to_uri()?;
     let encoding = EncodingId(spec.encoding_id);
 
-    match spec.mode {
+    match &spec.mode {
         SenderMode::Plain { uuid_msb, uuid_lsb } => {
             let attrs = build_publish_attributes(
-                UUID::from_words(uuid_msb, uuid_lsb),
+                UUID::from_words(*uuid_msb, *uuid_lsb),
                 &topic,
                 encoding,
                 spec.ttl_ms,
@@ -292,6 +370,8 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                 &meta,
                 &payload,
                 None,
+                1,
+                cancel,
                 timeout,
             )
         }
@@ -305,13 +385,13 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                     source_topic: &topic,
                     encoding,
                     ttl_ms: spec.ttl_ms,
-                    uuid: UUID::from_words(uuid_msb, uuid_lsb),
+                    uuid: UUID::from_words(*uuid_msb, *uuid_lsb),
                     nonce: spec.nonce,
                     status_prefix: &spec.status_prefix,
                 },
                 "safety-sender-e2e",
             )?;
-            if inject_bitflip {
+            if *inject_bitflip {
                 let target = sealed
                     .framed_payload
                     .get_mut(topic_payload_flip_offset())
@@ -319,7 +399,7 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                 *target ^= 0x01;
             }
             let attrs = build_publish_attributes(
-                UUID::from_words(uuid_msb, uuid_lsb),
+                UUID::from_words(*uuid_msb, *uuid_lsb),
                 &topic,
                 encoding,
                 spec.ttl_ms,
@@ -338,6 +418,8 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                 &sealed.meta_bytes,
                 &sealed.framed_payload,
                 Some(sealed.data_id.raw),
+                1,
+                cancel,
                 timeout,
             )
         }
@@ -353,7 +435,7 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                 measure_cold_alloc_window(|| tx.inner().update_connections());
             warm_res.map_err(|err| format!("safety-sender-abort update_connections: {err}"))?;
             write_ready_file_atomic(Path::new(&spec.sender_ready_file), &format!("pid={pid}\n"))?;
-            let _ = wait_for_ready_file(Path::new(&spec.wait_connected), timeout)?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_connected), cancel, timeout)?;
 
             let abort_attrs = build_publish_attributes(
                 fresh_uuid_v7(spec.nonce ^ 0xCAFE),
@@ -385,8 +467,8 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
             tx.retire_tx(route)
                 .map_err(|code| format!("safety-sender-abort Tx::retire_tx failed: {code:?}"))?;
 
-            write_ready_file_atomic(Path::new(&abort_done_file), &format!("pid={pid}\n"))?;
-            let _ = wait_for_ready_file(Path::new(&spec.wait_done), timeout)?;
+            write_ready_file_atomic(Path::new(abort_done_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_done), cancel, timeout)?;
             emit_worker_report(&SafetySenderReport {
                 pid,
                 origin: tx.inner().origin().0,
@@ -396,6 +478,161 @@ pub(crate) fn run_safety_sender(spec_json: &str) -> Result<(), String> {
                 counter_before: Some(scrub.sender_counter_before),
                 counter_after: Some(scrub.sender_counter_after),
                 readback_hex: Some(encode_hex(&scrub.slot_bytes_readback)),
+                ..Default::default()
+            })?;
+            drop(tx);
+            Ok(())
+        }
+        SenderMode::NativePlain {
+            uuid_msb,
+            uuid_lsb,
+            truncate_extent,
+        } => {
+            let attrs = build_publish_attributes(
+                UUID::from_words(*uuid_msb, *uuid_lsb),
+                &topic,
+                encoding,
+                spec.ttl_ms,
+            )?;
+            let meta = encode_attributes_wire(&attrs)?;
+            let full_value = build_native_value_bytes(spec.nonce);
+            let payload: &[u8] = if *truncate_extent {
+                &full_value[..NATIVE_TRUNCATED_PLAIN_LEN]
+            } else {
+                &full_value
+            };
+            let frame_meta = FrameMeta::<0, 0>::describe(
+                &attrs.as_attributes_ref(),
+                Some(payload),
+                PROTOBUF_WIRE_FORMAT_ID,
+            )
+            .map_err(|code| format!("FrameMeta::describe(native-plain) failed: {code:?}"))?;
+            publish_and_report_sender(
+                &spec,
+                pid,
+                &topic,
+                &frame_meta,
+                &meta,
+                payload,
+                None,
+                NATIVE_VALUE_ALIGN,
+                cancel,
+                timeout,
+            )
+        }
+        SenderMode::NativeE2e {
+            uuid_msb,
+            uuid_lsb,
+            mutate_padding_after_seal,
+            flip_covered_span,
+            replay_ack_file,
+            replay_sent2_file,
+            mutate_mid_copy_trigger_file,
+            mutate_mid_copy_done_file,
+        } => {
+            let data_id = derive_publish_data_id(&topic, topic.resource_id())?;
+            let declared = [data_id];
+            let wire = build_native_protected_wire(&declared)?;
+            let stamp = e2e_stamp_for_nonce(spec.nonce)?;
+            let payload = seal_native_protected_frame(
+                &wire,
+                data_id,
+                stamp,
+                spec.nonce,
+                *mutate_padding_after_seal,
+                *flip_covered_span,
+            )?;
+            let attrs = build_publish_attributes(
+                UUID::from_words(*uuid_msb, *uuid_lsb),
+                &topic,
+                encoding,
+                spec.ttl_ms,
+            )?;
+            let meta = encode_attributes_wire(&attrs)?;
+            let frame_meta = FrameMeta::<0, 0>::describe(
+                &attrs.as_attributes_ref(),
+                Some(&payload),
+                PROTOBUF_WIRE_FORMAT_ID,
+            )
+            .map_err(|code| format!("FrameMeta::describe(native-e2e) failed: {code:?}"))?;
+
+            let align_u32 = u32::try_from(NATIVE_VALUE_ALIGN)
+                .map_err(|_| "NATIVE_VALUE_ALIGN exceeds u32".to_owned())?;
+            let cfg = aligned_shm_config(&spec.service, &spec.root, NATIVE_VALUE_ALIGN);
+            let mut tx = CountingTx::new(open_m03_publisher::<4>(
+                &cfg,
+                TransportOrigin(spec.origin),
+                "safety-sender-native-e2e",
+            )?);
+            let route = prepare_publish_tx_route_with_align(
+                &mut tx,
+                &topic,
+                align_u32,
+                "safety-sender-native-e2e",
+            )?;
+            let (warm_res, cold_alloc) =
+                measure_cold_alloc_window(|| tx.inner().update_connections());
+            warm_res
+                .map_err(|err| format!("safety-sender-native-e2e update_connections: {err}"))?;
+            write_ready_file_atomic(Path::new(&spec.sender_ready_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_connected), cancel, timeout)?;
+
+            let frame_meta_ref = frame_meta.as_frame_ref();
+            let hot_alloc = publish_over_tx_hot(
+                &mut tx,
+                route,
+                &frame_meta_ref,
+                Some(&meta),
+                &payload,
+                "safety-sender-native-e2e",
+            )?;
+            let mut committed = 1_u32;
+
+            if let (Some(trigger_file), Some(done_file)) =
+                (mutate_mid_copy_trigger_file, mutate_mid_copy_done_file)
+            {
+                let (shm_path, frame_offset) = locate_committed_frame_in_mapped_shm(&payload)?;
+                write_ready_file_atomic(Path::new(&spec.sent_file), &format!("pid={pid}\n"))?;
+                let _ = wait_for_ready_or_cancel(Path::new(trigger_file), cancel, timeout)?;
+                let flip_pos = frame_offset
+                    .checked_add(NATIVE_COVERED_FLIP_WIRE_OFFSET)
+                    .ok_or("mid-copy flip offset overflow")?;
+                flip_byte_in_shm_file(&shm_path, flip_pos, 0x01)?;
+                write_ready_file_atomic(Path::new(done_file), &format!("pid={pid}\n"))?;
+            } else if let (Some(ack_file), Some(sent2_file)) = (replay_ack_file, replay_sent2_file)
+            {
+                write_ready_file_atomic(Path::new(&spec.sent_file), &format!("pid={pid}\n"))?;
+                let _ = wait_for_ready_or_cancel(Path::new(ack_file), cancel, timeout)?;
+                let _ = publish_over_tx_hot(
+                    &mut tx,
+                    route,
+                    &frame_meta_ref,
+                    Some(&meta),
+                    &payload,
+                    "safety-sender-native-e2e-replay",
+                )?;
+                committed = committed.saturating_add(1);
+                write_ready_file_atomic(Path::new(sent2_file), &format!("pid={pid}\n"))?;
+            } else {
+                write_ready_file_atomic(Path::new(&spec.sent_file), &format!("pid={pid}\n"))?;
+            }
+
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_done), cancel, timeout)?;
+            tx.retire_tx(route).map_err(|code| {
+                format!("safety-sender-native-e2e Tx::retire_tx failed: {code:?}")
+            })?;
+
+            emit_worker_report(&SafetySenderReport {
+                pid,
+                origin: tx.inner().origin().0,
+                committed,
+                encoding: spec.encoding_id,
+                data_id: Some(data_id.raw),
+                meta_hex: encode_hex(&meta),
+                egress_hex: encode_hex(&payload),
+                tx_counters: tx.counters(),
+                hot_alloc_calls: hot_alloc.alloc_calls,
+                cold_alloc_calls: cold_alloc.alloc_calls,
                 ..Default::default()
             })?;
             drop(tx);
@@ -413,20 +650,28 @@ fn publish_and_report_sender(
     meta: &[u8],
     payload: &[u8],
     data_id: Option<u32>,
+    payload_alignment: usize,
+    cancel: Option<&Path>,
     timeout: Duration,
 ) -> Result<(), String> {
-    let cfg = default_shm_config(&spec.service, &spec.root);
+    let align_u32 =
+        u32::try_from(payload_alignment).map_err(|_| "payload_alignment exceeds u32".to_owned())?;
+    let cfg = if payload_alignment > 1 {
+        aligned_shm_config(&spec.service, &spec.root, payload_alignment)
+    } else {
+        default_shm_config(&spec.service, &spec.root)
+    };
     let mut tx = CountingTx::new(open_m03_publisher::<4>(
         &cfg,
         TransportOrigin(spec.origin),
         "safety-sender",
     )?);
-    let route = prepare_publish_tx_route(&mut tx, topic, "safety-sender")?;
+    let route = prepare_publish_tx_route_with_align(&mut tx, topic, align_u32, "safety-sender")?;
     let (warm_res, cold_alloc) = measure_cold_alloc_window(|| tx.inner().update_connections());
     warm_res.map_err(|err| format!("safety-sender update_connections: {err}"))?;
 
     write_ready_file_atomic(Path::new(&spec.sender_ready_file), &format!("pid={pid}\n"))?;
-    let _ = wait_for_ready_file(Path::new(&spec.wait_connected), timeout)?;
+    let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_connected), cancel, timeout)?;
 
     let frame_meta_ref = frame_meta.as_frame_ref();
     let hot_alloc = publish_over_tx_hot(
@@ -439,7 +684,7 @@ fn publish_and_report_sender(
     )?;
     write_ready_file_atomic(Path::new(&spec.sent_file), &format!("pid={pid}\n"))?;
 
-    let _ = wait_for_ready_file(Path::new(&spec.wait_done), timeout)?;
+    let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_done), cancel, timeout)?;
     tx.retire_tx(route)
         .map_err(|code| format!("safety-sender Tx::retire_tx failed: {code:?}"))?;
 
@@ -468,6 +713,7 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
         return Err("safety-receiver requires non-zero TransportOrigin".to_owned());
     }
     let timeout = Duration::from_millis(spec.timeout_ms);
+    let cancel = spec.cancel_file.as_deref().map(Path::new);
     let pid = std::process::id();
     let done_guard = DoneFileGuard::new(Path::new(&spec.done_file), pid);
 
@@ -489,12 +735,12 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 prepare_publish_rx_route(&mut rx, &expected_topic, "safety-receiver-plain")?;
             write_ready_file_atomic(Path::new(&spec.ready_file), &format!("pid={pid}\n"))?;
 
-            let _ = wait_for_ready_file(Path::new(&spec.wait_sender_ready), timeout)?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sender_ready), cancel, timeout)?;
             let (warm_res, cold_alloc) =
                 measure_cold_alloc_window(|| rx.inner().update_connections());
             warm_res.map_err(|err| format!("safety-receiver-plain update_connections: {err}"))?;
             write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
-            let _ = wait_for_ready_file(Path::new(&spec.wait_sent), timeout)?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), cancel, timeout)?;
 
             let (frame, hot_alloc) = receive_over_rx_hot(&mut rx, route).map_err(|err| {
                 format!(
@@ -594,12 +840,12 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
             )?;
             write_ready_file_atomic(Path::new(&spec.ready_file), &format!("pid={pid}\n"))?;
 
-            let _ = wait_for_ready_file(Path::new(&spec.wait_sender_ready), timeout)?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sender_ready), cancel, timeout)?;
             let (warm_res, cold_alloc) =
                 measure_cold_alloc_window(|| rx.inner().update_connections());
             warm_res.map_err(|err| format!("safety-receiver-e2e update_connections: {err}"))?;
             write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
-            let _ = wait_for_ready_file(Path::new(&spec.wait_sent), timeout)?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), cancel, timeout)?;
 
             let (frame, hot_alloc) = receive_over_rx_hot(&mut rx, route).map_err(|err| {
                 format!(
@@ -707,13 +953,13 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 prepare_publish_rx_route(&mut rx, &expected_topic, "safety-receiver-abort")?;
             write_ready_file_atomic(Path::new(&spec.ready_file), &format!("pid={pid}\n"))?;
 
-            let _ = wait_for_ready_file(Path::new(&spec.wait_sender_ready), timeout)?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sender_ready), cancel, timeout)?;
             let (warm_res, cold_alloc) =
                 measure_cold_alloc_window(|| rx.inner().update_connections());
             warm_res.map_err(|err| format!("safety-receiver-abort update_connections: {err}"))?;
             write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
 
-            let _ = wait_for_ready_file(Path::new(&abort_done_file), timeout)?;
+            let _ = wait_for_ready_or_cancel(Path::new(&abort_done_file), cancel, timeout)?;
             let (unexpected_deliveries, unexpected_egress_bytes) =
                 drain_unexpected_over_rx(&mut rx, route, "safety-receiver-abort")?;
             rx.retire_rx(route)
@@ -746,12 +992,12 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
             )?;
             write_ready_file_atomic(Path::new(&spec.ready_file), &format!("pid={pid}\n"))?;
 
-            let _ = wait_for_ready_file(Path::new(&spec.wait_sender_ready), timeout)?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sender_ready), cancel, timeout)?;
             let (warm_res, cold_alloc) =
                 measure_cold_alloc_window(|| refusing_rx.inner().inner().update_connections());
             warm_res.map_err(|err| format!("trait-refusal update_connections: {err}"))?;
             write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
-            let _ = wait_for_ready_file(Path::new(&spec.wait_sent), timeout)?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), cancel, timeout)?;
 
             // Verify the shipping port's inherent readiness methods still work
             // and observe the live transmitted SHM frame waiting in the buffer.
@@ -823,6 +1069,503 @@ pub(crate) fn run_safety_receiver(spec_json: &str) -> Result<(), String> {
                 refused_outcome,
                 expected_refusal_status_code: expected_refusal.raw_code(),
                 refused_status_code,
+                ..Default::default()
+            })?;
+            done_guard.finish()
+        }
+        ReceiverMode::NativePlain {
+            uuid_msb,
+            uuid_lsb,
+            declared,
+            expect_extent_mismatch,
+            expect_expired_ttl,
+        } => {
+            let expected_topic = declared.to_uri()?;
+            let expected_uuid = UUID::from_words(uuid_msb, uuid_lsb);
+            let wire = build_native_plain_wire()?;
+            let align_u32 = u32::try_from(NATIVE_VALUE_ALIGN)
+                .map_err(|_| "NATIVE_VALUE_ALIGN exceeds u32".to_owned())?;
+            let mut rx = CountingRx::new(open_m03_subscriber::<4>(
+                &aligned_shm_config(&spec.service, &spec.root, NATIVE_VALUE_ALIGN),
+                TransportOrigin(spec.origin),
+                "safety-receiver-native-plain",
+            )?);
+            let route = prepare_publish_rx_route_with_path(
+                &mut rx,
+                &expected_topic,
+                AdmissionPath::DirectTrustedSealed,
+                align_u32,
+                "safety-receiver-native-plain",
+            )?;
+            write_ready_file_atomic(Path::new(&spec.ready_file), &format!("pid={pid}\n"))?;
+
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sender_ready), cancel, timeout)?;
+            let (warm_res, cold_alloc) =
+                measure_cold_alloc_window(|| rx.inner().update_connections());
+            warm_res
+                .map_err(|err| format!("safety-receiver-native-plain update_connections: {err}"))?;
+            write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), cancel, timeout)?;
+
+            let now = current_epoch_ms()?;
+            let (frame, hot_alloc) =
+                receive_over_rx_in_place_hot(&mut rx, route, align_u32, |attrs, ev, payload| {
+                    admit_native_plain_in_place(
+                        &wire,
+                        expected_uuid,
+                        &expected_topic,
+                        attrs,
+                        ev,
+                        payload,
+                        now,
+                    )
+                })
+                .map_err(|err| {
+                    format!(
+                        "safety-receiver-native-plain {} failed: {:?}",
+                        err.detail, err.status
+                    )
+                })?;
+            rx.retire_rx(route).map_err(|code| {
+                format!("safety-receiver-native-plain Rx::retire_rx failed: {code:?}")
+            })?;
+
+            let meta_hex = encode_hex(&frame.metadata[..frame.metadata_len]);
+            match frame.outcome {
+                Ok(admitted) => {
+                    let value_hex = encode_hex(&admitted.observed_value);
+                    emit_worker_report(&SafetyReceiverReport {
+                        pid,
+                        origin: rx.inner().origin().0,
+                        delivered: 1,
+                        refusal: "none".to_owned(),
+                        encoding: Some(crate::wires::native::NATIVE_PLAIN_ENCODING.0),
+                        meta_hex,
+                        ingress_hex: value_hex.clone(),
+                        inner_hex: value_hex,
+                        rx_counters: rx.counters(),
+                        hot_alloc_calls: hot_alloc.alloc_calls,
+                        cold_alloc_calls: cold_alloc.alloc_calls,
+                        held_pointer_identity: Some(frame.pointer_identity),
+                        payload_align: Some(admitted.payload_align),
+                        lease_generation: Some(admitted.lease_generation),
+                        ..Default::default()
+                    })?;
+                    done_guard.finish()
+                }
+                Err(err @ NativeAdmissionError::ExtentOrAbiMismatch(_))
+                    if expect_extent_mismatch =>
+                {
+                    emit_worker_report(&SafetyReceiverReport {
+                        pid,
+                        origin: rx.inner().origin().0,
+                        delivered: 0,
+                        refusal: err.tag().to_owned(),
+                        meta_hex,
+                        rx_counters: rx.counters(),
+                        hot_alloc_calls: hot_alloc.alloc_calls,
+                        cold_alloc_calls: cold_alloc.alloc_calls,
+                        held_pointer_identity: Some(frame.pointer_identity),
+                        payload_align: Some(frame.payload_align),
+                        lease_generation: Some(frame.lease_generation),
+                        ..Default::default()
+                    })?;
+                    done_guard.finish()
+                }
+                Err(err @ NativeAdmissionError::ExpiredTtl) if expect_expired_ttl => {
+                    emit_worker_report(&SafetyReceiverReport {
+                        pid,
+                        origin: rx.inner().origin().0,
+                        delivered: 0,
+                        refusal: err.tag().to_owned(),
+                        meta_hex,
+                        rx_counters: rx.counters(),
+                        hot_alloc_calls: hot_alloc.alloc_calls,
+                        cold_alloc_calls: cold_alloc.alloc_calls,
+                        held_pointer_identity: Some(frame.pointer_identity),
+                        payload_align: Some(frame.payload_align),
+                        lease_generation: Some(frame.lease_generation),
+                        ..Default::default()
+                    })?;
+                    done_guard.finish()
+                }
+                Err(err @ NativeAdmissionError::ExpiredTtl) => {
+                    emit_worker_report(&SafetyReceiverReport {
+                        pid,
+                        origin: rx.inner().origin().0,
+                        delivered: 0,
+                        refusal: err.tag().to_owned(),
+                        meta_hex,
+                        rx_counters: rx.counters(),
+                        hot_alloc_calls: hot_alloc.alloc_calls,
+                        cold_alloc_calls: cold_alloc.alloc_calls,
+                        held_pointer_identity: Some(frame.pointer_identity),
+                        payload_align: Some(frame.payload_align),
+                        lease_generation: Some(frame.lease_generation),
+                        ..Default::default()
+                    })?;
+                    done_guard.finish()
+                }
+                Err(err) => Err(format!("safety-receiver-native-plain refused: {err}")),
+            }
+        }
+        ReceiverMode::NativePlainTraitRefusal { declared } => {
+            let expected_topic = declared.to_uri()?;
+            let align_u32 = u32::try_from(NATIVE_VALUE_ALIGN)
+                .map_err(|_| "NATIVE_VALUE_ALIGN exceeds u32".to_owned())?;
+            let subscriber = open_m03_subscriber::<4>(
+                &aligned_shm_config(&spec.service, &spec.root, NATIVE_VALUE_ALIGN),
+                TransportOrigin(spec.origin),
+                "safety-receiver-native-refusal",
+            )?;
+            let injected_status = UStatusCode::UNAVAILABLE;
+            let mut refusing_rx = CountingRx::new(RefusingRx::new(subscriber, injected_status));
+            let route = prepare_publish_rx_route_with_path(
+                &mut refusing_rx,
+                &expected_topic,
+                AdmissionPath::DirectTrustedSealed,
+                align_u32,
+                "safety-receiver-native-refusal",
+            )?;
+            write_ready_file_atomic(Path::new(&spec.ready_file), &format!("pid={pid}\n"))?;
+
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sender_ready), cancel, timeout)?;
+            let (warm_res, cold_alloc) =
+                measure_cold_alloc_window(|| refusing_rx.inner().inner().update_connections());
+            warm_res.map_err(|err| format!("native-refusal update_connections: {err}"))?;
+            write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), cancel, timeout)?;
+
+            let deadline = Instant::now() + timeout;
+            let mut inherent_ready_probes = 0_u32;
+            while Instant::now() < deadline {
+                if cancel.is_some_and(Path::exists) {
+                    return Err("native-refusal cancelled waiting for sample".to_owned());
+                }
+                let _ = refusing_rx.inner().inner().update_connections();
+                if refusing_rx
+                    .inner()
+                    .inner()
+                    .has_samples()
+                    .map_err(|err| format!("native-refusal has_samples failed: {err}"))?
+                {
+                    inherent_ready_probes = inherent_ready_probes.saturating_add(1);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            if inherent_ready_probes == 0 {
+                return Err(
+                    "native-refusal expected inherent has_samples() == true before invoking Rx"
+                        .to_owned(),
+                );
+            }
+
+            let expected_refusal = refusing_rx.inner().refusal();
+            let (delivered, refusal, refused_op, refused_outcome, refused_status_code) =
+                match receive_over_rx_in_place_hot(&mut refusing_rx, route, align_u32, |_, _, _| ())
+                {
+                    Ok(_) => (
+                        1_u32,
+                        "none".to_owned(),
+                        None,
+                        Some(TraitRefusalOutcome::UnexpectedDelivery),
+                        0_i32,
+                    ),
+                    Err(err) => {
+                        let tag = if err.op == TraitOp::Poll
+                            && err.outcome == TraitRefusalOutcome::PollReturnedError
+                            && err.status == expected_refusal
+                        {
+                            "trait_path_refused"
+                        } else {
+                            "trait_path_wrong_failure"
+                        };
+                        (
+                            0_u32,
+                            tag.to_owned(),
+                            Some(err.op),
+                            Some(err.outcome),
+                            err.status.raw_code(),
+                        )
+                    }
+                };
+            let _ = refusing_rx.retire_rx(route);
+
+            emit_worker_report(&SafetyReceiverReport {
+                pid,
+                origin: refusing_rx.inner().inner().origin().0,
+                delivered,
+                refusal,
+                rx_counters: refusing_rx.counters(),
+                cold_alloc_calls: cold_alloc.alloc_calls,
+                inherent_ready_probes,
+                refused_op,
+                refused_outcome,
+                expected_refusal_status_code: expected_refusal.raw_code(),
+                refused_status_code,
+                ..Default::default()
+            })?;
+            done_guard.finish()
+        }
+        ReceiverMode::NativeE2e {
+            nonce,
+            uuid_msb,
+            uuid_lsb,
+            declared,
+            declared_data_id,
+            expect_bitflip,
+            replay_ack_file,
+            replay_wait_sent2_file,
+        } => {
+            let expected_topic = declared.to_uri()?;
+            let expected_uuid = UUID::from_words(uuid_msb, uuid_lsb);
+            let route_cfg = ProtectedRouteConfig::for_publish_topic(
+                expected_topic.clone(),
+                crate::wires::native::NATIVE_E2E_PROFILE1_ENCODING,
+            )?;
+            if let Some(expected_id) = declared_data_id
+                && route_cfg.declared_data_id.raw != expected_id
+            {
+                return Err(format!(
+                    "configured declared_data_id 0x{expected_id:08x} disagrees with derived 0x{:08x}",
+                    route_cfg.declared_data_id.raw
+                ));
+            }
+            let declared_senders = [route_cfg.declared_data_id];
+            let wire = build_native_protected_wire(&declared_senders)?;
+            let expected_stamp = e2e_stamp_for_nonce(nonce)?;
+            let align_u32 = u32::try_from(NATIVE_VALUE_ALIGN)
+                .map_err(|_| "NATIVE_VALUE_ALIGN exceeds u32".to_owned())?;
+            let mut rx = CountingRx::new(open_m03_subscriber::<4>(
+                &aligned_shm_config(&spec.service, &spec.root, NATIVE_VALUE_ALIGN),
+                TransportOrigin(spec.origin),
+                "safety-receiver-native-e2e",
+            )?);
+            let route = prepare_publish_rx_route_with_path(
+                &mut rx,
+                &expected_topic,
+                AdmissionPath::DirectTrustedSealed,
+                align_u32,
+                "safety-receiver-native-e2e",
+            )?;
+            write_ready_file_atomic(Path::new(&spec.ready_file), &format!("pid={pid}\n"))?;
+
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sender_ready), cancel, timeout)?;
+            let (warm_res, cold_alloc) =
+                measure_cold_alloc_window(|| rx.inner().update_connections());
+            warm_res
+                .map_err(|err| format!("safety-receiver-native-e2e update_connections: {err}"))?;
+            write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), cancel, timeout)?;
+
+            let now1 = current_epoch_ms()?;
+            let (frame1, hot_alloc) =
+                receive_over_rx_in_place_hot(&mut rx, route, align_u32, |attrs, ev, payload| {
+                    admit_native_protected_in_place(
+                        &wire,
+                        &route_cfg,
+                        expected_uuid,
+                        expected_stamp,
+                        None,
+                        attrs,
+                        ev,
+                        payload,
+                        now1,
+                    )
+                })
+                .map_err(|err| {
+                    format!(
+                        "safety-receiver-native-e2e {} failed: {:?}",
+                        err.detail, err.status
+                    )
+                })?;
+
+            let meta_hex = encode_hex(&frame1.metadata[..frame1.metadata_len]);
+            if let (Some(ack_file), Some(wait_sent2_file)) =
+                (replay_ack_file, replay_wait_sent2_file)
+            {
+                let seed = frame1.outcome.map_err(|err| {
+                    format!("replay seed frame unexpectedly failed admission: {err}")
+                })?;
+                let mut window = ReplayWindow::start(seed.stamp.counter);
+                let before_high_water = window.high().get();
+                let before_bitmap = window.seen_mask();
+                write_ready_file_atomic(Path::new(&ack_file), &format!("pid={pid}\n"))?;
+                let _ = wait_for_ready_or_cancel(Path::new(&wait_sent2_file), cancel, timeout)?;
+
+                let now2 = current_epoch_ms()?;
+                let (frame2, _hot2) = receive_over_rx_in_place_hot(
+                    &mut rx,
+                    route,
+                    align_u32,
+                    |attrs, ev, payload| {
+                        admit_native_protected_in_place(
+                            &wire,
+                            &route_cfg,
+                            expected_uuid,
+                            expected_stamp,
+                            Some(&mut window),
+                            attrs,
+                            ev,
+                            payload,
+                            now2,
+                        )
+                    },
+                )
+                .map_err(|err| {
+                    format!(
+                        "safety-receiver-native-e2e replay frame2 {} failed: {:?}",
+                        err.detail, err.status
+                    )
+                })?;
+                rx.retire_rx(route).map_err(|code| {
+                    format!("safety-receiver-native-e2e replay Rx::retire_rx failed: {code:?}")
+                })?;
+                let after_high_water = window.high().get();
+                let after_bitmap = window.seen_mask();
+                let (delivered, refusal) = match frame2.outcome {
+                    Err(NativeAdmissionError::ReplayViolation) => {
+                        (0_u32, "replay_violation".to_owned())
+                    }
+                    Err(other) => (0_u32, other.tag().to_owned()),
+                    Ok(_) => (1_u32, "none".to_owned()),
+                };
+                emit_worker_report(&SafetyReceiverReport {
+                    pid,
+                    origin: rx.inner().origin().0,
+                    delivered,
+                    refusal,
+                    meta_hex,
+                    rx_counters: rx.counters(),
+                    hot_alloc_calls: hot_alloc.alloc_calls,
+                    cold_alloc_calls: cold_alloc.alloc_calls,
+                    held_pointer_identity: Some(frame2.pointer_identity),
+                    payload_align: Some(frame2.payload_align),
+                    lease_generation: Some(frame2.lease_generation),
+                    replay_window: Some(ReplayWindowSnapshot {
+                        before_high_water,
+                        after_high_water,
+                        before_bitmap,
+                        after_bitmap,
+                    }),
+                    ..Default::default()
+                })?;
+                return done_guard.finish();
+            }
+
+            rx.retire_rx(route).map_err(|code| {
+                format!("safety-receiver-native-e2e Rx::retire_rx failed: {code:?}")
+            })?;
+
+            if expect_bitflip {
+                let (delivered, refusal) = match frame1.outcome {
+                    Err(NativeAdmissionError::InvalidE2eIntegrity(_)) => {
+                        (0_u32, "invalid_e2e_integrity".to_owned())
+                    }
+                    Err(other) => (0_u32, other.tag().to_owned()),
+                    Ok(_) => (1_u32, "none".to_owned()),
+                };
+                emit_worker_report(&SafetyReceiverReport {
+                    pid,
+                    origin: rx.inner().origin().0,
+                    delivered,
+                    refusal,
+                    meta_hex,
+                    rx_counters: rx.counters(),
+                    hot_alloc_calls: hot_alloc.alloc_calls,
+                    cold_alloc_calls: cold_alloc.alloc_calls,
+                    held_pointer_identity: Some(frame1.pointer_identity),
+                    payload_align: Some(frame1.payload_align),
+                    lease_generation: Some(frame1.lease_generation),
+                    ..Default::default()
+                })?;
+                return done_guard.finish();
+            }
+
+            match frame1.outcome {
+                Ok(admitted) => {
+                    let _window = ReplayWindow::start(admitted.stamp.counter);
+                    let covered_hex = encode_hex(&admitted.observed_covered);
+                    emit_worker_report(&SafetyReceiverReport {
+                        pid,
+                        origin: rx.inner().origin().0,
+                        delivered: 1,
+                        refusal: "none".to_owned(),
+                        encoding: Some(admitted.encoding.0),
+                        data_id: Some(admitted.data_id.raw),
+                        meta_hex,
+                        ingress_hex: covered_hex.clone(),
+                        inner_hex: covered_hex,
+                        rx_counters: rx.counters(),
+                        hot_alloc_calls: hot_alloc.alloc_calls,
+                        cold_alloc_calls: cold_alloc.alloc_calls,
+                        held_pointer_identity: Some(frame1.pointer_identity),
+                        payload_align: Some(admitted.payload_align),
+                        lease_generation: Some(admitted.lease_generation),
+                        verified_span_count: Some(admitted.span_count),
+                        ..Default::default()
+                    })?;
+                    done_guard.finish()
+                }
+                Err(NativeAdmissionError::ExpiredTtl) => {
+                    emit_worker_report(&SafetyReceiverReport {
+                        pid,
+                        origin: rx.inner().origin().0,
+                        delivered: 0,
+                        refusal: "expired_ttl".to_owned(),
+                        meta_hex,
+                        rx_counters: rx.counters(),
+                        hot_alloc_calls: hot_alloc.alloc_calls,
+                        cold_alloc_calls: cold_alloc.alloc_calls,
+                        held_pointer_identity: Some(frame1.pointer_identity),
+                        payload_align: Some(frame1.payload_align),
+                        lease_generation: Some(frame1.lease_generation),
+                        ..Default::default()
+                    })?;
+                    done_guard.finish()
+                }
+                Err(err) => Err(format!("safety-receiver-native-e2e refused: {err}")),
+            }
+        }
+        ReceiverMode::NativeE2eDrainZero { declared } => {
+            let expected_topic = declared.to_uri()?;
+            let align_u32 = u32::try_from(NATIVE_VALUE_ALIGN)
+                .map_err(|_| "NATIVE_VALUE_ALIGN exceeds u32".to_owned())?;
+            let mut rx = CountingRx::new(open_m03_subscriber::<4>(
+                &aligned_shm_config(&spec.service, &spec.root, NATIVE_VALUE_ALIGN),
+                TransportOrigin(spec.origin),
+                "safety-receiver-native-drain-zero",
+            )?);
+            let route = prepare_publish_rx_route_with_path(
+                &mut rx,
+                &expected_topic,
+                AdmissionPath::DirectTrustedSealed,
+                align_u32,
+                "safety-receiver-native-drain-zero",
+            )?;
+            write_ready_file_atomic(Path::new(&spec.ready_file), &format!("pid={pid}\n"))?;
+
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sender_ready), cancel, timeout)?;
+            let (warm_res, cold_alloc) =
+                measure_cold_alloc_window(|| rx.inner().update_connections());
+            warm_res.map_err(|err| format!("native-drain-zero update_connections: {err}"))?;
+            write_ready_file_atomic(Path::new(&spec.connected_file), &format!("pid={pid}\n"))?;
+            let _ = wait_for_ready_or_cancel(Path::new(&spec.wait_sent), cancel, timeout)?;
+
+            let (unexpected_deliveries, unexpected_egress_bytes) =
+                drain_unexpected_over_rx(&mut rx, route, "safety-receiver-native-drain-zero")?;
+            rx.retire_rx(route).map_err(|code| {
+                format!("safety-receiver-native-drain-zero Rx::retire_rx failed: {code:?}")
+            })?;
+            emit_worker_report(&SafetyReceiverReport {
+                pid,
+                origin: rx.inner().origin().0,
+                refusal: "none".to_owned(),
+                rx_counters: rx.counters(),
+                cold_alloc_calls: cold_alloc.alloc_calls,
+                unexpected_deliveries,
+                unexpected_egress_bytes,
                 ..Default::default()
             })?;
             done_guard.finish()

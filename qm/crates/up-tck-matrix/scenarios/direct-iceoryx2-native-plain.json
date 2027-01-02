@@ -1,0 +1,43 @@
+{
+  "name": "direct-iceoryx2-native-plain",
+  "row_id": "M01",
+  "topology": "direct_two_process",
+  "wire": "native",
+  "ingress_transport": "iceoryx2",
+  "egress_transport": "iceoryx2",
+  "verify_outer_metadata_equality": false,
+  "route": {
+    "authority": "veh.tck",
+    "type_id": "0x10AB",
+    "instance_id": 1,
+    "major_version": 1,
+    "resource_id": "0x8001",
+    "ttl_ms": 5000,
+    "plain_encoding_id": 0
+  },
+  "subcases": [
+    {
+      "id": "iceoryx2_native_plain",
+      "protection": "plain",
+      "status_prefix": "up-tck-native-plain",
+      "hop_ids": ["iceoryx2_direct_native_shm"]
+    }
+  ],
+  "faults": [
+    {
+      "kind": "extent_or_abi_mismatch",
+      "protection": "plain",
+      "status_prefix": "up-tck-native-plain-extent"
+    },
+    {
+      "kind": "expired_ttl",
+      "protection": "plain",
+      "status_prefix": "up-tck-native-plain-ttl"
+    },
+    {
+      "kind": "trait_path_refusal",
+      "protection": "plain",
+      "status_prefix": "up-tck-native-plain-refusal"
+    }
+  ]
+}

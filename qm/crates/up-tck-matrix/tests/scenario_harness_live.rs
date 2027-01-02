@@ -24,7 +24,9 @@ use up_tck_matrix::roles::endpoint::{
     ReceiverMode, SafetyReceiverReport, SafetyReceiverSpec, SafetySenderReport, SafetySenderSpec,
     SenderMode,
 };
+use up_tck_matrix::roles::streamer::{SafetyStreamerReport, SafetyStreamerSpec, StreamerMode};
 use up_tck_matrix::wires::e2e::PROTOBUF_E2E_PROFILE1_ENCODING;
+use up_tck_matrix::wires::native::{NATIVE_E2E_PROFILE1_ENCODING, NATIVE_VALUE_ALIGN};
 use up_tck_matrix::wires::protobuf::{PROTOBUF_ENCODING, TopicFields};
 use up_tck_matrix::{LiveMatrixAdapter, PrivateTempDir};
 
@@ -66,12 +68,56 @@ fn parse_report<T: DeserializeOwned>(out: &Output) -> T {
 }
 
 #[test]
-fn live_matrix_adapter_passes_m03_over_shipping_tx_rx_and_leaves_15_not_run() {
+fn live_matrix_adapter_passes_m01_m02_m03_m06_and_leaves_12_not_run() {
     assert!(!matrix_bin().is_empty());
     let board = CapabilityBoard::evaluate(&LiveMatrixAdapter);
 
     for row in &board.rows {
         match row.spec.id {
+            "M01" => {
+                assert!(
+                    matches!(
+                        row.status,
+                        RowStatus::Pass {
+                            verified_subcases: 1,
+                            max_hot_alloc_calls: 0,
+                            total_tx_slot_writes: 1,
+                            total_rx_payload_borrows: 1,
+                            total_rx_copy_out_calls: 0,
+                            held_pointer_identities_verified: 1,
+                            total_observed_deliveries: 1,
+                            verified_fault_hooks: 3,
+                            ..
+                        }
+                    ),
+                    "unexpected M01 status: {:?}",
+                    row.status
+                );
+                assert_eq!(row.verification, VerificationStatus::Partial);
+                assert_eq!(row.status.executed_tools(), &[VerificationTool::TwoProc]);
+            }
+            "M02" => {
+                assert!(
+                    matches!(
+                        row.status,
+                        RowStatus::Pass {
+                            verified_subcases: 1,
+                            max_hot_alloc_calls: 0,
+                            total_tx_slot_writes: 1,
+                            total_rx_payload_borrows: 1,
+                            total_rx_copy_out_calls: 0,
+                            held_pointer_identities_verified: 1,
+                            total_observed_deliveries: 1,
+                            verified_fault_hooks: 2,
+                            ..
+                        }
+                    ),
+                    "unexpected M02 status: {:?}",
+                    row.status
+                );
+                assert_eq!(row.verification, VerificationStatus::Partial);
+                assert_eq!(row.status.executed_tools(), &[VerificationTool::TwoProc]);
+            }
             "M03" => {
                 assert!(
                     matches!(
@@ -89,6 +135,28 @@ fn live_matrix_adapter_passes_m03_over_shipping_tx_rx_and_leaves_15_not_run() {
                         }
                     ),
                     "unexpected M03 status: {:?}",
+                    row.status
+                );
+                assert_eq!(row.verification, VerificationStatus::Partial);
+                assert_eq!(row.status.executed_tools(), &[VerificationTool::TwoProc]);
+            }
+            "M06" => {
+                assert!(
+                    matches!(
+                        row.status,
+                        RowStatus::Pass {
+                            verified_subcases: 1,
+                            max_hot_alloc_calls: 0,
+                            total_tx_slot_writes: 2,
+                            total_rx_payload_borrows: 1,
+                            total_rx_copy_out_calls: 1,
+                            held_pointer_identities_verified: 1,
+                            total_observed_deliveries: 1,
+                            verified_fault_hooks: 2,
+                            ..
+                        }
+                    ),
+                    "unexpected M06 status: {:?}",
                     row.status
                 );
                 assert_eq!(row.verification, VerificationStatus::Partial);
@@ -114,11 +182,13 @@ fn live_matrix_adapter_passes_m03_over_shipping_tx_rx_and_leaves_15_not_run() {
             s.capabilities.not_run,
             s.capabilities.not_implemented,
         ),
-        (16, 1, 0, 15, 1, 3, 2, 3)
+        (16, 4, 0, 12, 4, 5, 2, 3)
     );
     for cap in &board.capabilities {
         match cap.id {
-            "C01" | "C02" | "C03" => assert_eq!(cap.status, CapabilityConformanceStatus::Pass),
+            "C01" | "C02" | "C03" | "C09" | "C10" => {
+                assert_eq!(cap.status, CapabilityConformanceStatus::Pass);
+            }
             "C04" | "C05" => assert_eq!(cap.status, CapabilityConformanceStatus::NotRun),
             "C06" | "C07" | "C08" => {
                 assert_eq!(cap.status, CapabilityConformanceStatus::NotImplemented)
@@ -147,15 +217,15 @@ fn cli_live_board_json_is_byte_identical_across_consecutive_runs() {
     let r1 = run();
     assert_eq!(r1, run());
     let doc: Value = serde_json::from_str(&r1).expect("valid JSON");
-    assert_eq!(doc["summary"]["compatibility"]["pass"], 1);
+    assert_eq!(doc["summary"]["compatibility"]["pass"], 4);
     assert_eq!(doc["summary"]["compatibility"]["fail"], 0);
-    assert_eq!(doc["summary"]["compatibility"]["not_run"], 15);
-    assert_eq!(doc["summary"]["capability_conformance"]["pass"], 3);
+    assert_eq!(doc["summary"]["compatibility"]["not_run"], 12);
+    assert_eq!(doc["summary"]["capability_conformance"]["pass"], 5);
     assert_eq!(
         doc["summary"]["capability_conformance"]["not_implemented"],
         3
     );
-    assert_eq!(doc["summary"]["verification"]["partial"], 1);
+    assert_eq!(doc["summary"]["verification"]["partial"], 4);
 }
 
 #[test]
@@ -319,6 +389,7 @@ fn run_two_proc(label: &str, tx_auth: &str, tx_enc: u16, bitflip: bool) -> (Outp
             connected_file: connected.clone(),
             wait_sent: sent.clone(),
             done_file: done.clone(),
+            cancel_file: None,
             timeout_ms: 8_000,
         },
     );
@@ -338,6 +409,7 @@ fn run_two_proc(label: &str, tx_auth: &str, tx_enc: u16, bitflip: bool) -> (Outp
             wait_connected: connected,
             sent_file: sent,
             wait_done: done,
+            cancel_file: None,
             nonce,
             source: topic(tx_auth),
             encoding_id: tx_enc,
@@ -488,6 +560,7 @@ fn direct_two_process_verifies_zero_hot_allocs_ptr_identity_retag_bitflip_offtop
                 connected_file: connected.clone(),
                 wait_sent: sent.clone(),
                 done_file: done.clone(),
+                cancel_file: None,
                 timeout_ms: 8_000,
             },
         );
@@ -503,6 +576,7 @@ fn direct_two_process_verifies_zero_hot_allocs_ptr_identity_retag_bitflip_offtop
                 wait_connected: connected,
                 sent_file: sent,
                 wait_done: done,
+                cancel_file: None,
                 nonce,
                 source: topic("veh.tck"),
                 encoding_id: enc,
@@ -530,4 +604,231 @@ fn direct_two_process_verifies_zero_hot_allocs_ptr_identity_retag_bitflip_offtop
             "{label} expired message admitted encoding"
         );
     }
+}
+
+#[test]
+fn cli_scenario_flag_passes_m01_m02_and_m06_and_rejects_oversize_prefix_before_spawn() {
+    for (file, row_id, topology, wire) in [
+        (
+            "direct-iceoryx2-native-plain.json",
+            "M01",
+            "direct_two_process",
+            "native",
+        ),
+        (
+            "direct-iceoryx2-native-e2e.json",
+            "M02",
+            "direct_two_process",
+            "native",
+        ),
+        (
+            "streamer-iceoryx2-native-e2e.json",
+            "M06",
+            "safety_streamer_three_process",
+            "native",
+        ),
+    ] {
+        let path = scenarios_dir().join(file);
+        let out = Command::new(matrix_bin())
+            .args(["--scenario", path.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap_or_else(|e| panic!("run --scenario {file}: {e}"));
+        assert!(
+            out.status.success(),
+            "{file} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("UTF-8");
+        assert!(!stdout.contains('!'));
+        let doc: Value = serde_json::from_str(&stdout).expect("valid scenario JSON");
+        assert_eq!(doc["scenario"]["row_id"], row_id);
+        assert_eq!(doc["scenario"]["topology"], topology);
+        assert_eq!(doc["scenario"]["wire"], wire);
+        assert_eq!(doc["compatibility_row"]["id"], row_id);
+        assert_eq!(doc["compatibility_row"]["compatibility"], "PASS");
+        assert_eq!(doc["verification_row"]["verification"], "PARTIAL");
+    }
+
+    // Oversize Protobuf status_prefix (> 47 bytes) must fail schema validation before spawning workers.
+    let tmp = PrivateTempDir::new("oversize-prefix").expect("temp dir");
+    let m03_raw = fs::read_to_string(scenarios_dir().join("direct-iceoryx2-protobuf.json"))
+        .expect("read m03");
+    let mut oversize: Value = serde_json::from_str(&m03_raw).expect("parse m03");
+    oversize["subcases"][0]["status_prefix"] = serde_json::json!("x".repeat(65));
+    let oversize_path = tmp.path().join("oversize.json");
+    fs::write(&oversize_path, oversize.to_string()).unwrap();
+    let out = Command::new(matrix_bin())
+        .args(["--scenario", oversize_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run oversize scenario");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("OwnedStatus<64>"));
+
+    // Expired TTL (`ttl_ms: 1`) on M01, M02, and M06 must fail closed with 0 delivery credit
+    // and clean up all run-owned `/dev/shm` artifacts cooperatively.
+    for (file, row_id) in [
+        ("direct-iceoryx2-native-plain.json", "M01"),
+        ("direct-iceoryx2-native-e2e.json", "M02"),
+        ("streamer-iceoryx2-native-e2e.json", "M06"),
+    ] {
+        let raw = fs::read_to_string(scenarios_dir().join(file)).expect("read scenario");
+        let mut expired: Value = serde_json::from_str(&raw).expect("parse scenario");
+        expired["route"]["ttl_ms"] = serde_json::json!(1);
+        let expired_path = tmp.path().join(format!("expired-{row_id}.json"));
+        fs::write(&expired_path, expired.to_string()).unwrap();
+        let exp_out = Command::new(matrix_bin())
+            .args(["--scenario", expired_path.to_str().unwrap(), "--json"])
+            .output()
+            .expect("run expired native scenario");
+        assert!(
+            !exp_out.status.success(),
+            "expired ttl_ms=1 on {row_id} must exit non-zero"
+        );
+        let exp_stdout = String::from_utf8(exp_out.stdout).expect("UTF-8");
+        let exp_doc: Value = serde_json::from_str(&exp_stdout).expect("valid expired JSON");
+        assert_eq!(exp_doc["compatibility_row"]["id"], row_id);
+        assert_eq!(exp_doc["compatibility_row"]["compatibility"], "FAIL");
+    }
+}
+
+#[test]
+fn safety_streamer_three_process_refusing_egress_tx_delivers_zero_frames_and_cleans_kernel_slots() {
+    let tmp = PrivateTempDir::new("m06-egress-refusal").expect("temp dir");
+    let (in_shm, out_shm, sync_dir) = (
+        tmp.path().join("shm_in"),
+        tmp.path().join("shm_out"),
+        tmp.path().join("sync"),
+    );
+    fs::create_dir_all(&in_shm).unwrap();
+    fs::create_dir_all(&out_shm).unwrap();
+    fs::create_dir_all(&sync_dir).unwrap();
+    let f = |n: &str| sync_dir.join(n).display().to_string();
+    let (
+        receiver_ready,
+        streamer_in_ready,
+        streamer_out_ready,
+        sender_ready,
+        egress_connected,
+        ingress_connected,
+        sent,
+        forwarded,
+        sender_done,
+        receiver_done,
+        cancel,
+    ) = (
+        f("receiver.ready"),
+        f("streamer_in.ready"),
+        f("streamer_out.ready"),
+        f("sender.ready"),
+        f("egress.connected"),
+        f("ingress.connected"),
+        f("sent.ready"),
+        f("forwarded.ready"),
+        f("sender.done"),
+        f("receiver.done"),
+        f("cancel.abort"),
+    );
+    let nonce = 0x00DE_ADBE_EF01_2345_u64;
+    let (uuid_msb, uuid_lsb) = test_uuid_v7_words(now_epoch_ms(), nonce);
+    let in_service = format!("uprotocol/v0/tck/scenario/egress_refusal_in_{nonce:016x}");
+    let out_service = format!("uprotocol/v0/tck/scenario/egress_refusal_out_{nonce:016x}");
+
+    let rx = spawn_role(
+        "safety-receiver",
+        &SafetyReceiverSpec {
+            mode: ReceiverMode::NativeE2eDrainZero {
+                declared: topic("veh.tck"),
+            },
+            origin: 4,
+            root: out_shm.to_str().unwrap().to_owned(),
+            service: out_service.clone(),
+            ready_file: receiver_ready.clone(),
+            wait_sender_ready: streamer_out_ready.clone(),
+            connected_file: egress_connected.clone(),
+            wait_sent: forwarded.clone(),
+            done_file: receiver_done.clone(),
+            cancel_file: Some(cancel.clone()),
+            timeout_ms: 10_000,
+        },
+    );
+    let st = spawn_role(
+        "safety-streamer",
+        &SafetyStreamerSpec {
+            mode: StreamerMode::EgressTraitRefusal,
+            ingress_origin: 2,
+            egress_origin: 3,
+            ingress_root: in_shm.to_str().unwrap().to_owned(),
+            egress_root: out_shm.to_str().unwrap().to_owned(),
+            ingress_service: in_service.clone(),
+            egress_service: out_service,
+            topic: topic("veh.tck"),
+            encoding_id: NATIVE_E2E_PROFILE1_ENCODING.0,
+            payload_alignment: NATIVE_VALUE_ALIGN,
+            wait_receiver_ready: receiver_ready,
+            streamer_ingress_ready_file: streamer_in_ready.clone(),
+            streamer_egress_ready_file: streamer_out_ready,
+            wait_sender_ready: sender_ready.clone(),
+            wait_egress_connected: egress_connected,
+            ingress_connected_file: ingress_connected.clone(),
+            wait_sent: sent.clone(),
+            forwarded_file: forwarded,
+            sender_done_file: sender_done.clone(),
+            wait_receiver_done: receiver_done,
+            cancel_file: cancel.clone(),
+            timeout_ms: 10_000,
+        },
+    );
+    let tx = spawn_role(
+        "safety-sender",
+        &SafetySenderSpec {
+            mode: SenderMode::NativeE2e {
+                uuid_msb,
+                uuid_lsb,
+                mutate_padding_after_seal: false,
+                flip_covered_span: false,
+                replay_ack_file: None,
+                replay_sent2_file: None,
+                mutate_mid_copy_trigger_file: None,
+                mutate_mid_copy_done_file: None,
+            },
+            origin: 1,
+            root: in_shm.to_str().unwrap().to_owned(),
+            service: in_service,
+            wait_ready: streamer_in_ready,
+            sender_ready_file: sender_ready,
+            wait_connected: ingress_connected,
+            sent_file: sent,
+            wait_done: sender_done,
+            cancel_file: Some(cancel),
+            nonce,
+            source: topic("veh.tck"),
+            encoding_id: NATIVE_E2E_PROFILE1_ENCODING.0,
+            ttl_ms: 5_000,
+            status_prefix: "up-tck-egress-refusal".to_owned(),
+            timeout_ms: 10_000,
+        },
+    );
+
+    let rx_out = rx.wait_with_output().unwrap();
+    let st_out = st.wait_with_output().unwrap();
+    let tx_out = tx.wait_with_output().unwrap();
+    assert!(
+        rx_out.status.success() && st_out.status.success() && tx_out.status.success(),
+        "egress refusal cohort failed: rx={} st={} tx={}",
+        String::from_utf8_lossy(&rx_out.stderr),
+        String::from_utf8_lossy(&st_out.stderr),
+        String::from_utf8_lossy(&tx_out.stderr)
+    );
+    let rx_rep: SafetyReceiverReport = parse_report(&rx_out);
+    let st_rep: SafetyStreamerReport = parse_report(&st_out);
+    let tx_rep: SafetySenderReport = parse_report(&tx_out);
+
+    assert_eq!(tx_rep.committed, 1);
+    assert_eq!(st_rep.forwarded, 0);
+    assert_eq!(st_rep.refusal, "egress_trait_refused");
+    assert_eq!(st_rep.egress_tx_counters.commit_calls, 0);
+    assert!(st_rep.kernel_slots_clean);
+    assert_eq!(rx_rep.unexpected_deliveries, 0);
+    assert_eq!(rx_rep.unexpected_egress_bytes, 0);
 }

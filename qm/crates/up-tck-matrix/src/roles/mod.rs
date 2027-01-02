@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Reusable child-process role executors (`safety-sender`, `safety-receiver`)
-//! dispatched via `--internal-scenario-worker <role> <spec-json>`.
+//! Reusable child-process role executors (`safety-sender`, `safety-receiver`,
+//! `safety-streamer`) dispatched via
+//! `--internal-scenario-worker <role> <spec-json>`.
 
 use std::io::Write;
 
 use serde::Serialize;
 
 pub mod endpoint;
+pub mod streamer;
 
 /// Prefix written to stdout before a worker's single-line JSON report.
 pub const WORKER_REPORT_PREFIX: &str = "SCENARIO_WORKER_REPORT ";
@@ -35,6 +37,7 @@ pub fn run_internal_scenario_worker(role: &str, args: &[String]) -> Result<(), S
     match role {
         "safety-sender" => endpoint::run_safety_sender(spec_json),
         "safety-receiver" => endpoint::run_safety_receiver(spec_json),
+        "safety-streamer" => streamer::run_safety_streamer(spec_json),
         other => Err(format!("unknown scenario worker role '{other}'")),
     }
 }

@@ -127,24 +127,30 @@ const _: fn() = || {
     );
 };
 
-fn status_from_matrix_row(
+fn status_from_matrix_rows(
     rows: &[MatrixRowResult],
-    row_id: &str,
+    row_ids: &[&str],
     live_detail: &str,
     unrun_detail: &str,
 ) -> (CapabilityConformanceStatus, String) {
-    match rows.iter().find(|r| r.spec.id == row_id) {
-        Some(row) => match &row.status {
-            RowStatus::Pass { .. } => (CapabilityConformanceStatus::Pass, live_detail.to_owned()),
-            RowStatus::Fail { reason, .. } => (
-                CapabilityConformanceStatus::Fail,
-                format!("{row_id} failed: {reason}"),
-            ),
-            RowStatus::NotRun { .. } => {
-                (CapabilityConformanceStatus::NotRun, unrun_detail.to_owned())
+    let mut passed = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    for &row_id in row_ids {
+        if let Some(row) = rows.iter().find(|r| r.spec.id == row_id) {
+            match &row.status {
+                RowStatus::Pass { .. } => passed += 1,
+                RowStatus::Fail { reason, .. } => failed.push(format!("{row_id} failed: {reason}")),
+                RowStatus::NotRun { .. } => {}
             }
-        },
-        None => (CapabilityConformanceStatus::NotRun, unrun_detail.to_owned()),
+        }
+    }
+    if !failed.is_empty() {
+        return (CapabilityConformanceStatus::Fail, failed.join("; "));
+    }
+    if passed == row_ids.len() && !row_ids.is_empty() {
+        (CapabilityConformanceStatus::Pass, live_detail.to_owned())
+    } else {
+        (CapabilityConformanceStatus::NotRun, unrun_detail.to_owned())
     }
 }
 
@@ -156,35 +162,47 @@ fn status_from_matrix_row(
 pub fn evaluate_capability_conformance(
     matrix_rows: &[MatrixRowResult],
 ) -> Vec<CapabilityConformanceRow> {
-    let (tx_rx_status, tx_rx_detail) = status_from_matrix_row(
+    let (tx_rx_status, tx_rx_detail) = status_from_matrix_rows(
         matrix_rows,
-        "M03",
-        "compile-time trait spine verified and exercised live in M03 via generic Tx/Rx",
-        "compile-time trait spine verified; live M03 scenario not run",
+        &["M01", "M02", "M03", "M06"],
+        "compile-time trait spine verified and exercised live in M01, M02, M03, and M06 via generic Tx/Rx",
+        "compile-time trait spine verified; live M01/M02/M03/M06 scenarios not all run",
     );
-    let (core_codec_status, core_codec_detail) = status_from_matrix_row(
+    let (core_codec_status, core_codec_detail) = status_from_matrix_rows(
         matrix_rows,
-        "M03",
+        &["M03"],
         "compile-time trait spine verified and exercised live in M03 over up_core::WireCodec",
         "compile-time trait spine verified; live M03 scenario not run",
     );
-    let (envelope_status, envelope_detail) = status_from_matrix_row(
+    let (envelope_status, envelope_detail) = status_from_matrix_rows(
         matrix_rows,
-        "M03",
-        "compile-time trait spine verified and exercised live in M03 E2E Profile 1",
-        "compile-time trait spine verified; live M03 scenario not run",
+        &["M02", "M03", "M06"],
+        "compile-time trait spine verified and exercised live in M02, M03, and M06 E2E Profile 1",
+        "compile-time trait spine verified; live M02/M03/M06 E2E scenarios not all run",
     );
-    let (classic_status, classic_detail) = status_from_matrix_row(
+    let (classic_status, classic_detail) = status_from_matrix_rows(
         matrix_rows,
-        "M08",
+        &["M08"],
         "compile-time trait spine verified and exercised live in M08 via UTransport",
         "compile-time trait spine verified; live M08 QM streamer driver not wired yet",
     );
-    let (qm_codec_status, qm_codec_detail) = status_from_matrix_row(
+    let (qm_codec_status, qm_codec_detail) = status_from_matrix_rows(
         matrix_rows,
-        "M08",
+        &["M08"],
         "compile-time trait spine verified and exercised live in M08 via AttributesCodec",
         "compile-time trait spine verified; live M08 QM streamer driver not wired yet",
+    );
+    let (native_wire_status, native_wire_detail) = status_from_matrix_rows(
+        matrix_rows,
+        &["M01", "M02"],
+        "compile-time trait spine verified and exercised live in M01 Plain and M02 Profile 1 ProtectedLease",
+        "compile-time trait spine verified; live M01/M02 native scenarios not all run",
+    );
+    let (streamer_status, streamer_detail) = status_from_matrix_rows(
+        matrix_rows,
+        &["M06"],
+        "compile-time trait spine verified and exercised live in M06 via ForwardDriver over SourceAccess -> Held",
+        "compile-time trait spine verified; live M06 safety streamer scenario not run",
     );
 
     vec![
@@ -208,7 +226,7 @@ pub fn evaluate_capability_conformance(
             id: "C03",
             capability: "Safety WireEnvelope",
             contract: "up_core::WireEnvelope",
-            implementors: "up_wire_e2e::E2eEnvelope, up_core::NoEnvelope",
+            implementors: "up_wire_e2e::{E2eEnvelope, E2eProfile1}, up_core::NoEnvelope",
             status: envelope_status,
             detail: envelope_detail,
         },
@@ -251,6 +269,22 @@ pub fn evaluate_capability_conformance(
             implementors: "none",
             status: CapabilityConformanceStatus::NotImplemented,
             detail: "0 shipping middleware implementors".to_owned(),
+        },
+        CapabilityConformanceRow {
+            id: "C09",
+            capability: "Safety Native Wire",
+            contract: "up_wire_native::{NativeWire, NativeLease, ProtectedLease}",
+            implementors: "up_wire_native::{NativeWire, NativeLease, ProtectedLease}",
+            status: native_wire_status,
+            detail: native_wire_detail,
+        },
+        CapabilityConformanceRow {
+            id: "C10",
+            capability: "Safety Streamer Driver",
+            contract: "up_streamer_core::{UStreamerKernel, ForwardDriver}",
+            implementors: "up_streamer_core::{UStreamerKernel, ForwardDriver}",
+            status: streamer_status,
+            detail: streamer_detail,
         },
     ]
 }

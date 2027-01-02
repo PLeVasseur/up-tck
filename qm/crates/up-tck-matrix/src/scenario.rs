@@ -14,12 +14,28 @@ use up_core::{EncodingId, TopicAddress, UUri};
 use crate::catalog::matrix_catalog;
 use crate::model::{FaultInjectionKind, MatrixRowSpec, SubcaseKind, SubcaseProtection};
 use crate::wires::e2e::{PROTOBUF_E2E_PROFILE1_ENCODING, ProtectedRouteConfig};
+use crate::wires::native::{NATIVE_E2E_PROFILE1_ENCODING, NATIVE_PLAIN_ENCODING};
 use crate::wires::protobuf::{PROTOBUF_ENCODING, build_topic_uri};
 
+const DIRECT_ICEORYX2_NATIVE_PLAIN_JSON: &str =
+    include_str!("../scenarios/direct-iceoryx2-native-plain.json");
+const DIRECT_ICEORYX2_NATIVE_E2E_JSON: &str =
+    include_str!("../scenarios/direct-iceoryx2-native-e2e.json");
 const DIRECT_ICEORYX2_PROTOBUF_JSON: &str =
     include_str!("../scenarios/direct-iceoryx2-protobuf.json");
+const STREAMER_ICEORYX2_NATIVE_E2E_JSON: &str =
+    include_str!("../scenarios/streamer-iceoryx2-native-e2e.json");
 
-const BUILTIN_SCENARIO_JSONS: &[&str] = &[DIRECT_ICEORYX2_PROTOBUF_JSON];
+const BUILTIN_SCENARIO_JSONS: &[&str] = &[
+    DIRECT_ICEORYX2_NATIVE_PLAIN_JSON,
+    DIRECT_ICEORYX2_NATIVE_E2E_JSON,
+    DIRECT_ICEORYX2_PROTOBUF_JSON,
+    STREAMER_ICEORYX2_NATIVE_E2E_JSON,
+];
+
+/// Maximum `status_prefix` byte length so `{prefix}-{nonce:016x}` fits inside
+/// `OwnedStatus<64>` (`64 - 1 - 16 = 47`).
+const MAX_PROTOBUF_STATUS_PREFIX_LEN: usize = 47;
 
 /// Multi-process execution topology for a declarative scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +43,8 @@ const BUILTIN_SCENARIO_JSONS: &[&str] = &[DIRECT_ICEORYX2_PROTOBUF_JSON];
 pub enum TopologyKind {
     /// Two-process direct safety SHM path (`safety-sender -> safety-receiver`).
     DirectTwoProcess,
+    /// Three-process safety streamer path (`safety-sender -> safety-streamer -> safety-receiver`).
+    SafetyStreamerThreeProcess,
 }
 
 impl TopologyKind {
@@ -35,6 +53,7 @@ impl TopologyKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DirectTwoProcess => "direct_two_process",
+            Self::SafetyStreamerThreeProcess => "safety_streamer_three_process",
         }
     }
 }
@@ -47,12 +66,14 @@ pub enum TransportKind {
     Iceoryx2,
 }
 
-/// Serialized wire representation exercised by a scenario.
+/// Wire representation exercised by a scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WireKind {
     /// Protocol Buffers (`up-wire-protobuf-core`).
     Protobuf,
+    /// Agreed-layout zero-copy native (`up-wire-native`).
+    Native,
 }
 
 impl WireKind {
@@ -61,6 +82,7 @@ impl WireKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Protobuf => "protobuf",
+            Self::Native => "native",
         }
     }
 }
@@ -96,10 +118,18 @@ impl ProtectionKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScenarioFaultKind {
+    /// Truncate native extent or mismatch ABI/alignment and verify zero-delivery rejection.
+    ExtentOrAbiMismatch,
+    /// Send an expired TTL frame and verify zero-delivery expiry refusal.
+    ExpiredTtl,
     /// Fail codec after SHM slot reservation and verify whole-slot zero readback + counter advance.
     CodecAbortAfterReserve,
-    /// Flip 1 bit in an E2E-protected frame and verify receiver `DATA_LOSS` refusal with zero deliveries.
+    /// Flip 1 covered bit in an E2E-protected frame and verify receiver `DATA_LOSS` refusal with zero deliveries.
     BitFlip,
+    /// Replay an already-admitted Profile 1 sequence stamp and verify zero delivery with intact replay window.
+    Replay,
+    /// Mutate shared ingress source memory mid-copy (`SourceAccess`) and verify receiver rejects `DATA_LOSS`.
+    MidCopySourceMutation,
     /// Refuse SDK trait data-plane calls while inherent port readiness succeeds -> 0 deliveries.
     TraitPathRefusal,
 }
@@ -109,8 +139,12 @@ impl ScenarioFaultKind {
     #[must_use]
     pub const fn to_catalog_fault(self) -> FaultInjectionKind {
         match self {
+            Self::ExtentOrAbiMismatch => FaultInjectionKind::ExtentOrAbiMismatch,
+            Self::ExpiredTtl => FaultInjectionKind::ExpiredTtl,
             Self::CodecAbortAfterReserve => FaultInjectionKind::CodecAbortAfterReserve,
             Self::BitFlip => FaultInjectionKind::BitFlip,
+            Self::Replay => FaultInjectionKind::Replay,
+            Self::MidCopySourceMutation => FaultInjectionKind::MidCopySourceMutation,
             Self::TraitPathRefusal => FaultInjectionKind::TraitPathRefusal,
         }
     }
@@ -253,6 +287,14 @@ impl ScenarioConfig {
                     return Err("direct_two_process requires iceoryx2 edges".to_owned());
                 }
             }
+            TopologyKind::SafetyStreamerThreeProcess => {
+                if !shm_edges {
+                    return Err(
+                        "safety_streamer_three_process requires iceoryx2 ingress and egress edges"
+                            .to_owned(),
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -280,6 +322,13 @@ impl ScenarioConfig {
                 return Err(format!(
                     "invalid or duplicate scenario subcase '{}'",
                     sub.id
+                ));
+            }
+            if self.wire == WireKind::Protobuf
+                && sub.status_prefix.len() > MAX_PROTOBUF_STATUS_PREFIX_LEN
+            {
+                return Err(format!(
+                    "subcase '{id}' status_prefix exceeds OwnedStatus<64> limit ({MAX_PROTOBUF_STATUS_PREFIX_LEN} bytes)"
                 ));
             }
             let Some(&(catalog_protection, catalog_encoding, required_hops)) =
@@ -345,9 +394,18 @@ impl ScenarioConfig {
         let catalog_faults: BTreeSet<FaultInjectionKind> =
             spec.required_faults.iter().map(|f| f.fault).collect();
         let mut seen_faults = BTreeSet::new();
+        let mut seen_catalog_faults = BTreeSet::new();
         for fault in &self.faults {
             if !seen_faults.insert(fault.kind) || fault.status_prefix.trim().is_empty() {
                 return Err(format!("invalid or duplicate fault '{:?}'", fault.kind));
+            }
+            if self.wire == WireKind::Protobuf
+                && fault.status_prefix.len() > MAX_PROTOBUF_STATUS_PREFIX_LEN
+            {
+                return Err(format!(
+                    "fault '{:?}' status_prefix exceeds OwnedStatus<64> limit ({MAX_PROTOBUF_STATUS_PREFIX_LEN} bytes)",
+                    fault.kind
+                ));
             }
             let catalog_fault = fault.kind.to_catalog_fault();
             if !catalog_faults.contains(&catalog_fault) {
@@ -357,13 +415,27 @@ impl ScenarioConfig {
                     catalog_fault.as_str()
                 ));
             }
+            seen_catalog_faults.insert(catalog_fault);
             match fault.kind {
+                ScenarioFaultKind::ExtentOrAbiMismatch => {
+                    if self.wire != WireKind::Native || fault.protection != ProtectionKind::Plain {
+                        return Err(
+                            "extent_or_abi_mismatch fault requires native + plain".to_owned()
+                        );
+                    }
+                    uses_plain = true;
+                }
+                ScenarioFaultKind::ExpiredTtl => match fault.protection {
+                    ProtectionKind::Plain => uses_plain = true,
+                    ProtectionKind::E2eProfile1 => uses_e2e = true,
+                },
                 ScenarioFaultKind::CodecAbortAfterReserve => {
                     if self.topology != TopologyKind::DirectTwoProcess
+                        || self.wire != WireKind::Protobuf
                         || fault.protection != ProtectionKind::Plain
                     {
                         return Err(
-                            "codec_abort_after_reserve requires direct_two_process + plain"
+                            "codec_abort_after_reserve requires direct_two_process + protobuf + plain"
                                 .to_owned(),
                         );
                     }
@@ -375,16 +447,49 @@ impl ScenarioConfig {
                     }
                     uses_e2e = true;
                 }
-                ScenarioFaultKind::TraitPathRefusal => {
-                    if self.topology != TopologyKind::DirectTwoProcess
-                        || fault.protection != ProtectionKind::Plain
+                ScenarioFaultKind::Replay => {
+                    if self.wire != WireKind::Native
+                        || fault.protection != ProtectionKind::E2eProfile1
+                    {
+                        return Err("replay fault requires native + e2e_profile1".to_owned());
+                    }
+                    uses_e2e = true;
+                }
+                ScenarioFaultKind::MidCopySourceMutation => {
+                    if self.topology != TopologyKind::SafetyStreamerThreeProcess
+                        || self.wire != WireKind::Native
+                        || fault.protection != ProtectionKind::E2eProfile1
                     {
                         return Err(
-                            "trait_path_refusal requires direct_two_process + plain".to_owned()
+                            "mid_copy_source_mutation requires safety_streamer_three_process + native + e2e_profile1"
+                                .to_owned(),
                         );
                     }
-                    uses_plain = true;
+                    uses_e2e = true;
                 }
+                ScenarioFaultKind::TraitPathRefusal => match (self.topology, fault.protection) {
+                    (TopologyKind::DirectTwoProcess, ProtectionKind::Plain) => {
+                        uses_plain = true;
+                    }
+                    (TopologyKind::SafetyStreamerThreeProcess, ProtectionKind::E2eProfile1) => {
+                        uses_e2e = true;
+                    }
+                    _ => {
+                        return Err(
+                                "trait_path_refusal requires direct_two_process+plain or safety_streamer_three_process+e2e_profile1"
+                                    .to_owned(),
+                            );
+                    }
+                },
+            }
+        }
+        for required_fault in &catalog_faults {
+            if !seen_catalog_faults.contains(required_fault) {
+                return Err(format!(
+                    "{} FAIL: scenario omits required catalog fault '{}'",
+                    spec.id,
+                    required_fault.as_str()
+                ));
             }
         }
         Ok((uses_plain, uses_e2e))
@@ -398,21 +503,31 @@ impl ScenarioConfig {
         {
             return Err("plain_encoding_id and protected_encoding_id must be distinct".to_owned());
         }
-        if uses_plain && self.route.plain_encoding_id != Some(PROTOBUF_ENCODING.0) {
-            return Err(format!(
-                "plain Protobuf requires route.plain_encoding_id = {}",
-                PROTOBUF_ENCODING.0
-            ));
+        if uses_plain {
+            let expected_plain = match self.wire {
+                WireKind::Protobuf => PROTOBUF_ENCODING.0,
+                WireKind::Native => NATIVE_PLAIN_ENCODING.0,
+            };
+            if self.route.plain_encoding_id != Some(expected_plain) {
+                return Err(format!(
+                    "plain {} requires route.plain_encoding_id = {expected_plain}",
+                    self.wire.as_str()
+                ));
+            }
         }
         if uses_e2e {
             let prot = self
                 .route
                 .protected_encoding_id
                 .ok_or_else(|| "e2e_profile1 requires route.protected_encoding_id".to_owned())?;
-            if self.wire == WireKind::Protobuf && prot != PROTOBUF_E2E_PROFILE1_ENCODING.0 {
+            let expected_prot = match self.wire {
+                WireKind::Protobuf => PROTOBUF_E2E_PROFILE1_ENCODING.0,
+                WireKind::Native => NATIVE_E2E_PROFILE1_ENCODING.0,
+            };
+            if prot != expected_prot {
                 return Err(format!(
-                    "protected Protobuf E2E requires distinct encoding ID 0x{:04x}, got 0x{prot:04x}",
-                    PROTOBUF_E2E_PROFILE1_ENCODING.0
+                    "protected {} E2E requires distinct encoding ID 0x{expected_prot:04x}, got 0x{prot:04x}",
+                    self.wire.as_str()
                 ));
             }
             let _ = self.protected_route()?;
@@ -537,7 +652,7 @@ mod tests {
     #[test]
     fn builtin_scenarios_parse_validate_and_align_with_matrix_catalog() {
         let scenarios = builtin_scenarios().expect("all built-in scenarios must validate");
-        assert_eq!(scenarios.len(), 1);
+        assert_eq!(scenarios.len(), 4);
         let catalog = matrix_catalog();
         let mut seen = BTreeSet::new();
 
@@ -553,22 +668,18 @@ mod tests {
             let cfg_faults: Vec<FaultInjectionKind> = scenario
                 .faults
                 .iter()
-                .map(|f| match f.kind {
-                    ScenarioFaultKind::CodecAbortAfterReserve => {
-                        FaultInjectionKind::CodecAbortAfterReserve
-                    }
-                    ScenarioFaultKind::BitFlip => FaultInjectionKind::BitFlip,
-                    ScenarioFaultKind::TraitPathRefusal => FaultInjectionKind::TraitPathRefusal,
-                })
+                .map(|f| f.kind.to_catalog_fault())
                 .collect();
             let req_faults: Vec<FaultInjectionKind> =
                 spec.required_faults.iter().map(|f| f.fault).collect();
             assert_eq!(cfg_faults, req_faults);
         }
 
+        assert!(matches!(builtin_scenario_for_row("M01"), Some(Ok(_))));
+        assert!(matches!(builtin_scenario_for_row("M02"), Some(Ok(_))));
         assert!(matches!(builtin_scenario_for_row("M03"), Some(Ok(_))));
+        assert!(matches!(builtin_scenario_for_row("M06"), Some(Ok(_))));
         assert!(builtin_scenario_for_row("M08").is_none());
-        assert!(builtin_scenario_for_row("M01").is_none());
     }
 
     #[test]
